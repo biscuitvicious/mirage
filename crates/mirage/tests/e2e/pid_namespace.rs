@@ -1740,3 +1740,605 @@ echo proc_init_ok
 
     Ok(())
 }
+
+/// Verifies virtual PGID/SID management (`getpgrp`/`getpgid`/`getsid`/`setpgid`/
+/// `setsid`), POSIX error rules (including post-`execve` `EACCES` and
+/// cross-session `EPERM`), `kill(-pgid)`, multi-PGID `wait4(-pgid)`/`wait4(0)`/
+/// `waitid(P_PGID)` (including blocking `HoldForPgidWait`), and
+/// `ioctl(TIOCGPGRP/TIOCSPGRP)` in `--init` mode.
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_pgid_sid_job_control_and_tty_pgrp(#[case] gauntlet: Gauntlet) -> Result<()> {
+    const P_PGID: i32 = 2;
+    const P_PID: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+
+    let g = gauntlet
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"));
+
+    gauntlet_probe!(&g, |p| {
+        let libc_res = |rc: i32| -> std::result::Result<i32, Errno> {
+            if rc < 0 { Err(Errno::last()) } else { Ok(rc) }
+        };
+
+        let parse_stat_pgrp = |pid: i32| -> std::result::Result<i32, String> {
+            let content = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_err(|e| format!("read /proc/{pid}/stat failed: {e}"))?;
+            let after_comm = content
+                .rfind(')')
+                .ok_or_else(|| format!("malformed /proc/{pid}/stat: {content:?}"))?;
+            let fields: Vec<&str> = content[after_comm + 1..].split_whitespace().collect();
+            // After ')', index 0 is state (field 3), 1 is ppid (field 4), 2 is pgrp (field 5).
+            let pgrp_str = fields
+                .get(2)
+                .ok_or_else(|| format!("missing pgrp in /proc/{pid}/stat: {content:?}"))?;
+            pgrp_str
+                .parse::<i32>()
+                .map_err(|e| format!("invalid pgrp {pgrp_str:?}: {e}"))
+        };
+
+        let read_all_exact = |fd: i32, buf: &mut [u8]| {
+            let mut got = 0usize;
+            while got < buf.len() {
+                let n =
+                    unsafe { libc::read(fd, buf.as_mut_ptr().add(got).cast(), buf.len() - got) };
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+            got
+        };
+
+        // 1. Basic getters & root leader rules.
+        p.expect_eq("root getpgrp()", unsafe { libc::getpgrp() }, 1);
+        p.expect_eq("root getpgid(0)", unsafe { sys::getpgid(0i32) }, Ok(1));
+        p.expect_eq("root getpgid(1)", unsafe { sys::getpgid(1i32) }, Ok(1));
+        p.expect_eq(
+            "root getsid(0)",
+            libc_res(unsafe { libc::getsid(0) }),
+            Ok(1),
+        );
+        p.expect_eq(
+            "root getsid(1)",
+            libc_res(unsafe { libc::getsid(1) }),
+            Ok(1),
+        );
+        p.expect_sys_err("getpgid(-1)", Errno::ESRCH, unsafe { sys::getpgid(-1i32) });
+        p.expect_sys_err("getpgid(99999)", Errno::ESRCH, unsafe {
+            sys::getpgid(99999i32)
+        });
+        p.expect_eq(
+            "getsid(-1) == ESRCH",
+            libc_res(unsafe { libc::getsid(-1) }),
+            Err(Errno::ESRCH),
+        );
+        p.expect_eq(
+            "getsid(99999) == ESRCH",
+            libc_res(unsafe { libc::getsid(99999) }),
+            Err(Errno::ESRCH),
+        );
+        p.expect_eq(
+            "root setsid() == EPERM",
+            libc_res(unsafe { libc::setsid() }),
+            Err(Errno::EPERM),
+        );
+        p.expect_sys_err("root setpgid(0, 0)", Errno::EPERM, unsafe {
+            sys::setpgid(0i32, 0i32)
+        });
+        p.expect_sys_err("setpgid(-1, 0)", Errno::EINVAL, unsafe {
+            sys::setpgid(-1i32, 0i32)
+        });
+        p.expect_sys_err("setpgid(0, -1)", Errno::EINVAL, unsafe {
+            sys::setpgid(0i32, -1i32)
+        });
+
+        // 2. setpgid rules: new PGID, join existing PGID, invalid/unknown, post-execve EACCES.
+        let a_pid = unsafe { libc::fork() };
+        if a_pid < 0 {
+            return Err(format!("fork a failed: {}", io::Error::last_os_error()));
+        }
+        if a_pid == 0 {
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        let b_pid = unsafe { libc::fork() };
+        if b_pid < 0 {
+            return Err(format!("fork b failed: {}", io::Error::last_os_error()));
+        }
+        if b_pid == 0 {
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+
+        p.expect_sys_ok("setpgid(a, 0)", unsafe { sys::setpgid(a_pid, 0i32) });
+        p.expect_eq(
+            "getpgid(a) == a",
+            unsafe { sys::getpgid(a_pid) },
+            Ok(a_pid as i64),
+        );
+        p.expect_eq("/proc/<a>/stat pgrp == a", parse_stat_pgrp(a_pid)?, a_pid);
+        p.expect_sys_ok("setpgid(b, a)", unsafe { sys::setpgid(b_pid, a_pid) });
+        p.expect_eq(
+            "getpgid(b) == a",
+            unsafe { sys::getpgid(b_pid) },
+            Ok(a_pid as i64),
+        );
+        p.expect_sys_err("setpgid(b, 99999)", Errno::EPERM, unsafe {
+            sys::setpgid(b_pid, 99999i32)
+        });
+        p.expect_sys_err("setpgid(99999, 0)", Errno::ESRCH, unsafe {
+            sys::setpgid(99999i32, 0i32)
+        });
+
+        let mut ep = [0i32; 2];
+        if unsafe { libc::pipe(ep.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe ep failed: {}", io::Error::last_os_error()));
+        }
+        let e_pid = unsafe { libc::fork() };
+        if e_pid < 0 {
+            return Err(format!("fork e failed: {}", io::Error::last_os_error()));
+        }
+        if e_pid == 0 {
+            unsafe {
+                libc::close(ep[0]);
+                libc::dup2(ep[1], 1);
+                libc::close(ep[1]);
+                let argv: [*const libc::c_char; 4] = [
+                    c"/bin/sh".as_ptr(),
+                    c"-c".as_ptr(),
+                    c"echo ready; sleep 5".as_ptr(),
+                    std::ptr::null(),
+                ];
+                let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+                let _ = sys::execve(c"/bin/sh", argv.as_ptr(), envp.as_ptr());
+                libc::_exit(99);
+            }
+        }
+        unsafe { libc::close(ep[1]) };
+        let mut ready_buf = [0u8; 6];
+        let _ = read_all_exact(ep[0], &mut ready_buf);
+        unsafe { libc::close(ep[0]) };
+        p.expect_eq(
+            "exec child printed ready",
+            std::str::from_utf8(&ready_buf).unwrap_or(""),
+            "ready\n",
+        );
+        p.expect_sys_err("post-execve setpgid(e, 0)", Errno::EACCES, unsafe {
+            sys::setpgid(e_pid, 0i32)
+        });
+
+        unsafe {
+            let _ = sys::kill(e_pid, libc::SIGKILL);
+            let _ = sys::kill(a_pid, libc::SIGKILL);
+            let _ = sys::kill(b_pid, libc::SIGKILL);
+            let mut st = 0i32;
+            let _ = sys::wait4(e_pid, &mut st, 0, sys::NULL);
+            let _ = sys::wait4(a_pid, &mut st, 0, sys::NULL);
+            let _ = sys::wait4(b_pid, &mut st, 0, sys::NULL);
+        }
+
+        // 3. setsid rules & cross-session setpgid rejection.
+        let mut sp = [0i32; 2];
+        let mut s_go = [0i32; 2];
+        if unsafe { libc::pipe(sp.as_mut_ptr()) } != 0
+            || unsafe { libc::pipe(s_go.as_mut_ptr()) } != 0
+        {
+            return Err(format!(
+                "pipe sp/s_go failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let s_pid = unsafe { libc::fork() };
+        if s_pid < 0 {
+            return Err(format!("fork s failed: {}", io::Error::last_os_error()));
+        }
+        if s_pid == 0 {
+            unsafe {
+                libc::close(sp[0]);
+                libc::close(s_go[1]);
+            }
+            let me = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
+            let sid1 = libc_res(unsafe { libc::setsid() });
+            let sid1_val = sid1.unwrap_or(-1);
+            let sid1_err = sid1.err().map(|e| e as i32).unwrap_or(0);
+            let getsid_val = libc_res(unsafe { libc::getsid(0) }).unwrap_or(-1);
+            let getpgid_val = unsafe { sys::getpgid(0i32) }.unwrap_or(-1) as i32;
+            let sid2_err = libc_res(unsafe { libc::setsid() })
+                .err()
+                .map(|e| e as i32)
+                .unwrap_or(0);
+            let cross_err = match unsafe { sys::setpgid(me, 1i32) } {
+                Err(e) => e as i32,
+                Ok(_) => 0,
+            };
+            let report = [
+                me,
+                sid1_val,
+                sid1_err,
+                getsid_val,
+                getpgid_val,
+                sid2_err,
+                cross_err,
+            ];
+            unsafe {
+                libc::write(
+                    sp[1],
+                    report.as_ptr().cast(),
+                    std::mem::size_of_val(&report),
+                );
+                libc::close(sp[1]);
+                let mut b = 0u8;
+                let _ = libc::read(s_go[0], (&mut b as *mut u8).cast(), 1);
+                libc::close(s_go[0]);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(sp[1]);
+            libc::close(s_go[0]);
+        }
+        let mut s_rep_bytes = [0u8; 7 * 4];
+        let _ = read_all_exact(sp[0], &mut s_rep_bytes);
+        unsafe { libc::close(sp[0]) };
+        let s_rep: [i32; 7] = std::array::from_fn(|i| {
+            i32::from_ne_bytes(s_rep_bytes[i * 4..(i + 1) * 4].try_into().unwrap())
+        });
+        let [
+            s_me,
+            sid1_val,
+            sid1_err,
+            getsid_val,
+            getpgid_val,
+            sid2_err,
+            cross_err,
+        ] = s_rep;
+        p.expect_eq("setsid child pid", s_me, s_pid);
+        p.expect_eq(
+            "setsid() returns child pid",
+            (sid1_val, sid1_err),
+            (s_pid, 0),
+        );
+        p.expect_eq("setsid child getsid(0)", getsid_val, s_pid);
+        p.expect_eq("setsid child getpgid(0)", getpgid_val, s_pid);
+        p.expect_eq("second setsid() == EPERM", sid2_err, Errno::EPERM as i32);
+        p.expect_eq(
+            "child cross-session setpgid(s, 1) == EPERM",
+            cross_err,
+            Errno::EPERM as i32,
+        );
+        p.expect_sys_err("root cross-session setpgid(s, 1)", Errno::EPERM, unsafe {
+            sys::setpgid(s_pid, 1i32)
+        });
+        unsafe {
+            let b = 1u8;
+            let _ = libc::write(s_go[1], (&b as *const u8).cast(), 1);
+            libc::close(s_go[1]);
+            let mut st = 0i32;
+            let _ = sys::wait4(s_pid, &mut st, 0, sys::NULL);
+        }
+
+        // 4. kill(-pgid) & multi-PGID wait4(-pgid) / wait4(0) / waitid(P_PGID).
+        let c_pg1 = unsafe { libc::fork() };
+        if c_pg1 < 0 {
+            return Err(format!("fork c_pg1 failed: {}", io::Error::last_os_error()));
+        }
+        if c_pg1 == 0 {
+            unsafe { libc::_exit(11) };
+        }
+        // Wait with WNOWAIT until c_pg1 is a zombie in PGID 1.
+        let mut zinfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok("waitid(P_PID, c_pg1, WEXITED|WNOWAIT)", unsafe {
+            sys::waitid(
+                P_PID,
+                c_pg1,
+                &mut zinfo,
+                libc::WEXITED | libc::WNOWAIT,
+                sys::NULL,
+            )
+        });
+        p.expect_eq("c_pg1 zombie si_pid", unsafe { zinfo.si_pid() }, c_pg1);
+
+        let mut pg2_ready = [0i32; 2];
+        let mut pg2_b_go = [0i32; 2];
+        if unsafe { libc::pipe(pg2_ready.as_mut_ptr()) } != 0
+            || unsafe { libc::pipe(pg2_b_go.as_mut_ptr()) } != 0
+        {
+            return Err(format!("pipe pg2 failed: {}", io::Error::last_os_error()));
+        }
+
+        let c_pg2_a = unsafe { libc::fork() };
+        if c_pg2_a < 0 {
+            return Err(format!(
+                "fork c_pg2_a failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if c_pg2_a == 0 {
+            unsafe {
+                libc::close(pg2_ready[0]);
+                libc::close(pg2_b_go[0]);
+                libc::close(pg2_b_go[1]);
+                let _ = sys::setpgid(0i32, 0i32);
+                let b = 1u8;
+                let _ = libc::write(pg2_ready[1], (&b as *const u8).cast(), 1);
+                libc::close(pg2_ready[1]);
+                libc::pause();
+                libc::_exit(99);
+            }
+        }
+        let mut rb = [0u8; 1];
+        let _ = read_all_exact(pg2_ready[0], &mut rb);
+        unsafe { libc::close(pg2_ready[0]) };
+        unsafe { libc::close(pg2_ready[1]) };
+
+        let c_pg2_b = unsafe { libc::fork() };
+        if c_pg2_b < 0 {
+            return Err(format!(
+                "fork c_pg2_b failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if c_pg2_b == 0 {
+            unsafe {
+                libc::close(pg2_b_go[1]);
+                let mut b = 0u8;
+                let _ = libc::read(pg2_b_go[0], (&mut b as *mut u8).cast(), 1);
+                libc::close(pg2_b_go[0]);
+                libc::_exit(22);
+            }
+        }
+        unsafe { libc::close(pg2_b_go[0]) };
+        p.expect_sys_ok("setpgid(c_pg2_b, c_pg2_a)", unsafe {
+            sys::setpgid(c_pg2_b, c_pg2_a)
+        });
+
+        let mut st = 0i32;
+        // WNOHANG wait4(-c_pg2_a) and waitid(P_PGID) must NOT reap c_pg1 zombie.
+        p.expect_eq(
+            "wait4(-c_pg2_a, WNOHANG) == 0",
+            unsafe { sys::wait4(-c_pg2_a, &mut st, libc::WNOHANG, sys::NULL) },
+            Ok(0),
+        );
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        si.si_code = 77;
+        p.expect_sys_ok("waitid(P_PGID, c_pg2_a, WNOHANG)", unsafe {
+            sys::waitid(
+                P_PGID,
+                c_pg2_a,
+                &mut si,
+                libc::WEXITED | libc::WNOHANG,
+                sys::NULL,
+            )
+        });
+        p.expect_eq(
+            "waitid(P_PGID, WNOHANG) si_pid == 0",
+            unsafe { si.si_pid() },
+            0,
+        );
+
+        // Blocking wait4(-c_pg2_a, 0) exercises HoldForPgidWait: c_pg1 is
+        // already a zombie in PGID 1 and must NOT satisfy this wait; once
+        // c_pg2_b exits on the pipe write, wait4(-c_pg2_a) reaps c_pg2_b.
+        let write_fd = pg2_b_go[1];
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let b = 1u8;
+            unsafe {
+                let _ = libc::write(write_fd, (&b as *const u8).cast(), 1);
+                libc::close(write_fd);
+            }
+        });
+        let waited_b = unsafe { sys::wait4(-c_pg2_a, &mut st, 0, sys::NULL) };
+        waker
+            .join()
+            .map_err(|_| "waker thread panicked".to_string())?;
+        p.expect_eq(
+            "blocking wait4(-c_pg2_a) reaps c_pg2_b",
+            waited_b,
+            Ok(c_pg2_b as i64),
+        );
+        p.check(
+            "c_pg2_b exited with status 22",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 22,
+            format!("raw status={st:#x}"),
+        );
+
+        // kill(-c_pg2_a, SIGTERM) kills c_pg2_a only; reap via waitid(P_PGID).
+        p.expect_sys_ok("kill(-c_pg2_a, SIGTERM)", unsafe {
+            sys::kill(-c_pg2_a, libc::SIGTERM)
+        });
+        let mut si_kill: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok("waitid(P_PGID, c_pg2_a, WEXITED)", unsafe {
+            sys::waitid(P_PGID, c_pg2_a, &mut si_kill, libc::WEXITED, sys::NULL)
+        });
+        p.expect_eq(
+            "waitid(P_PGID) reaped c_pg2_a with SIGTERM",
+            (unsafe { si_kill.si_pid() }, si_kill.si_code, unsafe {
+                si_kill.si_status()
+            }),
+            (c_pg2_a, CLD_KILLED, libc::SIGTERM),
+        );
+
+        // No children left in PGID c_pg2_a -> ECHILD.
+        p.expect_sys_err("wait4(-c_pg2_a) after reap", Errno::ECHILD, unsafe {
+            sys::wait4(-c_pg2_a, &mut st, libc::WNOHANG, sys::NULL)
+        });
+
+        // wait4(0) reaps c_pg1 zombie from PGID 1.
+        let waited_1 = unsafe { sys::wait4(0i32, &mut st, libc::WNOHANG, sys::NULL) };
+        p.expect_eq("wait4(0) reaps c_pg1", waited_1, Ok(c_pg1 as i64));
+        p.check(
+            "c_pg1 exited with status 11",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 11,
+            format!("raw status={st:#x}"),
+        );
+
+        // 5. ioctl(TIOCGPGRP) / ioctl(TIOCSPGRP).
+        let mut pfds = [0i32; 2];
+        if unsafe { libc::pipe(pfds.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe pfds failed: {}", io::Error::last_os_error()));
+        }
+        let mut pgrp = 0i32;
+        p.expect_eq(
+            "ioctl(pipe, TIOCGPGRP) == ENOTTY",
+            libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCGPGRP, &mut pgrp) }),
+            Err(Errno::ENOTTY),
+        );
+        let one = 1i32;
+        p.expect_eq(
+            "ioctl(pipe, TIOCSPGRP, 1) == ENOTTY",
+            libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCSPGRP, &one) }),
+            Err(Errno::ENOTTY),
+        );
+        p.expect_eq(
+            "ioctl(999, TIOCGPGRP) == EBADF",
+            libc_res(unsafe { libc::ioctl(999, libc::TIOCGPGRP, &mut pgrp) }),
+            Err(Errno::EBADF),
+        );
+        p.expect_eq(
+            "ioctl(999, TIOCSPGRP, 1) == EBADF",
+            libc_res(unsafe { libc::ioctl(999, libc::TIOCSPGRP, &one) }),
+            Err(Errno::EBADF),
+        );
+        let neg = -1i32;
+        p.expect_eq(
+            "ioctl(pipe, TIOCSPGRP, -1) == EINVAL",
+            libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCSPGRP, &neg) }),
+            Err(Errno::EINVAL),
+        );
+        unsafe {
+            libc::close(pfds[0]);
+            libc::close(pfds[1]);
+        }
+
+        // Controlling TTY foreground PGID test (skipped gracefully if openpty unavailable).
+        let mut tp = [0i32; 2];
+        if unsafe { libc::pipe(tp.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe tp failed: {}", io::Error::last_os_error()));
+        }
+        let t_pid = unsafe { libc::fork() };
+        if t_pid < 0 {
+            return Err(format!("fork t failed: {}", io::Error::last_os_error()));
+        }
+        if t_pid == 0 {
+            unsafe { libc::close(tp[0]) };
+            let send_report = |vals: &[i32; 7]| unsafe {
+                libc::write(tp[1], vals.as_ptr().cast(), std::mem::size_of_val(vals));
+                libc::close(tp[1]);
+                libc::_exit(0);
+            };
+            let my_pid = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
+            let _ = unsafe { libc::setsid() };
+            let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+            if master < 0 {
+                // Report skipped (vals[0] = 0).
+                send_report(&[0, 0, 0, 0, 0, 0, 0]);
+            }
+            if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
+                unsafe { libc::close(master) };
+                send_report(&[0, 0, 0, 0, 0, 0, 0]);
+            }
+            let name = unsafe { libc::ptsname(master) };
+            if name.is_null() {
+                unsafe { libc::close(master) };
+                send_report(&[0, 0, 0, 0, 0, 0, 0]);
+            }
+            let slave = unsafe { libc::open(name, libc::O_RDWR) };
+            if slave < 0 {
+                unsafe { libc::close(master) };
+                send_report(&[0, 0, 0, 0, 0, 0, 0]);
+            }
+            let _ = unsafe { libc::ioctl(slave, libc::TIOCSCTTY as _, 0) };
+            let initial_fg = unsafe { libc::tcgetpgrp(slave) };
+
+            let mut gp = [0i32; 2];
+            let _ = unsafe { libc::pipe(gp.as_mut_ptr()) };
+            let gc_pid = unsafe { libc::fork() };
+            if gc_pid == 0 {
+                unsafe {
+                    libc::close(gp[0]);
+                    libc::close(master);
+                    libc::close(slave);
+                    libc::close(tp[1]);
+                    let _ = sys::setpgid(0i32, 0i32);
+                    let b = 1u8;
+                    let _ = libc::write(gp[1], (&b as *const u8).cast(), 1);
+                    libc::close(gp[1]);
+                    libc::pause();
+                    libc::_exit(0);
+                }
+            }
+            unsafe { libc::close(gp[1]) };
+            let mut b = 0u8;
+            let _ = unsafe { libc::read(gp[0], (&mut b as *mut u8).cast(), 1) };
+            unsafe { libc::close(gp[0]) };
+
+            let set_rc = unsafe { libc::tcsetpgrp(slave, gc_pid) };
+            let after_fg = unsafe { libc::tcgetpgrp(slave) };
+            let unknown_val = 99999i32;
+            let unknown_err =
+                libc_res(unsafe { libc::ioctl(slave, libc::TIOCSPGRP, &unknown_val) })
+                    .err()
+                    .map(|e| e as i32)
+                    .unwrap_or(0);
+            let root_pgid = 1i32;
+            let cross_err = libc_res(unsafe { libc::ioctl(slave, libc::TIOCSPGRP, &root_pgid) })
+                .err()
+                .map(|e| e as i32)
+                .unwrap_or(0);
+
+            unsafe {
+                let _ = sys::kill(gc_pid, libc::SIGKILL);
+                let mut gst = 0i32;
+                let _ = sys::wait4(gc_pid, &mut gst, 0, sys::NULL);
+                libc::close(slave);
+                libc::close(master);
+            }
+            send_report(&[
+                1,
+                my_pid,
+                initial_fg,
+                gc_pid,
+                set_rc,
+                after_fg,
+                (unknown_err << 16) | cross_err,
+            ]);
+        }
+        unsafe { libc::close(tp[1]) };
+        let mut trep_bytes = [0u8; 7 * 4];
+        let _ = read_all_exact(tp[0], &mut trep_bytes);
+        unsafe {
+            libc::close(tp[0]);
+            let mut tst = 0i32;
+            let _ = sys::wait4(t_pid, &mut tst, 0, sys::NULL);
+        }
+        let trep: [i32; 7] = std::array::from_fn(|i| {
+            i32::from_ne_bytes(trep_bytes[i * 4..(i + 1) * 4].try_into().unwrap())
+        });
+        if trep[0] == 1 {
+            let [_, t_me, initial_fg, gc_pid, set_rc, after_fg, packed_errs] = trep;
+            let unknown_err = packed_errs >> 16;
+            let cross_err = packed_errs & 0xffff;
+            p.expect_eq("tty initial tcgetpgrp == session leader", initial_fg, t_me);
+            p.expect_eq("tty tcsetpgrp(gc_pid) == 0", set_rc, 0);
+            p.expect_eq("tty tcgetpgrp after set == gc_pid", after_fg, gc_pid);
+            p.expect_eq(
+                "tty TIOCSPGRP(99999) == ESRCH",
+                unknown_err,
+                Errno::ESRCH as i32,
+            );
+            p.expect_eq(
+                "tty TIOCSPGRP(1) cross-session == EPERM",
+                cross_err,
+                Errno::EPERM as i32,
+            );
+        }
+    })?;
+
+    Ok(())
+}

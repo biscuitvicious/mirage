@@ -299,6 +299,11 @@ pub struct TrackedSyscallState {
     /// copies kernel-written `msg_len` fields back into the guest's vector.
     pub sendmmsg_rewrite: Option<SendmmsgRewrite>,
 
+    /// Saved `(tty_key, guest_pgid)` for an in-flight `TIOCSPGRP` ioctl in
+    /// `--init` mode so exit stop records the virtual foreground PGID once
+    /// the host kernel validates `fd`.
+    pub tiocspgrp: Option<((u64, u64), i32)>,
+
     /// Tracks whether this syscall had a mutating/write intent.
     pub is_write: bool,
 

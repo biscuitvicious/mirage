@@ -62,6 +62,12 @@ const AUDIT_ARCH: u32 = 0xc000_00b7;
 // seccomp_data field offsets.
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
+const OFF_ARG1_LO: u32 = 24;
+const OFF_ARG1_HI: u32 = 28;
+
+// TTY foreground process group ioctl request codes (Linux UAPI, identical on x86_64/aarch64).
+const TIOCGPGRP: u32 = 0x540F;
+const TIOCSPGRP: u32 = 0x5410;
 
 const fn insn(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
     sock_filter {
@@ -480,6 +486,17 @@ pub fn bpf_program(init_mode: bool) -> Vec<sock_filter> {
             prog.push(jeq(sysnr.id() as u32, 0, 1));
             prog.push(ret_val(SECCOMP_RET_TRACE));
         }
+
+        // Only trap ioctl(fd, TIOCGPGRP | TIOCSPGRP, ...) in Init mode so
+        // unrelated terminal/device ioctls incur zero ptrace overhead.
+        // Accumulator still holds OFF_NR.
+        prog.push(jeq(Sysnr::ioctl.id() as u32, 0, 6));
+        prog.push(ld_abs(OFF_ARG1_HI));
+        prog.push(jeq(0, 0, 4));
+        prog.push(ld_abs(OFF_ARG1_LO));
+        prog.push(jeq(TIOCGPGRP, 1, 0));
+        prog.push(jeq(TIOCSPGRP, 0, 1));
+        prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
     prog.push(ret_val(SECCOMP_RET_ALLOW));
@@ -646,8 +663,8 @@ mod tests {
         );
     }
 
-    /// Simulate the BPF program for a given `(arch, syscall_nr, init_mode)`.
-    fn simulate_with_mode(arch: u32, syscall_nr: u32, init_mode: bool) -> u32 {
+    /// Simulate the BPF program for a given `(arch, syscall_nr, arg1, init_mode)`.
+    fn simulate_with_args(arch: u32, syscall_nr: u32, arg1: u64, init_mode: bool) -> u32 {
         let prog = bpf_program(init_mode);
         let mut acc = 0u32;
         let mut pc = 0usize;
@@ -686,6 +703,10 @@ mod tests {
                     acc = syscall_nr;
                 } else if inst.k == OFF_ARCH {
                     acc = arch;
+                } else if inst.k == OFF_ARG1_LO {
+                    acc = arg1 as u32;
+                } else if inst.k == OFF_ARG1_HI {
+                    acc = (arg1 >> 32) as u32;
                 }
                 pc += 1;
                 continue;
@@ -693,6 +714,11 @@ mod tests {
 
             pc += 1;
         }
+    }
+
+    /// Simulate the BPF program for a given `(arch, syscall_nr, init_mode)`.
+    fn simulate_with_mode(arch: u32, syscall_nr: u32, init_mode: bool) -> u32 {
+        simulate_with_args(arch, syscall_nr, 0, init_mode)
     }
 
     /// Simulate the BPF program for a given `(arch, syscall_nr)` in VFS mode.
@@ -982,6 +1008,41 @@ mod tests {
                 "Init mode must never trace {sysnr}"
             );
             assert!(!is_seccomp_traced_syscall_for_mode(sysnr, true));
+        }
+    }
+
+    #[test]
+    fn test_init_mode_bpf_program_filters_ioctl_pgid_only() {
+        use crate::registry::generated::Sysnr::ioctl;
+        const TCGETS: u64 = 0x5401;
+
+        for cmd in [TIOCGPGRP as u64, TIOCSPGRP as u64] {
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, false),
+                SECCOMP_RET_ALLOW,
+                "VFS mode must not trace ioctl({cmd:#x})"
+            );
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, true),
+                SECCOMP_RET_TRACE,
+                "Init mode must trace ioctl({cmd:#x})"
+            );
+            // High 32 bits non-zero spoof must NOT match TIOCGPGRP/TIOCSPGRP.
+            let spoof = (1u64 << 32) | cmd;
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, spoof, true),
+                SECCOMP_RET_ALLOW,
+                "Init mode must not trace spoofed ioctl({spoof:#x})"
+            );
+        }
+
+        // Unrelated ioctls remain ALLOW in both modes.
+        for init in [false, true] {
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, TCGETS, init),
+                SECCOMP_RET_ALLOW,
+                "TCGETS must remain untraced (init={init})"
+            );
         }
     }
 }

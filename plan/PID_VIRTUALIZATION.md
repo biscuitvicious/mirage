@@ -7,7 +7,7 @@
 - [x] **Step 3 (Action)** — [Virtualize `kill`/`tkill`/`tgkill` and `siginfo_t.si_pid` signal delivery](#step-3-action--virtualize-killtkilltgkill-and-siginfo_tsi_pid-signal-delivery)
 - [x] **Step 4 (Action)** — [Bidirectional `wait4`/`waitid` translation and PID 1 orphan reparenting](#step-4-action--bidirectional-wait4waitid-translation-and-pid-1-orphan-reparenting)
 - [x] **Step 5 (Action)** — [Extend `ProcFilesystem` for Init Mode (`/proc/<guest_pid>` filtering and synthesis)](#step-5-action--extend-procfilesystem-for-init-mode-procguest_pid-filtering-and-synthesis)
-- [ ] **Step 6 (Action)** — [Virtualize process groups, sessions, and controlling-terminal queries](#step-6-action--virtualize-process-groups-sessions-and-controlling-terminal-queries)
+- [x] **Step 6 (Action)** — [Virtualize process groups, sessions, and controlling-terminal queries](#step-6-action--virtualize-process-groups-sessions-and-controlling-terminal-queries)
 - [ ] **Step 7 (Experiment)** — [Evaluate advanced PID consumers (`pidfd_open`, `fcntl`, `SO_PEERCRED`) on real Alpine workloads](#step-7-experiment--evaluate-advanced-pid-consumers-pidfd_open-fcntl-so_peercred-on-real-alpine-workloads)
 - [ ] **Step 8 (Action)** — [Land promoted PID consumers, promote `--rootfs` to `--init`, and validate Alpine init workloads](#step-8-action--land-promoted-pid-consumers-promote---rootfs-to---init-and-validate-alpine-init-workloads)
 

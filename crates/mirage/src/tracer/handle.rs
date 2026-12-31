@@ -12,6 +12,7 @@ mod link;
 mod mknod;
 mod open;
 mod path;
+mod pgid;
 mod pid;
 pub(super) mod proc_fd;
 mod rename;
@@ -49,11 +50,21 @@ pub fn syscall_entry_stop(
 ) -> Result<ThreadAction> {
     match syscall_entry_stop_inner(thread, syscall) {
         Ok(()) => Ok(ThreadAction::Resume),
-        Err(e) => match e.downcast_ref::<scratch::ScratchControl>() {
-            Some(scratch::ScratchControl::HoldForScratch) => Ok(ThreadAction::HoldForScratch),
-            Some(scratch::ScratchControl::GrowthScheduled) => Ok(ThreadAction::Resume),
-            None => Err(e),
-        },
+        Err(e) => {
+            if let Some(ctrl) = e.downcast_ref::<scratch::ScratchControl>() {
+                return Ok(match ctrl {
+                    scratch::ScratchControl::HoldForScratch => ThreadAction::HoldForScratch,
+                    scratch::ScratchControl::GrowthScheduled => ThreadAction::Resume,
+                });
+            }
+            if let Some(hold) = e.downcast_ref::<wait::PgidWaitHold>() {
+                return Ok(ThreadAction::HoldForPgidWait {
+                    target_pgid: hold.target_pgid,
+                    options: hold.options,
+                });
+            }
+            Err(e)
+        }
     }
 }
 
@@ -89,7 +100,10 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     }
 
     let init_mode = thread.env.pid_map.is_some();
-    if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode) {
+    let is_init_ioctl = init_mode
+        && syscall.nr == ioctl
+        && matches!(syscall.args[1], pgid::TIOCGPGRP_U64 | pgid::TIOCSPGRP_U64);
+    if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode) && !is_init_ioctl {
         return Ok(());
     }
 
@@ -98,6 +112,12 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         getpid | getppid | gettid if init_mode => return pid::get_pid_entry(thread, syscall),
         kill | tkill | tgkill if init_mode => return signal::signal_entry(thread, syscall),
         wait4 | waitid if init_mode => return wait::wait_entry(thread, syscall),
+        #[cfg(target_arch = "x86_64")]
+        getpgrp if init_mode => return pgid::pgid_sid_entry(thread, syscall),
+        getpgid | getsid | setpgid | setsid if init_mode => {
+            return pgid::pgid_sid_entry(thread, syscall);
+        }
+        ioctl if is_init_ioctl => return pgid::ioctl_entry(thread, syscall),
         clone => identity::capture_clone_flags(thread, syscall),
         clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
         clone3 => {}
@@ -199,7 +219,10 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     }
 
     let init_mode = thread.env.pid_map.is_some();
-    if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode) {
+    let is_init_ioctl = init_mode
+        && syscall.nr == ioctl
+        && matches!(syscall.args[1], pgid::TIOCGPGRP_U64 | pgid::TIOCSPGRP_U64);
+    if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode) && !is_init_ioctl {
         return Ok(());
     }
 
@@ -221,6 +244,8 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         }
         set_tid_address if init_mode => pid::set_tid_address_exit(thread, &syscall)?,
         wait4 | waitid if init_mode => wait::wait_exit(thread, &syscall)?,
+        setsid if init_mode => pgid::setsid_exit(thread, &syscall)?,
+        ioctl if is_init_ioctl => pgid::ioctl_exit(thread, &syscall)?,
         unshare => identity::unshare_exit(thread, &syscall),
         pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
         chmod | fchmod | fchmodat | fchmodat2 => {

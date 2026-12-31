@@ -29,6 +29,24 @@ pub enum ThreadAction {
     /// rewriting `CLONE_CHILD_SETTID` (prevents SMP overwrite races when
     /// `CLONE_VM` shares memory between parent and child).
     HoldForChildInit(nix::unistd::Pid),
+    /// Hold a thread stopped at `wait4(-pgid)` / `waitid(P_PGID)` entry when
+    /// multiple children match `target_pgid` alongside children in other PGIDs
+    /// and no matching zombie is ready yet.
+    HoldForPgidWait {
+        target_pgid: i32,
+        options: u32,
+    },
+}
+
+impl ThreadAction {
+    /// Returns `true` when this action leaves the thread stopped at its
+    /// current syscall entry rather than resuming into the kernel.
+    pub fn holds_thread(self) -> bool {
+        matches!(
+            self,
+            Self::HoldForScratch | Self::HoldForChildInit(_) | Self::HoldForPgidWait { .. }
+        )
+    }
 }
 
 /// Which part of a syscall stop we're currently processing.

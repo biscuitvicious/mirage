@@ -230,6 +230,10 @@ pub struct Hypervisor {
     /// `VFORK` until `(child_pid)` reaches its initial `PTRACE_EVENT_STOP` and
     /// finishes rewriting `CLONE_CHILD_SETTID`.
     child_init_held_parents: Vec<(Pid, Pid)>,
+    /// Threads held stopped at `wait4(-pgid)` / `waitid(P_PGID)` entry while
+    /// multiple children match `target_pgid` alongside children in other PGIDs
+    /// and no matching zombie is ready yet.
+    pgid_wait_held_threads: Vec<(Pid, WaitStatus, i32, u32)>,
 }
 
 /// Action when `waitpid(non_leader_pid, WNOHANG | __WALL)` returns `ECHILD`.
@@ -459,6 +463,7 @@ impl Hypervisor {
             pipes: HashMap::new(),
             scratch_held_threads: Vec::new(),
             child_init_held_parents: Vec::new(),
+            pgid_wait_held_threads: Vec::new(),
         }
     }
 
@@ -928,10 +933,16 @@ impl Hypervisor {
                         // Gone: drop it.
                         self.threads.remove(&pid);
                         self.child_init_held_parents.retain(|(p, _)| *p != pid);
+                        self.pgid_wait_held_threads.retain(|(p, _, _, _)| *p != pid);
                         if !self.child_init_held_parents.is_empty()
                             && let Err(e) = self.release_child_init_waiters()
                         {
                             warn!(error = ?e, "Failed to release child-init waiters after ECHILD");
+                        }
+                        if !self.pgid_wait_held_threads.is_empty()
+                            && let Err(e) = self.release_ready_pgid_waiters()
+                        {
+                            warn!(error = ?e, "Failed to release PGID wait waiters after ECHILD");
                         }
                     }
                     Err(e) => {
@@ -1202,11 +1213,18 @@ impl Hypervisor {
             for dead in dead_pids {
                 self.threads.remove(&dead);
                 self.child_init_held_parents.retain(|(p, _)| *p != dead);
+                self.pgid_wait_held_threads
+                    .retain(|(p, _, _, _)| *p != dead);
             }
             if !self.child_init_held_parents.is_empty()
                 && let Err(e) = self.release_child_init_waiters()
             {
                 warn!(error = ?e, "Failed to release child-init waiters after ECHILD");
+            }
+            if !self.pgid_wait_held_threads.is_empty()
+                && let Err(e) = self.release_ready_pgid_waiters()
+            {
+                warn!(error = ?e, "Failed to release PGID wait waiters after ECHILD");
             }
             if self.threads.is_empty() {
                 return Err(nix::errno::Errno::ECHILD);
@@ -1230,6 +1248,7 @@ impl Hypervisor {
         let _ = span.enter();
 
         self.child_init_held_parents.retain(|(p, _)| *p != pid);
+        self.pgid_wait_held_threads.retain(|(p, _, _, _)| *p != pid);
 
         let mut thread = if matches!(
             status,
@@ -1294,6 +1313,20 @@ impl Hypervisor {
                 self.threads.insert(pid, thread);
                 self.child_init_held_parents.push((pid, child_pid));
             }
+            Ok(ThreadAction::HoldForPgidWait {
+                target_pgid,
+                options,
+            }) => {
+                debug!(
+                    ?pid,
+                    target_pgid,
+                    options,
+                    "Holding thread stopped for multi-PGID wait until matching child becomes ready"
+                );
+                self.threads.insert(pid, thread);
+                self.pgid_wait_held_threads
+                    .push((pid, status, target_pgid, options));
+            }
             Ok(thread_action @ ThreadAction::Resume)
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
                 self.resume_or_kill_thread(pid, thread, thread_action);
@@ -1345,6 +1378,7 @@ impl Hypervisor {
                     }
                     self.release_ready_scratch_waiters()?;
                     self.release_child_init_waiters()?;
+                    self.release_ready_pgid_waiters()?;
                     return Ok(());
                 }
 
@@ -1396,6 +1430,7 @@ impl Hypervisor {
 
         self.release_ready_scratch_waiters()?;
         self.release_child_init_waiters()?;
+        self.release_ready_pgid_waiters()?;
         Ok(())
     }
 
@@ -1508,6 +1543,50 @@ impl Hypervisor {
             }
         }
         self.scratch_held_threads = still_waiting;
+        for (wpid, wstatus) in ready {
+            if self.threads.contains_key(&wpid) {
+                self.dispatch_wait_status(wpid, wstatus)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-dispatches any threads held on a blocking multi-PGID `wait4`/`waitid`
+    /// once `PidMap` state allows the wait to proceed without matching children
+    /// from unrelated PGIDs (0 matching → `ECHILD`, 1 matching → `SingleChild`,
+    /// all children match → `AnyChild`, or a matching zombie is ready).
+    fn release_ready_pgid_waiters(&mut self) -> anyhow::Result<()> {
+        if self.pgid_wait_held_threads.is_empty() {
+            return Ok(());
+        }
+        let mut still_waiting = Vec::new();
+        let mut ready = Vec::new();
+        for (wpid, wstatus, target_pgid, options) in
+            std::mem::take(&mut self.pgid_wait_held_threads)
+        {
+            let Some(thread) = self.threads.get(&wpid) else {
+                continue;
+            };
+            let is_ready = match &thread.env.pid_map {
+                None => true,
+                Some(pid_map) => {
+                    let map = pid_map.lock();
+                    let (matching, all_match) =
+                        map.wait_children_in_pgid(wpid.as_raw(), target_pgid);
+                    matching.len() <= 1
+                        || all_match
+                        || map
+                            .ready_zombie_in_pgid(wpid.as_raw(), target_pgid)
+                            .is_some()
+                }
+            };
+            if is_ready {
+                ready.push((wpid, wstatus));
+            } else {
+                still_waiting.push((wpid, wstatus, target_pgid, options));
+            }
+        }
+        self.pgid_wait_held_threads = still_waiting;
         for (wpid, wstatus) in ready {
             if self.threads.contains_key(&wpid) {
                 self.dispatch_wait_status(wpid, wstatus)?;

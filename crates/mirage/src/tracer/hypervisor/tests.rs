@@ -59,6 +59,7 @@ async fn test_hypervisor_wait_wakeup_pipe() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
 
     // Write a byte to wakeup
@@ -89,6 +90,7 @@ async fn test_hypervisor_pump_async_completion() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
 
     assert!(hyp.pump_async().await.unwrap());
@@ -139,6 +141,7 @@ fn test_pump_drains_registered_and_queued_pipes_on_exit() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
     hyp.register_ctrl_msg(LoopMsg::WatchPipe {
         fd: fd_reg,
@@ -196,6 +199,7 @@ fn test_drain_ctrl_clears_wake_and_absorbs_messages() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
 
     let fd1 = make_test_pipe_with_payload(b"one\n");
@@ -250,6 +254,7 @@ fn test_hypervisor_drop_closes_ctrl_queue_and_flushes_pipes() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
 
     let fd = make_test_pipe_with_payload(b"on-drop\n");
@@ -464,6 +469,7 @@ fn test_wait_next_prunes_dead_echild_pids_without_livelock() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
 
     let start = Instant::now();
@@ -628,6 +634,7 @@ fn test_ptrace_event_exit_clears_group_stop_flag() {
         pipes: HashMap::new(),
         scratch_held_threads: Vec::new(),
         child_init_held_parents: Vec::new(),
+        pgid_wait_held_threads: Vec::new(),
     };
 
     let status = WaitStatus::PtraceEvent(pid, Signal::SIGTRAP, libc::PTRACE_EVENT_EXIT);

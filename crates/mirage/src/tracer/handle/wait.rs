@@ -4,7 +4,9 @@
 //! negative guest PGID (or unmapped/out-of-tree PID) to the host `wait4(2)` or
 //! `waitid(2)` syscalls.
 
-use anyhow::Result;
+use std::fmt;
+
+use anyhow::{Result, anyhow};
 use linux::ptrace::SIGINFO_SI_PID_OFFSET;
 use nix::errno::Errno;
 use tracing::trace;
@@ -14,6 +16,27 @@ use crate::{
     tracee::registers::ExitStop,
     tracer::{thread::TracedThread, work_state::CurrentSyscall},
 };
+
+/// Sentinel control-flow error returned when a blocking `wait4(-pgid)` or
+/// `waitid(P_PGID)` targets a subset of children (multiple matching children
+/// alongside children in other PGIDs) and no matching zombie is ready yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PgidWaitHold {
+    pub target_pgid: i32,
+    pub options: u32,
+}
+
+impl fmt::Display for PgidWaitHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "holding thread for multi-PGID wait (pgid={}, options={:#x})",
+            self.target_pgid, self.options
+        )
+    }
+}
+
+impl std::error::Error for PgidWaitHold {}
 
 /// Linux UAPI `wait4(2)` valid option flags (`WNOHANG | WUNTRACED | WCONTINUED
 /// | __WNOTHREAD | __WCLONE | __WALL`).
@@ -39,6 +62,16 @@ const P_ALL: u32 = 0;
 const P_PID: u32 = 1;
 const P_PGID: u32 = 2;
 
+const WNOHANG_U32: u32 = 0x0000_0001;
+const WUNTRACED_U32: u32 = 0x0000_0002;
+const WCONTINUED_U32: u32 = 0x0000_0008;
+const WNOWAIT_U32: u32 = 0x0100_0000;
+
+const SIGINFO_SI_CODE_OFFSET: usize = 8;
+const CLD_EXITED: i32 = 1;
+const CLD_KILLED: i32 = 2;
+const CLD_DUMPED: i32 = 3;
+
 fn valid_wait4_options(options: u32) -> bool {
     (options & !WAIT4_VALID_OPTIONS) == 0
 }
@@ -50,20 +83,40 @@ fn valid_waitid_options(options: u32) -> bool {
 /// Resolution of a PGID-scoped wait (`wait4(0 | -pgid)` or `waitid(P_PGID)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PgidWaitTarget {
-    /// No direct children match the target virtual PGID (`-ECHILD`).
+    /// No unreaped direct children match the target virtual PGID (`-ECHILD`).
     None,
-    /// Exactly one direct child matches; wait on that specific `host_tid`.
+    /// Exactly one child needs to be waited on (`host_tid`).
     SingleChild(i32),
-    /// Multiple children match (and/or all share the PGID until Step 6 adds
-    /// full multi-PGID tracking); wait on any child (`-1` / `P_ALL`).
+    /// Every unreaped direct child belongs to the target PGID; wait on any
+    /// child (`-1` / `P_ALL`).
     AnyChild,
+    /// Multiple children match alongside children in other PGIDs, no matching
+    /// zombie is ready yet, and `WNOHANG` was set: return `0` immediately.
+    NoHangZero,
+    /// Blocking multi-PGID wait with children in other PGIDs and no ready
+    /// zombie yet: hold the thread stopped until `PidMap` state changes.
+    Hold,
 }
 
-fn resolve_pgid_wait_target(matching: &[i32], _all_match: bool) -> PgidWaitTarget {
+fn resolve_pgid_wait_target(
+    matching: &[i32],
+    all_match: bool,
+    ready_zombie: Option<i32>,
+    nohang: bool,
+) -> PgidWaitTarget {
     match matching {
         [] => PgidWaitTarget::None,
         [only] => PgidWaitTarget::SingleChild(*only),
-        _ => PgidWaitTarget::AnyChild,
+        _ if all_match => PgidWaitTarget::AnyChild,
+        _ => {
+            if let Some(zombie_host_tid) = ready_zombie {
+                PgidWaitTarget::SingleChild(zombie_host_tid)
+            } else if nohang {
+                PgidWaitTarget::NoHangZero
+            } else {
+                PgidWaitTarget::Hold
+            }
+        }
     }
 }
 
@@ -116,7 +169,7 @@ fn wait4_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resul
     }
 
     // pid == 0 (caller's virtual PGID) or pid < -1 (virtual PGID -pid).
-    let (matching, all_match) = {
+    let (target_pgid, matching, all_match, ready_zombie) = {
         let map = pid_map.lock();
         let target_pgid = if pid == 0 {
             let Some(caller) = map.get_by_host(thread.pid.as_raw()) else {
@@ -129,10 +182,17 @@ fn wait4_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resul
             };
             pgid
         };
-        map.wait_children_in_pgid(thread.pid.as_raw(), target_pgid)
+        let (matching, all_match) = map.wait_children_in_pgid(thread.pid.as_raw(), target_pgid);
+        let ready_zombie = if matching.len() >= 2 && !all_match {
+            map.ready_zombie_in_pgid(thread.pid.as_raw(), target_pgid)
+        } else {
+            None
+        };
+        (target_pgid, matching, all_match, ready_zombie)
     };
 
-    match resolve_pgid_wait_target(&matching, all_match) {
+    let nohang = (options & WNOHANG_U32) != 0;
+    match resolve_pgid_wait_target(&matching, all_match, ready_zombie, nohang) {
         PgidWaitTarget::None => super::suppress(thread, syscall, Err(Errno::ECHILD)),
         PgidWaitTarget::SingleChild(host_tid) => {
             super::rewrite_entry_args(thread, syscall, |args| args[0] = host_tid as u64)
@@ -140,6 +200,11 @@ fn wait4_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resul
         PgidWaitTarget::AnyChild => {
             super::rewrite_entry_args(thread, syscall, |args| args[0] = (-1i64) as u64)
         }
+        PgidWaitTarget::NoHangZero => super::suppress(thread, syscall, Ok(0)),
+        PgidWaitTarget::Hold => Err(anyhow!(PgidWaitHold {
+            target_pgid,
+            options,
+        })),
     }
 }
 
@@ -172,7 +237,7 @@ fn waitid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
             if id < 0 {
                 return super::suppress(thread, syscall, Err(Errno::EINVAL));
             }
-            let (matching, all_match) = {
+            let (target_pgid, matching, all_match, ready_zombie) = {
                 let map = pid_map.lock();
                 let target_pgid = if id == 0 {
                     let Some(caller) = map.get_by_host(thread.pid.as_raw()) else {
@@ -182,10 +247,18 @@ fn waitid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
                 } else {
                     id
                 };
-                map.wait_children_in_pgid(thread.pid.as_raw(), target_pgid)
+                let (matching, all_match) =
+                    map.wait_children_in_pgid(thread.pid.as_raw(), target_pgid);
+                let ready_zombie = if matching.len() >= 2 && !all_match {
+                    map.ready_zombie_in_pgid(thread.pid.as_raw(), target_pgid)
+                } else {
+                    None
+                };
+                (target_pgid, matching, all_match, ready_zombie)
             };
 
-            match resolve_pgid_wait_target(&matching, all_match) {
+            let nohang = (options & WNOHANG_U32) != 0;
+            match resolve_pgid_wait_target(&matching, all_match, ready_zombie, nohang) {
                 PgidWaitTarget::None => super::suppress(thread, syscall, Err(Errno::ECHILD)),
                 PgidWaitTarget::SingleChild(host_tid) => {
                     super::rewrite_entry_args(thread, syscall, |args| {
@@ -197,6 +270,24 @@ fn waitid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
                     args[0] = P_ALL as u64;
                     args[1] = 0;
                 }),
+                PgidWaitTarget::NoHangZero => {
+                    let infop = syscall.args[2];
+                    if infop != 0 {
+                        let zeros = [0u8; std::mem::size_of::<libc::siginfo_t>()];
+                        if super::try_guest_entry(thread, syscall, |mem| {
+                            mem.write_bytes(infop, &zeros)
+                        })?
+                        .is_none()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    super::suppress(thread, syscall, Ok(0))
+                }
+                PgidWaitTarget::Hold => Err(anyhow!(PgidWaitHold {
+                    target_pgid,
+                    options,
+                })),
             }
         }
         _ => Ok(()),
@@ -204,7 +295,7 @@ fn waitid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
 }
 
 fn wait4_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
-    let Some(pid_map) = &thread.env.pid_map else {
+    let Some(pid_map) = thread.env.pid_map.clone() else {
         return Ok(());
     };
     let Ok(ret) = syscall.result else {
@@ -214,15 +305,40 @@ fn wait4_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()>
         return Ok(());
     }
     let host_pid = ret as i32;
+    let options = syscall.args[2] as u32;
+    let may_be_stop_or_cont = (options & (WUNTRACED_U32 | WCONTINUED_U32)) != 0;
+    let was_reaped = if !may_be_stop_or_cont {
+        true
+    } else {
+        let wstatus_ptr = syscall.args[1];
+        if wstatus_ptr == 0 {
+            false
+        } else {
+            super::try_guest_exit(thread, syscall, |mem| {
+                let raw = mem.read_bytes(wstatus_ptr, 4)?;
+                if raw.len() != 4 {
+                    return Err(Errno::EFAULT);
+                }
+                Ok(i32::from_ne_bytes(raw.try_into().unwrap()))
+            })?
+            .is_some_and(|st| libc::WIFEXITED(st) || libc::WIFSIGNALED(st))
+        }
+    };
     let guest_pid = {
-        let map = pid_map.lock();
+        let mut map = pid_map.lock();
+        if was_reaped {
+            map.mark_reaped(host_pid);
+        }
         map.host_to_guest(host_pid)
             .or_else(|| map.host_to_guest_tgid(host_pid))
     };
     if let Some(guest_pid) = guest_pid {
         let regs = thread.tracee.registers.load::<ExitStop>()?;
         regs.with(|r| r.result = Ok(guest_pid as u64))?;
-        trace!(host_pid, guest_pid, "Translated wait4 exit return value");
+        trace!(
+            host_pid,
+            guest_pid, was_reaped, "Translated wait4 exit return value"
+        );
     }
     Ok(())
 }
@@ -238,10 +354,11 @@ fn waitid_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()
     if infop == 0 {
         return Ok(());
     }
+    let options = syscall.args[3] as u32;
     let pid_addr = infop.wrapping_add(SIGINFO_SI_PID_OFFSET as u64);
     let Some(bytes) = super::try_guest_exit(thread, syscall, |mem| {
-        let raw = mem.read_bytes(pid_addr, 4)?;
-        if raw.len() != 4 {
+        let raw = mem.read_bytes(infop, SIGINFO_SI_PID_OFFSET + 4)?;
+        if raw.len() != SIGINFO_SI_PID_OFFSET + 4 {
             return Err(Errno::EFAULT);
         }
         Ok(raw)
@@ -249,13 +366,33 @@ fn waitid_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()
     else {
         return Ok(());
     };
-    let host_pid = i32::from_ne_bytes(bytes.try_into().unwrap());
+    let si_code = i32::from_ne_bytes(
+        bytes[SIGINFO_SI_CODE_OFFSET..SIGINFO_SI_CODE_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let host_pid = i32::from_ne_bytes(
+        bytes[SIGINFO_SI_PID_OFFSET..SIGINFO_SI_PID_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    );
     if host_pid > 0 {
-        let guest_pid = pid_map.lock().host_to_guest_tgid(host_pid).unwrap_or(0);
+        let is_reaped =
+            (options & WNOWAIT_U32) == 0 && matches!(si_code, CLD_EXITED | CLD_KILLED | CLD_DUMPED);
+        let guest_pid = {
+            let mut map = pid_map.lock();
+            if is_reaped {
+                map.mark_reaped(host_pid);
+            }
+            map.host_to_guest_tgid(host_pid).unwrap_or(0)
+        };
         let _ = super::try_guest_exit(thread, syscall, |mem| {
             mem.write_bytes(pid_addr, &guest_pid.to_ne_bytes())
         })?;
-        trace!(host_pid, guest_pid, "Translated waitid siginfo_t.si_pid");
+        trace!(
+            host_pid,
+            guest_pid, is_reaped, "Translated waitid siginfo_t.si_pid"
+        );
     }
     Ok(())
 }
@@ -284,18 +421,29 @@ mod tests {
 
     #[test]
     fn test_resolve_pgid_wait_target() {
-        assert_eq!(resolve_pgid_wait_target(&[], false), PgidWaitTarget::None);
         assert_eq!(
-            resolve_pgid_wait_target(&[200], false),
+            resolve_pgid_wait_target(&[], false, None, false),
+            PgidWaitTarget::None
+        );
+        assert_eq!(
+            resolve_pgid_wait_target(&[200], false, None, false),
             PgidWaitTarget::SingleChild(200)
         );
         assert_eq!(
-            resolve_pgid_wait_target(&[200, 300], true),
+            resolve_pgid_wait_target(&[200, 300], true, None, false),
             PgidWaitTarget::AnyChild
         );
         assert_eq!(
-            resolve_pgid_wait_target(&[200, 300], false),
-            PgidWaitTarget::AnyChild
+            resolve_pgid_wait_target(&[200, 300], false, Some(300), false),
+            PgidWaitTarget::SingleChild(300)
+        );
+        assert_eq!(
+            resolve_pgid_wait_target(&[200, 300], false, None, true),
+            PgidWaitTarget::NoHangZero
+        );
+        assert_eq!(
+            resolve_pgid_wait_target(&[200, 300], false, None, false),
+            PgidWaitTarget::Hold
         );
     }
 }

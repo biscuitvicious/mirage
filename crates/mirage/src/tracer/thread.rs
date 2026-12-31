@@ -181,7 +181,7 @@ impl TracedThread {
                 } else {
                     let mut syscall = CurrentSyscall::new(sys.nr, sys.args, syscall_info.state);
                     let action = super::handle::syscall_entry_stop(self, &mut syscall)?;
-                    if action != ThreadAction::HoldForScratch {
+                    if !action.holds_thread() {
                         self.work.current_syscall = Some(syscall);
                     }
 
@@ -270,7 +270,7 @@ impl TracedThread {
 
         let mut syscall = CurrentSyscall::new(sys.nr, sys.args, syscall_info.state);
         let action = super::handle::syscall_entry_stop(self, &mut syscall)?;
-        if action != ThreadAction::HoldForScratch {
+        if !action.holds_thread() {
             self.work.current_syscall = Some(syscall);
         }
 
