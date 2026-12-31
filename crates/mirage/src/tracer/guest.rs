@@ -668,6 +668,10 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
         nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP)
             .map_err(|e| anyhow!("raise SIGSTOP: {e}"))?;
 
+        if payload.init_mode {
+            refresh_bionic_cached_pid_after_init();
+        }
+
         // Announce the inherited fds before the env deserializes, so
         // `InheritedFd` values validate against the parent's list.
         INHERITED_FDS.get_or_init(|| std::sync::Mutex::new(payload.inherit_fds.clone()));
@@ -732,6 +736,45 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
         }
     }
 }
+
+/// Updates Android Bionic's `pthread_internal_t::{tid, cached_pid_}` after
+/// seccomp + `PidMap` are active for `--init` in-guest closures.
+///
+/// In-guest closures do not re-exec after installing the seccomp filter, so
+/// Bionic's `__libc_init` already cached the host PID before `SYS_getpid`
+/// began returning guest PID `1`. Only writes when both adjacent fields match
+/// `stale_pid` verbatim so layout changes fail safe as a no-op.
+#[cfg(target_os = "android")]
+fn refresh_bionic_cached_pid_after_init() {
+    // SAFETY: `libc::getpid()` and `SYS_getpid` are side-effect-free queries.
+    let stale_pid = unsafe { libc::getpid() };
+    let guest_pid = unsafe { libc::syscall(libc::SYS_getpid) as i32 };
+    if guest_pid <= 0 || stale_pid == guest_pid {
+        return;
+    }
+    // Layout in Bionic `pthread_internal_t` (64-bit Android):
+    //   offset 0:  next (8 bytes)
+    //   offset 8:  prev (8 bytes)
+    //   offset 16: tid (i32, 4 bytes)
+    //   offset 20: cached_pid_:31 | vforked_:1 (u32, 4 bytes)
+    let self_pt = unsafe { libc::pthread_self() } as *mut u32;
+    if self_pt.is_null() {
+        return;
+    }
+    unsafe {
+        let tid_ptr = self_pt.add(4) as *mut i32;
+        let cached_ptr = self_pt.add(5);
+        let cur_tid = tid_ptr.read();
+        let cur_cached = cached_ptr.read();
+        if cur_tid == stale_pid && (cur_cached & 0x7fff_ffff) == (stale_pid as u32) {
+            tid_ptr.write(guest_pid);
+            cached_ptr.write((cur_cached & 0x8000_0000) | (guest_pid as u32));
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn refresh_bionic_cached_pid_after_init() {}
 
 /// A live in-guest task: the running closure guest plus the result memfd.
 /// The piped stdio ends are reachable through [`GuestTask::child`] while it

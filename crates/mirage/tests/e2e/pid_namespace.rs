@@ -819,6 +819,8 @@ fn test_init_mode_fork_clone_return_values_and_wait4_waitid(
                 libc::close(p2c[1]);
             }
             SIG_USR1_COUNT.store(0, Ordering::Release);
+            let mut tid_slot = 0i32;
+            let set_tid_ret = unsafe { sys::set_tid_address(&mut tid_slot) };
             let raised = unsafe { libc::raise(libc::SIGUSR1) };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while SIG_USR1_COUNT.load(Ordering::Acquire) < 1 && std::time::Instant::now() < deadline
@@ -826,7 +828,13 @@ fn test_init_mode_fork_clone_return_values_and_wait4_waitid(
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let my_guest_pid = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
-            let report = [my_guest_pid, raised, SIG_USR1_COUNT.load(Ordering::Acquire)];
+            let set_tid_ok = set_tid_ret.unwrap_or(-1) as i32;
+            let report = [
+                my_guest_pid,
+                set_tid_ok,
+                raised,
+                SIG_USR1_COUNT.load(Ordering::Acquire),
+            ];
             unsafe {
                 libc::write(
                     c2p[1],
@@ -845,6 +853,7 @@ fn test_init_mode_fork_clone_return_values_and_wait4_waitid(
             libc::close(p2c[0]);
         }
         let child_guest_pid = read_i32(c2p[0]);
+        let child_set_tid_ret = read_i32(c2p[0]);
         let child_raised = read_i32(c2p[0]);
         let child_sig_count = read_i32(c2p[0]);
         unsafe { libc::close(c2p[0]) };
@@ -855,6 +864,11 @@ fn test_init_mode_fork_clone_return_values_and_wait4_waitid(
             format!("got fork_ret={fork_ret}"),
         );
         p.expect_eq("fork_ret == child sys::getpid()", fork_ret, child_guest_pid);
+        p.expect_eq(
+            "child set_tid_address() == child_guest_pid",
+            child_set_tid_ret,
+            child_guest_pid,
+        );
         p.expect_eq("child raise(SIGUSR1) == 0", child_raised, 0);
         p.check(
             "child raise(SIGUSR1) delivered",

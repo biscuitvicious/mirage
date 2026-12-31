@@ -61,6 +61,13 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     let span = debug_span!("entry stop", pid = %thread.pid, sysnr = %syscall.nr);
     let _ = span.enter();
 
+    if let Some(restored_arg0) =
+        apply_aarch64_restart_arg0(&mut thread.work.pending.aarch64_restart_arg0, syscall)
+    {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        regs.with(|r| r.syscall.args[0] = restored_arg0)?;
+    }
+
     // Perform universal decoding (uses syscall.args from PTRACE_GET_SYSCALL_INFO)
     if let Ok(decoded) =
         crate::registry::GLOBAL_REGISTRY.decode(syscall.nr, &syscall.args, &thread.tracee)
@@ -212,6 +219,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
                 pid::clone_return_exit(thread, &syscall)?;
             }
         }
+        set_tid_address if init_mode => pid::set_tid_address_exit(thread, &syscall)?,
         wait4 | waitid if init_mode => wait::wait_exit(thread, &syscall)?,
         unshare => identity::unshare_exit(thread, &syscall),
         pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
@@ -300,11 +308,56 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     Ok(())
 }
 
+/// Returns `true` if a raw kernel syscall return value is one of Linux's
+/// internal restart codes (`-ERESTARTSYS` = `-512` through
+/// `-ERESTART_RESTARTBLOCK` = `-516`).
+#[cfg(any(target_arch = "aarch64", test))]
+fn is_kernel_restart_rval(rval: i64) -> bool {
+    (-516..=-512).contains(&rval)
+}
+
+/// Returns the rewritten `arg0` recorded on `syscall`, if any (either from
+/// [`rewrite_entry_args`] or from a `path_rewrites` entry targeting `arg_idx 0`).
+#[cfg(any(target_arch = "aarch64", test))]
+fn rewritten_arg0_of(syscall: &CurrentSyscall) -> Option<u64> {
+    syscall.tracked.rewritten_arg0.or_else(|| {
+        syscall
+            .tracked
+            .path_rewrites
+            .iter()
+            .find(|r| r.arg_idx == 0)
+            .map(|r| r.scratch_address)
+    })
+}
+
+/// Consumes any pending `aarch64` restart `arg0` snapshot; if the current
+/// entry stop matches `(nr, state, rewritten_arg0)`, restores `syscall.args[0]`
+/// to the guest's original value and returns it so `EntryStop` registers are
+/// updated too.
+fn apply_aarch64_restart_arg0(
+    pending: &mut Option<super::work_state::Aarch64RestartArg0>,
+    syscall: &mut CurrentSyscall,
+) -> Option<u64> {
+    let restart = pending.take()?;
+    if syscall.nr == restart.nr
+        && syscall.state == restart.state
+        && syscall.args[0] == restart.rewritten_arg0
+    {
+        syscall.args[0] = restart.original_arg0;
+        Some(restart.original_arg0)
+    } else {
+        None
+    }
+}
+
 /// Restores syscall argument registers that Mirage rewrote at syscall entry
 /// (e.g. path/struct pointers into `TracerScratchArea`) back to the guest's
 /// original values so every traced syscall (including failed `execve`) adheres
 /// strictly to the x86_64/aarch64 Linux syscall ABI.
-fn restore_syscall_arg_registers(thread: &TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+fn restore_syscall_arg_registers(
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
+) -> Result<()> {
     if syscall.tracked.scratch_allocations.is_empty()
         && syscall.tracked.path_rewrites.is_empty()
         && !syscall.tracked.args_rewritten
@@ -321,6 +374,22 @@ fn restore_syscall_arg_registers(thread: &TracedThread, syscall: &CurrentSyscall
     }
     #[cfg(target_arch = "aarch64")]
     {
+        // On aarch64, modern kernels copy `x0` into `orig_x0` after entry stop
+        // and do not allow resetting `orig_x0` via `PTRACE_SETREGSET`, so a
+        // syscall interrupted by `-ERESTARTSYS`..`-ERESTART_RESTARTBLOCK` will
+        // re-enter with the rewritten `x0`. Save the mapping so the next entry
+        // stop restores the guest's original `arg0`.
+        if is_kernel_restart_rval(native.regs[0] as i64)
+            && let Some(rewritten_arg0) = rewritten_arg0_of(syscall)
+        {
+            thread.work.pending.aarch64_restart_arg0 =
+                Some(super::work_state::Aarch64RestartArg0 {
+                    nr: syscall.nr,
+                    state: syscall.state,
+                    rewritten_arg0,
+                    original_arg0: syscall.args[0],
+                });
+        }
         // On aarch64, x0 carries the syscall return value and MUST NOT be
         // overwritten; x1..x5 are callee-preserved across syscalls.
         native.regs[1..6].copy_from_slice(&syscall.args[1..6]);
@@ -335,7 +404,10 @@ pub(super) fn rewrite_entry_args(
     mut updates: impl FnMut(&mut [u64; 6]),
 ) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
-    regs.with(|r| updates(&mut r.syscall.args))?;
+    let saved = regs.with(|r| updates(&mut r.syscall.args))?;
+    if saved.syscall.args[0] != syscall.args[0] {
+        syscall.tracked.rewritten_arg0 = Some(saved.syscall.args[0]);
+    }
     syscall.tracked.args_rewritten = true;
     Ok(())
 }
@@ -428,4 +500,88 @@ fn inject_suppression(
     })?;
 
     Ok(ControlFlow::Break(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracee::syscall_info::ProgramState;
+    use crate::tracer::work_state::{Aarch64RestartArg0, PathRewrite};
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_is_kernel_restart_rval() {
+        assert!(!is_kernel_restart_rval(-511));
+        for code in -516..=-512 {
+            assert!(is_kernel_restart_rval(code));
+        }
+        assert!(!is_kernel_restart_rval(-517));
+        assert!(!is_kernel_restart_rval(-(Errno::EINTR as i64)));
+        assert!(!is_kernel_restart_rval(0));
+    }
+
+    #[test]
+    fn test_rewritten_arg0_of() {
+        let state = ProgramState {
+            pc: 0x100,
+            sp: 0x200,
+        };
+        let mut sc = CurrentSyscall::new(wait4, [4, 0, 0, 0, 0, 0], state);
+        assert_eq!(rewritten_arg0_of(&sc), None);
+
+        sc.tracked.path_rewrites.push(PathRewrite {
+            arg_idx: 0,
+            original_guest_path: PathBuf::from("/a"),
+            resolved_guest_path: PathBuf::from("/a"),
+            host_path: PathBuf::from("/h/a"),
+            scratch_address: 0x7000,
+            is_virtualized: true,
+        });
+        assert_eq!(rewritten_arg0_of(&sc), Some(0x7000));
+
+        // Explicit `rewritten_arg0` takes precedence.
+        sc.tracked.rewritten_arg0 = Some(9999);
+        assert_eq!(rewritten_arg0_of(&sc), Some(9999));
+    }
+
+    #[test]
+    fn test_apply_aarch64_restart_arg0_matches_and_mismatches() {
+        let state = ProgramState {
+            pc: 0x100,
+            sp: 0x200,
+        };
+        let restart = Aarch64RestartArg0 {
+            nr: wait4,
+            state,
+            rewritten_arg0: 12345,
+            original_arg0: 4,
+        };
+
+        // Matching restart restores original arg0 and consumes pending state.
+        let mut pending = Some(restart);
+        let mut sc = CurrentSyscall::new(wait4, [12345, 0, 0, 0, 0, 0], state);
+        assert_eq!(apply_aarch64_restart_arg0(&mut pending, &mut sc), Some(4));
+        assert_eq!(sc.args[0], 4);
+        assert!(pending.is_none());
+
+        // Mismatched nr, state, or arg0 discards pending without mutating args[0].
+        for (nr, st, a0) in [
+            (waitid, state, 12345),
+            (
+                wait4,
+                ProgramState {
+                    pc: 0x104,
+                    sp: 0x200,
+                },
+                12345,
+            ),
+            (wait4, state, 777),
+        ] {
+            let mut pending = Some(restart);
+            let mut sc = CurrentSyscall::new(nr, [a0, 0, 0, 0, 0, 0], st);
+            assert_eq!(apply_aarch64_restart_arg0(&mut pending, &mut sc), None);
+            assert_eq!(sc.args[0], a0);
+            assert!(pending.is_none());
+        }
+    }
 }

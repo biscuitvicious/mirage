@@ -85,6 +85,26 @@ pub struct WorkState {
     pub pending: PendingWorkState,
 }
 
+/// Saved mapping for an `aarch64` syscall whose rewritten `arg0` (`x0`) was
+/// interrupted by a kernel restart return (`-ERESTARTSYS`..`-ERESTART_RESTARTBLOCK`).
+///
+/// Modern `arm64` kernels sync `pt_regs.orig_x0 = regs[0]` after entry stop and
+/// do not expose `orig_x0` to `PTRACE_SETREGSET`, so `do_signal()` restarts the
+/// syscall with `x0 = rewritten_arg0`. When the next entry stop matches
+/// `(nr, state, rewritten_arg0)`, `handle.rs` restores `original_arg0` before
+/// decoding or running handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aarch64RestartArg0 {
+    /// Syscall number whose `arg0` was rewritten.
+    pub nr: Sysnr,
+    /// Tracee program state (`pc`, `sp`) of the interrupted syscall.
+    pub state: ProgramState,
+    /// Rewritten `arg0` value expected if the kernel restarts from `orig_x0`.
+    pub rewritten_arg0: u64,
+    /// Original guest `arg0` value to restore on restart re-entry.
+    pub original_arg0: u64,
+}
+
 /// Per-thread pending actions that persist across ptrace stops until consumed.
 #[derive(Default, Debug)]
 pub struct PendingWorkState {
@@ -111,6 +131,10 @@ pub struct PendingWorkState {
     /// child's initial `PTRACE_EVENT_STOP` (guaranteed to run after kernel
     /// `schedule_tail()` wrote `host_tid`, before any child user instruction).
     pub child_settid: Option<(u64, i32)>,
+
+    /// Saved `arg0` recovery state for an `aarch64` syscall returning a kernel
+    /// restart errno (`-ERESTARTSYS`..`-ERESTART_RESTARTBLOCK`).
+    pub aarch64_restart_arg0: Option<Aarch64RestartArg0>,
 
     /// Exit status captured when exit_group() is called.
     pub exit_group_status: Option<i32>,
@@ -204,6 +228,10 @@ pub struct TrackedSyscallState {
     /// at entry (e.g. `kill`/`tkill`/`tgkill` PID translation) and must be
     /// restored to `syscall.args` at exit to preserve the Linux syscall ABI.
     pub args_rewritten: bool,
+
+    /// Rewritten `arg0` value when a non-path entry handler replaced `arg0`
+    /// (used on `aarch64` to recover from kernel `orig_x0` syscall restarts).
+    pub rewritten_arg0: Option<u64>,
 
     /// Records path argument rewrites from syscall entry for use by exit
     /// handlers.

@@ -41,31 +41,44 @@ pub fn get_pid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
     Ok(())
 }
 
-/// Translates the return value of `clone`/`clone3`/`fork`/`vfork` from the
-/// kernel-allocated `host_child_tid` to the virtual `guest_tid` in `--init`
-/// mode.
-pub fn clone_return_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+/// Translates a host TID/PID syscall return value (`Ok(host_id)` with
+/// `host_id > 0`) to its virtual `guest_tid` via `PidMap::host_to_guest`.
+fn translate_tid_return_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     let Some(pid_map) = &thread.env.pid_map else {
         return Ok(());
     };
-    let Ok(host_child) = syscall.result else {
+    let Ok(host_tid) = syscall.result else {
         return Ok(());
     };
-    if host_child == 0 {
+    if host_tid == 0 {
         return Ok(());
     }
-    if let Some(guest_tid) = pid_map.lock().host_to_guest(host_child as i32) {
+    if let Some(guest_tid) = pid_map.lock().host_to_guest(host_tid as i32) {
         let regs = thread
             .tracee
             .registers
             .load::<crate::tracee::registers::ExitStop>()?;
         regs.with(|r| r.result = Ok(guest_tid as u64))?;
         trace!(
-            host_child,
+            host_tid,
             guest_tid,
             sysnr = %syscall.nr,
-            "Translated clone/fork exit return value"
+            "Translated TID exit return value"
         );
     }
     Ok(())
+}
+
+/// Translates the return value of `clone`/`clone3`/`fork`/`vfork` from the
+/// kernel-allocated `host_child_tid` to the virtual `guest_tid` in `--init`
+/// mode.
+pub fn clone_return_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    translate_tid_return_exit(thread, syscall)
+}
+
+/// Translates the return value of `set_tid_address` from `host_tid` to
+/// `guest_tid` in `--init` mode so musl's `_Fork()` stores the virtual TID in
+/// `self->tid` (used by `raise()` -> `tkill`).
+pub fn set_tid_address_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    translate_tid_return_exit(thread, syscall)
 }

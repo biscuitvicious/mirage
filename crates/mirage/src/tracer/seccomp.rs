@@ -383,6 +383,7 @@ pub const SECCOMP_INIT_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::getsid,
     Sysnr::setpgid,
     Sysnr::setsid,
+    Sysnr::set_tid_address,
 ];
 
 /// Check if a syscall number is in the base (VFS-mode) seccomp trace list.
