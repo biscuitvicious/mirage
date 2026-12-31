@@ -5,6 +5,7 @@
 | File | Topic | Status | Notes |
 |------|-------|--------|-------|
 | `done/GAUNTLET_REDESIGN.md` | Gauntlet type-state + Command refactor | **Complete** | Migrated to `done/`. Final design uses `Arc<GauntletTemp>` instead of type-state. |
+| `GAUNTLET_COMPOSABLE_HARNESS.md` | Composable Gauntlet harness redesign & incremental E2E migration (Steps 1–7) | **Open** | Collapses `Runner` into `Gauntlet`, adds `FsTree`, `MountSpec`, `gauntlet_lib_test`/`caps`, composable FS/output assertions, `gauntlet_probe!`, and CLI/process/async parity in 7 vertical slices. |
 | `done/E2E_ANDROID.md` | Remote ADB E2E Testing Plan | **Complete** | Migrated to `done/`. All 4 phases implemented. |
 | `done/THREADING_TODO.md` | Pthread tracing (CLONE event semantics, etc.) | **Complete** | Migrated to `done/`. All P0/P1/P2 items implemented: tgid tracking, `Arc<RefCell<ProcessEnvironment>>`, readdir session keying by tgid, bump-offset scratch allocator, exit_group interception, PTRACE_EVENT_EXEC cleanup, signal audit. |
 | `done/VFS_OPTIMIZATIONS_TODO.md` | VFS perf phase 1 (ancestor cache, etc.) | **Complete** | Migrated to `done/`. All 3 optimizations done. |
