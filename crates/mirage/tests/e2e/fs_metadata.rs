@@ -7,7 +7,7 @@ use std::{
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
-use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use mirage::AccessMode;
 use nix::{
     errno::Errno,
     unistd::{getgid, getuid},
@@ -975,11 +975,10 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
         return Ok(());
     }
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures: Vec<String> = Vec::new();
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-
+    gauntlet_probe!(&gauntlet, |probe| {
+        fn last_errno() -> i32 {
+            io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        }
         let sys_setxattr =
             |nr: libc::c_long, path: &CStr, name: &CStr, val: &[u8]| -> (libc::c_long, i32) {
                 let rc = unsafe {
@@ -992,7 +991,7 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                         0i32,
                     )
                 };
-                (rc, if rc < 0 { last_err() } else { 0 })
+                (rc, if rc < 0 { last_errno() } else { 0 })
             };
         let sys_getxattr =
             |nr: libc::c_long, path: &CStr, name: &CStr, buf: &mut [u8]| -> (libc::c_long, i32) {
@@ -1005,16 +1004,16 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                         buf.len(),
                     )
                 };
-                (rc, if rc < 0 { last_err() } else { 0 })
+                (rc, if rc < 0 { last_errno() } else { 0 })
             };
         let sys_listxattr =
             |nr: libc::c_long, path: &CStr, buf: &mut [u8]| -> (libc::c_long, i32) {
                 let rc = unsafe { libc::syscall(nr, path.as_ptr(), buf.as_mut_ptr(), buf.len()) };
-                (rc, if rc < 0 { last_err() } else { 0 })
+                (rc, if rc < 0 { last_errno() } else { 0 })
             };
         let sys_removexattr = |nr: libc::c_long, path: &CStr, name: &CStr| -> (libc::c_long, i32) {
             let rc = unsafe { libc::syscall(nr, path.as_ptr(), name.as_ptr()) };
-            (rc, if rc < 0 { last_err() } else { 0 })
+            (rc, if rc < 0 { last_errno() } else { 0 })
         };
 
         let sys_fsetxattr = |fd: i32, name: &CStr, val: &[u8]| -> (libc::c_long, i32) {
@@ -1028,7 +1027,7 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                     0i32,
                 )
             };
-            (rc, if rc < 0 { last_err() } else { 0 })
+            (rc, if rc < 0 { last_errno() } else { 0 })
         };
         let sys_fgetxattr = |fd: i32, name: &CStr, buf: &mut [u8]| -> (libc::c_long, i32) {
             let rc = unsafe {
@@ -1040,26 +1039,24 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                     buf.len(),
                 )
             };
-            (rc, if rc < 0 { last_err() } else { 0 })
+            (rc, if rc < 0 { last_errno() } else { 0 })
         };
         let sys_flistxattr = |fd: i32, buf: &mut [u8]| -> (libc::c_long, i32) {
             let rc =
                 unsafe { libc::syscall(libc::SYS_flistxattr, fd, buf.as_mut_ptr(), buf.len()) };
-            (rc, if rc < 0 { last_err() } else { 0 })
+            (rc, if rc < 0 { last_errno() } else { 0 })
         };
         let sys_fremovexattr = |fd: i32, name: &CStr| -> (libc::c_long, i32) {
             let rc = unsafe { libc::syscall(libc::SYS_fremovexattr, fd, name.as_ptr()) };
-            (rc, if rc < 0 { last_err() } else { 0 })
+            (rc, if rc < 0 { last_errno() } else { 0 })
         };
 
-        let check_eq = |failures: &mut Vec<String>,
-                        label: &str,
-                        got: (libc::c_long, i32),
-                        exp: (libc::c_long, i32)| {
-            if got != exp {
-                failures.push(format!("{label}: expected {exp:?}, got {got:?}"));
-            }
-        };
+        let check_eq =
+            |probe: &mut Probe, label: &str, got: (libc::c_long, i32), exp: (libc::c_long, i32)| {
+                if got != exp {
+                    probe.fail(format!("{label}: expected {exp:?}, got {got:?}"));
+                }
+            };
 
         let mut buf = [0u8; 256];
         let mut lbuf = [0u8; 256];
@@ -1072,14 +1069,14 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
             let lkey = c"user.ltest";
 
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s1 setxattr(target)",
                 sys_setxattr(libc::SYS_setxattr, target, key, b"target-val"),
                 (0, 0),
             );
             let (n, err) = sys_getxattr(libc::SYS_getxattr, target, key, &mut buf);
             if n != 10 || &buf[..10] != b"target-val" {
-                failures.push(format!(
+                probe.fail(format!(
                     "s1 getxattr(target): expected b\"target-val\", got (n={n}, err={err})"
                 ));
             }
@@ -1089,20 +1086,20 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                     .windows(key.to_bytes_with_nul().len())
                     .any(|w| w == key.to_bytes_with_nul())
             {
-                failures.push(format!(
+                probe.fail(format!(
                     "s1 listxattr(target): expected user.mirage, got (ln={ln}, err={lerr})"
                 ));
             }
 
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s1 lsetxattr(other)",
                 sys_setxattr(libc::SYS_lsetxattr, other, lkey, b"lval"),
                 (0, 0),
             );
             let (n, err) = sys_getxattr(libc::SYS_lgetxattr, other, lkey, &mut buf);
             if n != 4 || &buf[..4] != b"lval" {
-                failures.push(format!(
+                probe.fail(format!(
                     "s1 lgetxattr(other): expected b\"lval\", got (n={n}, err={err})"
                 ));
             }
@@ -1112,18 +1109,18 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                     .windows(lkey.to_bytes_with_nul().len())
                     .any(|w| w == lkey.to_bytes_with_nul())
             {
-                failures.push(format!(
+                probe.fail(format!(
                     "s1 llistxattr(other): expected user.ltest, got (ln={ln}, err={lerr})"
                 ));
             }
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s1 lremovexattr(other)",
                 sys_removexattr(libc::SYS_lremovexattr, other, lkey),
                 (0, 0),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s1 lgetxattr(other) after remove",
                 sys_getxattr(libc::SYS_lgetxattr, other, lkey, &mut buf),
                 (-1, libc::ENODATA),
@@ -1137,12 +1134,12 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
 
             let (n, err) = sys_getxattr(libc::SYS_getxattr, link, key, &mut buf);
             if n != 10 || &buf[..10] != b"target-val" {
-                failures.push(format!(
+                probe.fail(format!(
                     "s2 getxattr(link): expected b\"target-val\", got (n={n}, err={err})"
                 ));
             }
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s2 lgetxattr(link)",
                 sys_getxattr(libc::SYS_lgetxattr, link, key, &mut buf),
                 (-1, libc::ENODATA),
@@ -1154,12 +1151,12 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                     .windows(key.to_bytes_with_nul().len())
                     .any(|w| w == key.to_bytes_with_nul())
             {
-                failures.push(format!(
+                probe.fail(format!(
                     "s2 llistxattr(link): unexpected (ln={ln}, err={lerr}, contains user.mirage)"
                 ));
             }
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s2 lsetxattr(link)",
                 sys_setxattr(libc::SYS_lsetxattr, link, key, b"x"),
                 (-1, libc::EPERM),
@@ -1175,18 +1172,21 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                 )
             };
             if fd < 0 {
-                failures.push(format!("s3 open(other.txt) failed: err={}", last_err()));
+                probe.fail(format!(
+                    "s3 open(other.txt) failed: err={}",
+                    probe.last_errno()
+                ));
             } else {
                 let fkey = c"user.fdtest";
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s3 fsetxattr(other)",
                     sys_fsetxattr(fd, fkey, b"fdval"),
                     (0, 0),
                 );
                 let (n, err) = sys_fgetxattr(fd, fkey, &mut buf);
                 if n != 5 || &buf[..5] != b"fdval" {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s3 fgetxattr(other): expected b\"fdval\", got (n={n}, err={err})"
                     ));
                 }
@@ -1196,18 +1196,18 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                         .windows(fkey.to_bytes_with_nul().len())
                         .any(|w| w == fkey.to_bytes_with_nul())
                 {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s3 flistxattr(other): expected user.fdtest, got (ln={ln}, err={lerr})"
                     ));
                 }
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s3 fremovexattr(other)",
                     sys_fremovexattr(fd, fkey),
                     (0, 0),
                 );
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s3 fgetxattr(other) after remove",
                     sys_fgetxattr(fd, fkey, &mut buf),
                     (-1, libc::ENODATA),
@@ -1221,25 +1221,25 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
             let ro = c"/virt_xattr/ro/ro.txt";
             let key = c"user.ro";
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s4 setxattr(ro)",
                 sys_setxattr(libc::SYS_setxattr, ro, key, b"v"),
                 (-1, libc::EROFS),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s4 lsetxattr(ro)",
                 sys_setxattr(libc::SYS_lsetxattr, ro, key, b"v"),
                 (-1, libc::EROFS),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s4 removexattr(ro)",
                 sys_removexattr(libc::SYS_removexattr, ro, key),
                 (-1, libc::EROFS),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s4 lremovexattr(ro)",
                 sys_removexattr(libc::SYS_lremovexattr, ro, key),
                 (-1, libc::EROFS),
@@ -1247,28 +1247,31 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
 
             let fd = unsafe { libc::open(ro.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if fd < 0 {
-                failures.push(format!("s4 open(ro.txt) failed: err={}", last_err()));
+                probe.fail(format!(
+                    "s4 open(ro.txt) failed: err={}",
+                    probe.last_errno()
+                ));
             } else {
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s4 fsetxattr(ro)",
                     sys_fsetxattr(fd, key, b"v"),
                     (-1, libc::EROFS),
                 );
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s4 fremovexattr(ro)",
                     sys_fremovexattr(fd, key),
                     (-1, libc::EROFS),
                 );
                 let (ln, lerr) = sys_flistxattr(fd, &mut lbuf);
                 if ln < 0 {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s4 flistxattr(ro): expected >= 0, got (ln={ln}, err={lerr})"
                     ));
                 }
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s4 fgetxattr(ro)",
                     sys_fgetxattr(fd, key, &mut buf),
                     (-1, libc::ENODATA),
@@ -1285,39 +1288,39 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
 
             // Warm VFS read cache with the lower layer path.
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s5 initial getxattr(lower)",
                 sys_getxattr(libc::SYS_getxattr, lower, key, &mut buf),
                 (-1, libc::ENODATA),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s5 setxattr(lower)",
                 sys_setxattr(libc::SYS_setxattr, lower, key, b"upper-only"),
                 (0, 0),
             );
             let (n, err) = sys_getxattr(libc::SYS_getxattr, lower, key, &mut buf);
             if n != 10 || &buf[..10] != b"upper-only" {
-                failures.push(format!("s5 getxattr(lower) after copy-up: expected b\"upper-only\", got (n={n}, err={err})"));
+                probe.fail(format!("s5 getxattr(lower) after copy-up: expected b\"upper-only\", got (n={n}, err={err})"));
             }
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s5 removexattr(lower)",
                 sys_removexattr(libc::SYS_removexattr, lower, key),
                 (0, 0),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s5 setxattr(lower) kept",
                 sys_setxattr(libc::SYS_setxattr, lower, key, b"kept-in-upper"),
                 (0, 0),
             );
 
             if let Err(e) = fs::remove_file("/virt_xattr/ovl/deleted.txt") {
-                failures.push(format!("s5 remove_file(deleted.txt) failed: {e}"));
+                probe.fail(format!("s5 remove_file(deleted.txt) failed: {e}"));
             } else {
                 check_eq(
-                    &mut failures,
+                    &mut probe,
                     "s5 getxattr(deleted)",
                     sys_getxattr(libc::SYS_getxattr, deleted, key, &mut buf),
                     (-1, libc::ENOENT),
@@ -1330,25 +1333,25 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
             let virt = c"/virt_xattr";
             let key = c"user.mirage";
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s6 getxattr(virt)",
                 sys_getxattr(libc::SYS_getxattr, virt, key, &mut buf),
                 (-1, libc::ENODATA),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s6 lgetxattr(virt)",
                 sys_getxattr(libc::SYS_lgetxattr, virt, key, &mut buf),
                 (-1, libc::ENODATA),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s6 listxattr(virt)",
                 sys_listxattr(libc::SYS_listxattr, virt, &mut lbuf),
                 (0, 0),
             );
             check_eq(
-                &mut failures,
+                &mut probe,
                 "s6 llistxattr(virt)",
                 sys_listxattr(libc::SYS_llistxattr, virt, &mut lbuf),
                 (0, 0),
@@ -1362,36 +1365,39 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                 )
             };
             if synth_raw < 0 {
-                failures.push(format!("s6 open(/virt_xattr) failed: err={}", last_err()));
+                probe.fail(format!(
+                    "s6 open(/virt_xattr) failed: err={}",
+                    probe.last_errno()
+                ));
             } else {
                 let rc = unsafe { libc::dup2(synth_raw, synth_xattr_fd) };
                 unsafe { libc::close(synth_raw) };
                 if rc != synth_xattr_fd {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s6 dup2({synth_raw}, {synth_xattr_fd}) returned {rc}: err={}",
-                        last_err()
+                        probe.last_errno()
                     ));
                 } else {
                     check_eq(
-                        &mut failures,
+                        &mut probe,
                         "s6 fgetxattr(synth)",
                         sys_fgetxattr(synth_xattr_fd, key, &mut buf),
                         (-1, libc::ENODATA),
                     );
                     check_eq(
-                        &mut failures,
+                        &mut probe,
                         "s6 flistxattr(synth)",
                         sys_flistxattr(synth_xattr_fd, &mut lbuf),
                         (0, 0),
                     );
                     check_eq(
-                        &mut failures,
+                        &mut probe,
                         "s6 fsetxattr(synth)",
                         sys_fsetxattr(synth_xattr_fd, key, b"v"),
                         (-1, libc::EBUSY),
                     );
                     check_eq(
-                        &mut failures,
+                        &mut probe,
                         "s6 fremovexattr(synth)",
                         sys_fremovexattr(synth_xattr_fd, key),
                         (-1, libc::EBUSY),
@@ -1400,14 +1406,7 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                 }
             }
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     // Host-side CoW check: lower layer must stay untouched, upper layer must carry the xattr.
     let key = c"user.cow";
@@ -1454,25 +1453,8 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         Ok(())
     });
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        #[repr(C)]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        struct KernelStatfs {
-            f_type: i64,
-            f_bsize: i64,
-            f_blocks: i64,
-            f_bfree: i64,
-            f_bavail: i64,
-            f_files: i64,
-            f_ffree: i64,
-            f_fsid: [i32; 2],
-            f_namelen: i64,
-            f_frsize: i64,
-            f_flags: i64,
-            f_spare: [i64; 4],
-        }
-        const _: () = assert!(std::mem::size_of::<KernelStatfs>() == 120);
+    gauntlet_probe!(&gauntlet, |probe| {
+        use mirage::registry::ffi::statfs as KernelStatfs;
 
         const EXPECTED_SYNTH: KernelStatfs = KernelStatfs {
             f_type: 0x0102_1994, // TMPFS_MAGIC
@@ -1489,7 +1471,6 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
             f_spare: [0; 4],
         };
 
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let sentinel_buf = || -> KernelStatfs {
             unsafe {
                 let mut buf = std::mem::MaybeUninit::<KernelStatfs>::uninit();
@@ -1502,21 +1483,8 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
             }
         };
 
-        let bad_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if bad_ptr == libc::MAP_FAILED {
-            return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
-        }
-
-        let mut failures: Vec<String> = Vec::new();
+        let guard = probe.guard_page();
+        let bad_ptr = guard.ptr();
         let virt = c"/virt_statfs";
         let sys_statfs = mirage::registry::generated::Sysnr::statfs.id() as libc::c_long;
         let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
@@ -1524,24 +1492,24 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         // 1. statfs on virtual ancestor.
         let mut sfs = sentinel_buf();
         let rc = unsafe { libc::syscall(sys_statfs, virt.as_ptr(), &mut sfs) };
-        let err = if rc < 0 { last_err() } else { 0 };
-        if (rc, err) != (0, 0) || sfs != EXPECTED_SYNTH {
-            failures.push(format!(
+        let err = if rc < 0 { probe.last_errno() } else { 0 };
+        if (rc, err) != (0, 0) || sfs.as_bytes() != EXPECTED_SYNTH.as_bytes() {
+            probe.fail(format!(
                 "s1 statfs(/virt_statfs): expected ((0, 0), {EXPECTED_SYNTH:?}), got (({rc}, {err}), {sfs:?})"
             ));
         }
 
         // 2. statfs on virtual ancestor with PROT_NONE buffer.
         let rc = unsafe { libc::syscall(sys_statfs, virt.as_ptr(), bad_ptr) };
-        let err = if rc < 0 { last_err() } else { 0 };
+        let err = if rc < 0 { probe.last_errno() } else { 0 };
         if (rc, err) != (-1, libc::EFAULT) {
-            failures.push(format!(
+            probe.fail(format!(
                 "s2 statfs(/virt_statfs, bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
             ));
         }
 
         // 3 & 4. fstatfs on synthetic FD (use high slot to avoid guest closure's result memfd).
-        let synth_statfs_fd = gauntlet::probe::find_unused_fd(200);
+        let synth_statfs_fd = probe.find_unused_fd(200);
         let synth_raw = unsafe {
             libc::open(
                 virt.as_ptr(),
@@ -1549,29 +1517,32 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
             )
         };
         if synth_raw < 0 {
-            failures.push(format!("s3 open(/virt_statfs) failed: err={}", last_err()));
+            probe.fail(format!(
+                "s3 open(/virt_statfs) failed: err={}",
+                probe.last_errno()
+            ));
         } else {
             let dup_rc = unsafe { libc::dup2(synth_raw, synth_statfs_fd) };
             unsafe { libc::close(synth_raw) };
             if dup_rc != synth_statfs_fd {
-                failures.push(format!(
+                probe.fail(format!(
                     "s3 dup2({synth_raw}, {synth_statfs_fd}) returned {dup_rc}: err={}",
-                    last_err()
+                    probe.last_errno()
                 ));
             } else {
                 let mut fbuf = sentinel_buf();
                 let rc = unsafe { libc::syscall(sys_fstatfs, synth_statfs_fd, &mut fbuf) };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (0, 0) || fbuf != EXPECTED_SYNTH {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s3 fstatfs(synth): expected ((0, 0), {EXPECTED_SYNTH:?}), got (({rc}, {err}), {fbuf:?})"
                     ));
                 }
 
                 let rc = unsafe { libc::syscall(sys_fstatfs, synth_statfs_fd, bad_ptr) };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EFAULT) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s4 fstatfs(synth, bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
                     ));
                 }
@@ -1583,9 +1554,9 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
                         std::ptr::null_mut::<libc::c_void>(),
                     )
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EFAULT) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s4 fstatfs(synth, null): expected (-1, EFAULT), got ({rc}, {err})"
                     ));
                 }
@@ -1598,41 +1569,35 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         let real_path = c"/virt_statfs/rw/file.txt";
         let mut r_path = sentinel_buf();
         let rc = unsafe { libc::syscall(sys_statfs, real_path.as_ptr(), &mut r_path) };
-        let err = if rc < 0 { last_err() } else { 0 };
+        let err = if rc < 0 { probe.last_errno() } else { 0 };
         if (rc, err) != (0, 0) || r_path.f_bsize <= 0 || r_path.f_namelen <= 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "s5 real statfs failed: rc={rc}, err={err}, buf={r_path:?}"
             ));
         }
         let real_fd = unsafe { libc::open(real_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if real_fd < 0 {
-            failures.push(format!("s5 open(file.txt) failed: err={}", last_err()));
+            probe.fail(format!(
+                "s5 open(file.txt) failed: err={}",
+                probe.last_errno()
+            ));
         } else {
             let mut r_fd = sentinel_buf();
             let rc = unsafe { libc::syscall(sys_fstatfs, real_fd, &mut r_fd) };
-            let err = if rc < 0 { last_err() } else { 0 };
+            let err = if rc < 0 { probe.last_errno() } else { 0 };
             if (rc, err) != (0, 0)
                 || r_fd.f_bsize <= 0
                 || r_fd.f_namelen <= 0
                 || r_fd.f_type != r_path.f_type
                 || r_fd.f_bsize != r_path.f_bsize
             {
-                failures.push(format!(
+                probe.fail(format!(
                     "s5 real fstatfs mismatch: rc={rc}, err={err}, fd_buf={r_fd:?}, path_buf={r_path:?}"
                 ));
             }
             unsafe { libc::close(real_fd) };
         }
-
-        unsafe { libc::munmap(bad_ptr, 4096) };
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -1654,15 +1619,11 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             Ok(())
         });
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures = Vec::new();
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-
+    gauntlet_probe!(&gauntlet, |probe| {
         let rc = unsafe { libc::mkfifo(c"/ovl/my_fifo".as_ptr(), 0o644) };
         let has_fifo = if rc == 0 {
             true
-        } else if caps::is_perm_denied(Some(last_err())) {
+        } else if caps::is_perm_denied(Some(probe.last_errno())) {
             false
         } else {
             return Err(format!("mkfifo failed: {}", io::Error::last_os_error()));
@@ -1687,7 +1648,10 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
                 )
             };
             if rc != 0 {
-                return Err(format!("newfstatat({path:?}) failed: {}", last_err()));
+                return Err(format!(
+                    "newfstatat({path:?}) failed: {}",
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                ));
             }
             Ok(st.st_ino)
         };
@@ -1704,14 +1668,17 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
                 )
             };
             if rc != 0 {
-                return Err(format!("statx({path:?}) failed: {}", last_err()));
+                return Err(format!(
+                    "statx({path:?}) failed: {}",
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                ));
             }
             Ok(stx.stx_ino)
         };
 
         let dir_fd = unsafe { libc::open(c"/ovl".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if dir_fd < 0 {
-            return Err(format!("open(/ovl) failed: {}", last_err()));
+            return Err(format!("open(/ovl) failed: {}", probe.last_errno()));
         }
         let mut by_name: std::collections::HashMap<Vec<u8>, (u64, u8)> =
             std::collections::HashMap::new();
@@ -1721,7 +1688,7 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
                 unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
             if n < 0 {
                 unsafe { libc::close(dir_fd) };
-                return Err(format!("getdents64(/ovl) failed: {}", last_err()));
+                return Err(format!("getdents64(/ovl) failed: {}", probe.last_errno()));
             }
             if n == 0 {
                 break;
@@ -1757,22 +1724,22 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             let s_ino = stat_ino(path)?;
             let sx_ino = statx_ino(path)?;
             if s_ino != sx_ino {
-                failures.push(format!("{path:?}: stat ino {s_ino} != statx ino {sx_ino}"));
+                probe.fail(format!("{path:?}: stat ino {s_ino} != statx ino {sx_ino}"));
             }
             match by_name.get(name) {
                 Some(&(d_ino, d_type)) => {
                     if d_type != expected_dtype {
-                        failures.push(format!(
+                        probe.fail(format!(
                             "{path:?}: expected d_type={expected_dtype}, got {d_type}"
                         ));
                     }
                     if d_ino != s_ino {
-                        failures.push(format!(
+                        probe.fail(format!(
                             "{path:?}: readdir d_ino {d_ino} != stat ino {s_ino}"
                         ));
                     }
                 }
-                None => failures.push(format!("{path:?}: missing from readdir")),
+                None => probe.fail(format!("{path:?}: missing from readdir")),
             }
         }
 
@@ -1781,39 +1748,39 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
         if let Some(&(d_ino, _)) = by_name.get(b".".as_slice())
             && d_ino != dot_stat
         {
-            failures.push(format!("'.' d_ino {d_ino} != stat(/ovl) {dot_stat}"));
+            probe.fail(format!("'.' d_ino {d_ino} != stat(/ovl) {dot_stat}"));
         }
         if let Some(&(d_ino, _)) = by_name.get(b"..".as_slice())
             && d_ino != dotdot_stat
         {
-            failures.push(format!("'..' d_ino {d_ino} != stat(/) {dotdot_stat}"));
+            probe.fail(format!("'..' d_ino {d_ino} != stat(/) {dotdot_stat}"));
         }
 
         let virt_stat_ino = stat_ino(c"/virt_root")?;
         let virt_fd =
             unsafe { libc::open(c"/virt_root".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if virt_fd < 0 {
-            return Err(format!("open(/virt_root) failed: {}", last_err()));
+            return Err(format!("open(/virt_root) failed: {}", probe.last_errno()));
         }
         let mut vst: libc::stat = unsafe { mem::zeroed() };
         let rc = unsafe { libc::syscall(sys_fstat, virt_fd, &mut vst as *mut libc::stat) };
         if rc != 0 || vst.st_ino != virt_stat_ino {
-            failures.push(format!(
+            probe.fail(format!(
                 "fstat(/virt_root): rc={rc}, ino={} != stat ino {virt_stat_ino}",
                 vst.st_ino
             ));
         }
         if (vst.st_mode & 0o777) != 0o555 {
-            failures.push(format!(
+            probe.fail(format!(
                 "fstat(RO virtual ancestor): expected mode 0o555, got {:o}",
                 vst.st_mode & 0o777
             ));
         }
         let rc = unsafe { libc::syscall(sys_fstat, virt_fd, 0u64) };
-        if rc != -1 || last_err() != libc::EFAULT {
-            failures.push(format!(
+        if rc != -1 || probe.last_errno() != libc::EFAULT {
+            probe.fail(format!(
                 "fstat(synth_fd, NULL): expected (-1, EFAULT), got ({rc}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         unsafe { libc::close(virt_fd) };
@@ -1843,18 +1810,12 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             }
             unsafe { libc::close(root_fd) };
             if found_virt_ino != Some(virt_stat_ino) {
-                failures.push(format!(
+                probe.fail(format!(
                     "readdir(/) virt_root d_ino {found_virt_ino:?} != stat ino {virt_stat_ino}"
                 ));
             }
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -1871,10 +1832,8 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
             fs::write(host.join("b"), "2")?;
             Ok(())
         });
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(&gauntlet, |probe| {
         const ST_RDONLY: i64 = 0x0001;
-        let mut failures = Vec::new();
         let sys_statfs = mirage::registry::generated::Sysnr::statfs.id() as libc::c_long;
         let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
 
@@ -1892,7 +1851,7 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
                 )
             };
             if rc != 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "statfs({label}) failed: {}",
                     io::Error::last_os_error()
                 ));
@@ -1900,13 +1859,13 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
             }
             let is_ro = (sfs.f_flags & ST_RDONLY) != 0;
             if is_ro != expect_ro {
-                failures.push(format!(
+                probe.fail(format!(
                     "statfs({label}): expected ST_RDONLY={expect_ro}, got f_flags={:#x}",
                     sfs.f_flags
                 ));
             }
             if expect_synthetic && (sfs.f_blocks <= 0 || sfs.f_files <= 0) {
-                failures.push(format!(
+                probe.fail(format!(
                     "statfs({label}): expected non-zero blocks/files, got blocks={}, files={}",
                     sfs.f_blocks, sfs.f_files
                 ));
@@ -1914,7 +1873,7 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
 
             let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
             if fd < 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "open({label}) failed: {}",
                     io::Error::last_os_error()
                 ));
@@ -1930,7 +1889,7 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
             };
             unsafe { libc::close(fd) };
             if rc != 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "fstatfs({label}) failed: {}",
                     io::Error::last_os_error()
                 ));
@@ -1938,25 +1897,19 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
             }
             let is_ro = (fsfs.f_flags & ST_RDONLY) != 0;
             if is_ro != expect_ro {
-                failures.push(format!(
+                probe.fail(format!(
                     "fstatfs({label}): expected ST_RDONLY={expect_ro}, got f_flags={:#x}",
                     fsfs.f_flags
                 ));
             }
             if expect_synthetic && (fsfs.f_blocks <= 0 || fsfs.f_files <= 0) {
-                failures.push(format!(
+                probe.fail(format!(
                     "fstatfs({label}): expected non-zero blocks/files, got blocks={}, files={}",
                     fsfs.f_blocks, fsfs.f_files
                 ));
             }
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -1967,51 +1920,25 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
 fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lower");
-    let ovl_upper = ovl_tmp.path().join("upper");
-    fs::create_dir_all(&ovl_lower)?;
-    fs::create_dir_all(&ovl_upper)?;
-    fs::write(ovl_lower.join("file.txt"), "hello")?;
-    fs::set_permissions(
-        ovl_lower.join("file.txt"),
-        fs::Permissions::from_mode(0o644),
-    )?;
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/virt_fc2/ovl")
+                .lower(
+                    FsTree::new()
+                        .file_with("file.txt", "hello", EntryMeta::new().mode(0o644))
+                        .symlink("link_to_ro", "/virt_fc2/ro/ro.txt"),
+                )
+                .upper_empty(),
+        )
+        .with_mount(
+            MountSpec::bind("/virt_fc2/ro")
+                .ro()
+                .tree(FsTree::new().file_with("ro.txt", "ro", EntryMeta::new().mode(0o644))),
+        );
+    let ovl_lower = gauntlet.overlay("/virt_fc2/ovl").lower("");
 
-    let ro_tmp = tempfile::tempdir()?;
-    fs::write(ro_tmp.path().join("ro.txt"), "ro")?;
-    fs::set_permissions(
-        ro_tmp.path().join("ro.txt"),
-        fs::Permissions::from_mode(0o644),
-    )?;
-
-    std::os::unix::fs::symlink("/virt_fc2/ro/ro.txt", ovl_lower.join("link_to_ro"))?;
-
-    let mounts = vec![
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/virt_fc2/ovl"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/virt_fc2/ro"),
-            host: ro_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    gauntlet_probe!(&gauntlet, |probe| {
         let sys_fchmodat2 = mirage::registry::generated::Sysnr::fchmodat2.id() as libc::c_long;
-        let mut failures = Vec::new();
 
         // 1. RO mount must return EROFS.
         let rc = unsafe {
@@ -2023,10 +1950,10 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
                 0i32,
             )
         };
-        if rc != -1 || last_err() != libc::EROFS {
-            failures.push(format!(
+        if rc != -1 || probe.last_errno() != libc::EROFS {
+            probe.fail(format!(
                 "fchmodat2(RO): expected (-1, EROFS), got ({rc}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -2041,10 +1968,10 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
             )
         };
         if rc != 0 {
-            if last_err() != libc::ENOSYS {
-                failures.push(format!(
+            if probe.last_errno() != libc::ENOSYS {
+                probe.fail(format!(
                     "fchmodat2(overlay lower): expected 0, got ({rc}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
         } else {
@@ -2052,7 +1979,7 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
                 .map(|m| m.permissions().mode() & 0o777)
                 .unwrap_or(0);
             if mode != 0o600 {
-                failures.push(format!(
+                probe.fail(format!(
                     "fchmodat2(overlay lower): expected mode 0o600, got {:o}",
                     mode
                 ));
@@ -2070,9 +1997,9 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        let err = last_err();
+        let err = probe.last_errno();
         if rc == 0 || err == libc::EROFS {
-            failures.push(format!(
+            probe.fail(format!(
                 "fchmodat2(AT_SYMLINK_NOFOLLOW -> ro): expected EOPNOTSUPP/ENOSYS, got ({rc}, {err})"
             ));
         }
@@ -2081,7 +2008,7 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
         //    must return EBUSY.
         let ro_fd = unsafe { libc::open(c"/virt_fc2/ro/ro.txt".as_ptr(), libc::O_RDONLY) };
         if ro_fd < 0 {
-            failures.push(format!("open(ro.txt) failed: {}", last_err()));
+            probe.fail(format!("open(ro.txt) failed: {}", probe.last_errno()));
         } else {
             let rc = unsafe {
                 libc::syscall(
@@ -2092,10 +2019,10 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
                     libc::AT_EMPTY_PATH,
                 )
             };
-            if rc != -1 || last_err() != libc::EROFS {
-                failures.push(format!(
+            if rc != -1 || probe.last_errno() != libc::EROFS {
+                probe.fail(format!(
                     "fchmodat2(ro_fd, '', AT_EMPTY_PATH): expected (-1, EROFS), got ({rc}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             unsafe { libc::close(ro_fd) };
@@ -2104,7 +2031,7 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
         let synth_fd =
             unsafe { libc::open(c"/virt_fc2".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if synth_fd < 0 {
-            failures.push(format!("open(/virt_fc2) failed: {}", last_err()));
+            probe.fail(format!("open(/virt_fc2) failed: {}", probe.last_errno()));
         } else {
             let rc = unsafe {
                 libc::syscall(
@@ -2115,21 +2042,15 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
                     libc::AT_EMPTY_PATH,
                 )
             };
-            if rc != -1 || last_err() != libc::EBUSY {
-                failures.push(format!(
+            if rc != -1 || probe.last_errno() != libc::EBUSY {
+                probe.fail(format!(
                     "fchmodat2(synth_fd, '', AT_EMPTY_PATH): expected (-1, EBUSY), got ({rc}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             unsafe { libc::close(synth_fd) };
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     // Verify lower file was untouched by CoW fchmodat2.
     let lower_mode = fs::metadata(ovl_lower.join("file.txt"))?
@@ -2152,94 +2073,74 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
 fn test_access_faccessat_virtual_identity_and_overlay_semantics(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/ovl_acc_s15")
+                .lower(
+                    FsTree::new()
+                        .file_with("ro444.txt", "lower_444", EntryMeta::new().mode(0o444))
+                        .file_with("exec555.txt", "#!/bin/sh\n", EntryMeta::new().mode(0o555)),
+                )
+                .upper_empty(),
+        )
+        .with_mount(
+            MountSpec::bind("/ro_acc_s15")
+                .ro()
+                .tree(FsTree::new().file_with("ro.txt", "ro_file", EntryMeta::new().mode(0o666))),
+        )
+        .with_mount(MountSpec::bind("/virt_ro_s15/child").ro())
+        .with_uid(0)
+        .with_gid(0);
+    let up = gauntlet.overlay("/ovl_acc_s15").upper("");
 
-    let tmp = tempfile::tempdir()?;
-    let lo = tmp.path().join("lo");
-    let up = tmp.path().join("up");
-    let ro = tmp.path().join("ro");
-    let virt_ro_child = tmp.path().join("virt_ro_child");
-    fs::create_dir_all(&lo)?;
-    fs::create_dir_all(&up)?;
-    fs::create_dir_all(&ro)?;
-    fs::create_dir_all(&virt_ro_child)?;
-
-    fs::write(lo.join("ro444.txt"), "lower_444")?;
-    fs::set_permissions(lo.join("ro444.txt"), fs::Permissions::from_mode(0o444))?;
-    fs::write(lo.join("exec555.txt"), "#!/bin/sh\n")?;
-    fs::set_permissions(lo.join("exec555.txt"), fs::Permissions::from_mode(0o555))?;
-    fs::write(ro.join("ro.txt"), "ro_file")?;
-    fs::set_permissions(ro.join("ro.txt"), fs::Permissions::from_mode(0o666))?;
-
-    let mounts = vec![
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/ovl_acc_s15"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-                mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
-            ],
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/ro_acc_s15"),
-            host: ro,
-            mode: Some(AccessMode::ReadOnly),
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/virt_ro_s15/child"),
-            host: virt_ro_child,
-            mode: Some(AccessMode::ReadOnly),
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage().uid(0).gid(0);
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures = Vec::new();
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    gauntlet_probe!(&gauntlet, |probe| {
         let sys_faccessat2 = mirage::registry::generated::Sysnr::faccessat2.id() as libc::c_long;
 
         // 1. As virtual root (uid=0, euid=0): W_OK on 0444 file in writable overlay -> 0 (and NO
         //    copy-up!).
         if unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::W_OK) } != 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "root access(ovl 0444, W_OK) failed: {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         //    X_OK on 0444 non-dir -> EACCES (root still needs >= 1 exec bit on files!).
         let rc_x = unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::X_OK) };
-        if rc_x != -1 || last_err() != libc::EACCES {
-            failures.push(format!(
+        if rc_x != -1 || probe.last_errno() != libc::EACCES {
+            probe.fail(format!(
                 "root access(0444, X_OK): expected (-1, EACCES), got ({rc_x}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         //    X_OK on 0555 file -> 0.
         if unsafe { libc::access(c"/ovl_acc_s15/exec555.txt".as_ptr(), libc::X_OK) } != 0 {
-            failures.push(format!("root access(0555, X_OK) failed: {}", last_err()));
+            probe.fail(format!(
+                "root access(0555, X_OK) failed: {}",
+                probe.last_errno()
+            ));
         }
         //    W_OK on RO mount -> EROFS even as virtual root!
         let rc_ro = unsafe { libc::access(c"/ro_acc_s15/ro.txt".as_ptr(), libc::W_OK) };
-        if rc_ro != -1 || last_err() != libc::EROFS {
-            failures.push(format!(
+        if rc_ro != -1 || probe.last_errno() != libc::EROFS {
+            probe.fail(format!(
                 "root access(RO mount, W_OK): expected (-1, EROFS), got ({rc_ro}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         // 2. Virtual ancestor validation: F_OK/R_OK/X_OK succeed, invalid mode -> EINVAL, RO
         //    virtual ancestor W_OK -> EROFS.
         if unsafe { libc::access(c"/virt_ro_s15".as_ptr(), libc::R_OK | libc::X_OK) } != 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "access(virtual ancestor, R_OK|X_OK) failed: {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         let rc_inv = unsafe { libc::access(c"/virt_ro_s15".as_ptr(), 0xFF) };
-        if rc_inv != -1 || last_err() != libc::EINVAL {
-            failures.push(format!(
+        if rc_inv != -1 || probe.last_errno() != libc::EINVAL {
+            probe.fail(format!(
                 "access(virtual ancestor, 0xFF): expected (-1, EINVAL), got ({rc_inv}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         let rc_bad_flag = unsafe {
@@ -2251,23 +2152,23 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
                 0x8000,
             )
         };
-        if rc_bad_flag != -1 || last_err() != libc::EINVAL {
-            failures.push(format!(
+        if rc_bad_flag != -1 || probe.last_errno() != libc::EINVAL {
+            probe.fail(format!(
                 "faccessat2 invalid flag: expected (-1, EINVAL), got ({rc_bad_flag}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         // 3. Drop ruid to 1000 while keeping euid=0: access() checks ruid=1000 -> EACCES on 0444
         //    file; faccessat2(..., AT_EACCESS) checks euid=0 -> 0!
         if unsafe { libc::setreuid(1000, 0) } != 0 {
-            return Err(format!("setreuid(1000, 0) failed: {}", last_err()));
+            return Err(format!("setreuid(1000, 0) failed: {}", probe.last_errno()));
         }
         let rc_real = unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::W_OK) };
-        if rc_real != -1 || last_err() != libc::EACCES {
-            failures.push(format!(
+        if rc_real != -1 || probe.last_errno() != libc::EACCES {
+            probe.fail(format!(
                 "access(ruid=1000, euid=0, 0444, W_OK): expected (-1, EACCES), got ({rc_real}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         let rc_eff = unsafe {
@@ -2280,18 +2181,12 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
             )
         };
         if rc_eff != 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "faccessat2(ruid=1000, euid=0, 0444, W_OK, AT_EACCESS): expected 0, got ({rc_eff}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     assert!(
         !up.join("ro444.txt").exists(),

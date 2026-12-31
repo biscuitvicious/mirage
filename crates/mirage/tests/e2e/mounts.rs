@@ -1,11 +1,8 @@
-use std::{
-    fs::{self, read_to_string, write},
-    io,
-};
+use std::fs::{self, read_to_string, write};
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
-use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use mirage::AccessMode;
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -698,129 +695,127 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
     }
     let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = gauntlet.mirage();
-    let probe =
-        register_guest_entrypoint!(&mirage, |allow_fifo: bool| -> GuestResult<(), String> {
-            let mut failures = Vec::new();
-            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    gauntlet_probe!(&gauntlet, allow_fifo, |probe, allow_fifo: bool| {
+        // 1. RO overlay mount root rejects chmod & utimensat with EROFS.
+        let rc = unsafe { libc::chmod(c"/ro_ovl_s13".as_ptr(), 0o700) };
+        if rc != -1 || probe.last_errno() != libc::EROFS {
+            probe.fail(format!(
+                "chmod(ro_ovl_root): expected (-1, EROFS), got ({rc}, {})",
+                probe.last_errno()
+            ));
+        }
 
-            // 1. RO overlay mount root rejects chmod & utimensat with EROFS.
-            let rc = unsafe { libc::chmod(c"/ro_ovl_s13".as_ptr(), 0o700) };
-            if rc != -1 || last_err() != libc::EROFS {
-                failures.push(format!(
-                    "chmod(ro_ovl_root): expected (-1, EROFS), got ({rc}, {})",
-                    last_err()
-                ));
-            }
-
-            let read_dir_entries =
-                |path: &std::ffi::CStr| -> std::result::Result<Vec<(String, u8, u64)>, String> {
-                    let dir = unsafe { libc::opendir(path.as_ptr()) };
-                    if dir.is_null() {
-                        return Err(format!("opendir({path:?}) failed: {}", last_err()));
-                    }
-                    let mut out = Vec::new();
-                    loop {
-                        let ent = unsafe { libc::readdir(dir) };
-                        if ent.is_null() {
-                            break;
-                        }
-                        let ent_ref = unsafe { &*ent };
-                        let name = unsafe { std::ffi::CStr::from_ptr(ent_ref.d_name.as_ptr()) }
-                            .to_string_lossy()
-                            .into_owned();
-                        out.push((name, ent_ref.d_type, ent_ref.d_ino));
-                    }
-                    unsafe { libc::closedir(dir) };
-                    Ok(out)
-                };
-
-            // 2. File bind mount readdir reports DT_REG / DT_FIFO and matching d_ino!
-            let bound_stat_ino = fs::symlink_metadata("/fb_s13/bound.txt")
-                .map_err(|e| format!("stat bound.txt: {e}"))?
-                .ino();
-            let entries = read_dir_entries(c"/fb_s13")?;
-            match entries.iter().find(|(n, _, _)| n == "bound.txt") {
-                Some((_, d_type, d_ino)) => {
-                    if *d_type != libc::DT_REG {
-                        failures.push(format!(
-                            "bound.txt readdir d_type: expected DT_REG ({}), got {d_type}",
-                            libc::DT_REG
-                        ));
-                    }
-                    if *d_ino != bound_stat_ino {
-                        failures.push(format!(
-                            "bound.txt readdir d_ino {d_ino} != stat ino {bound_stat_ino}"
-                        ));
-                    }
-                }
-                None => failures.push("bound.txt missing from /fb_s13 readdir".into()),
-            }
-            if allow_fifo {
-                match entries.iter().find(|(n, _, _)| n == "bound.fifo") {
-                    Some((_, d_type, _)) if *d_type == libc::DT_FIFO => {}
-                    other => failures.push(format!(
-                        "bound.fifo readdir expected DT_FIFO, got {other:?}"
-                    )),
-                }
-
-                // 3. Sub-path under non-dir bind mount (FIFO) -> ENOTDIR.
-                let sub_err = fs::symlink_metadata("/fb_s13/bound.fifo/sub")
-                    .err()
-                    .and_then(|e| e.raw_os_error());
-                if sub_err != Some(libc::ENOTDIR) {
-                    failures.push(format!(
-                        "sub-path under FIFO bind expected ENOTDIR, got {sub_err:?}"
+        let read_dir_entries =
+            |path: &std::ffi::CStr| -> std::result::Result<Vec<(String, u8, u64)>, String> {
+                let dir = unsafe { libc::opendir(path.as_ptr()) };
+                if dir.is_null() {
+                    return Err(format!(
+                        "opendir({path:?}) failed: {}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
                     ));
                 }
-            } else {
-                // 3. Fallback when SELinux forbids mkfifo: sub-path under file bind -> ENOTDIR.
-                let sub_err = fs::symlink_metadata("/fb_s13/bound.txt/sub")
-                    .err()
-                    .and_then(|e| e.raw_os_error());
-                if sub_err != Some(libc::ENOTDIR) {
-                    failures.push(format!(
-                        "sub-path under file bind expected ENOTDIR, got {sub_err:?}"
+                let mut out = Vec::new();
+                loop {
+                    let ent = unsafe { libc::readdir(dir) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    let ent_ref = unsafe { &*ent };
+                    let name = unsafe { std::ffi::CStr::from_ptr(ent_ref.d_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((name, ent_ref.d_type, ent_ref.d_ino));
+                }
+                unsafe { libc::closedir(dir) };
+                Ok(out)
+            };
+
+        // 2. File bind mount readdir reports DT_REG / DT_FIFO and matching d_ino!
+        let bound_stat_ino = fs::symlink_metadata("/fb_s13/bound.txt")
+            .map_err(|e| format!("stat bound.txt: {e}"))?
+            .ino();
+        let entries = read_dir_entries(c"/fb_s13")?;
+        match entries.iter().find(|(n, _, _)| n == "bound.txt") {
+            Some((_, d_type, d_ino)) => {
+                if *d_type != libc::DT_REG {
+                    probe.fail(format!(
+                        "bound.txt readdir d_type: expected DT_REG ({}), got {d_type}",
+                        libc::DT_REG
+                    ));
+                }
+                if *d_ino != bound_stat_ino {
+                    probe.fail(format!(
+                        "bound.txt readdir d_ino {d_ino} != stat ino {bound_stat_ino}"
                     ));
                 }
             }
-
-            // 4. Open FD on RW file bind allows ftruncate & fchmod (not EBUSY!).
-            let fd = unsafe { libc::open(c"/fb_s13/bound.txt".as_ptr(), libc::O_RDWR) };
-            if fd < 0 {
-                failures.push(format!("open RW file bind failed: {}", last_err()));
-            } else {
-                if unsafe { libc::ftruncate(fd, 4) } != 0 {
-                    failures.push(format!("ftruncate on RW file bind failed: {}", last_err()));
-                }
-                if unsafe { libc::fchmod(fd, 0o600) } != 0 {
-                    failures.push(format!("fchmod on RW file bind failed: {}", last_err()));
-                }
-                unsafe { libc::close(fd) };
+            None => probe.fail("bound.txt missing from /fb_s13 readdir"),
+        }
+        if allow_fifo {
+            match entries.iter().find(|(n, _, _)| n == "bound.fifo") {
+                Some((_, d_type, _)) if *d_type == libc::DT_FIFO => {}
+                other => probe.fail(format!(
+                    "bound.fifo readdir expected DT_FIFO, got {other:?}"
+                )),
             }
 
-            // 5. Shadowed older mount /shad_s13/old_sub must not appear in readdir("/shad_s13").
-            let shad_entries = read_dir_entries(c"/shad_s13")?;
-            if shad_entries.iter().any(|(n, _, _)| n == "old_sub") {
-                failures.push("shadowed older mount old_sub leaked into /shad_s13 readdir!".into());
-            }
-
-            // 6. Virtual ancestor /unm_s13 rejects chmod with EROFS (unmounted) or EBUSY (under
-            //    mounted `/`), never escaping to the host parent dir!
-            let rc = unsafe { libc::chmod(c"/unm_s13".as_ptr(), 0o700) };
-            let err = last_err();
-            if rc != -1 || (err != libc::EROFS && err != libc::EBUSY) {
-                failures.push(format!(
-                    "chmod(virtual ancestor): expected (-1, EROFS|EBUSY), got ({rc}, {err})"
+            // 3. Sub-path under non-dir bind mount (FIFO) -> ENOTDIR.
+            let sub_err = fs::symlink_metadata("/fb_s13/bound.fifo/sub")
+                .err()
+                .and_then(|e| e.raw_os_error());
+            if sub_err != Some(libc::ENOTDIR) {
+                probe.fail(format!(
+                    "sub-path under FIFO bind expected ENOTDIR, got {sub_err:?}"
                 ));
             }
-
-            if !failures.is_empty() {
-                return Err(failures.join("\n"));
+        } else {
+            // 3. Fallback when SELinux forbids mkfifo: sub-path under file bind -> ENOTDIR.
+            let sub_err = fs::symlink_metadata("/fb_s13/bound.txt/sub")
+                .err()
+                .and_then(|e| e.raw_os_error());
+            if sub_err != Some(libc::ENOTDIR) {
+                probe.fail(format!(
+                    "sub-path under file bind expected ENOTDIR, got {sub_err:?}"
+                ));
             }
-            Ok(())
-        });
-    let _: () = probe(allow_fifo)?;
+        }
+
+        // 4. Open FD on RW file bind allows ftruncate & fchmod (not EBUSY!).
+        let fd = unsafe { libc::open(c"/fb_s13/bound.txt".as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            probe.fail(format!("open RW file bind failed: {}", probe.last_errno()));
+        } else {
+            if unsafe { libc::ftruncate(fd, 4) } != 0 {
+                probe.fail(format!(
+                    "ftruncate on RW file bind failed: {}",
+                    probe.last_errno()
+                ));
+            }
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                probe.fail(format!(
+                    "fchmod on RW file bind failed: {}",
+                    probe.last_errno()
+                ));
+            }
+            unsafe { libc::close(fd) };
+        }
+
+        // 5. Shadowed older mount /shad_s13/old_sub must not appear in readdir("/shad_s13").
+        let shad_entries = read_dir_entries(c"/shad_s13")?;
+        if shad_entries.iter().any(|(n, _, _)| n == "old_sub") {
+            probe.fail("shadowed older mount old_sub leaked into /shad_s13 readdir!");
+        }
+
+        // 6. Virtual ancestor /unm_s13 rejects chmod with EROFS (unmounted) or EBUSY (under
+        //    mounted `/`), never escaping to the host parent dir!
+        let rc = unsafe { libc::chmod(c"/unm_s13".as_ptr(), 0o700) };
+        let err = probe.last_errno();
+        if rc != -1 || (err != libc::EROFS && err != libc::EBUSY) {
+            probe.fail(format!(
+                "chmod(virtual ancestor): expected (-1, EROFS|EBUSY), got ({rc}, {err})"
+            ));
+        }
+    })?;
 
     assert_eq!(fs::read_to_string(&fb_file_host)?, "0123");
     assert_eq!(
@@ -838,81 +833,55 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
 fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let lo = tmp.path().join("lo");
-    let up = tmp.path().join("up");
-    fs::create_dir_all(lo.join("sub"))?;
-    fs::create_dir_all(&up)?;
-    fs::write(lo.join("epoch0.txt"), "epoch_zero_data")?;
-    let ep_c = std::ffi::CString::new(lo.join("epoch0.txt").to_str().unwrap()).unwrap();
-    let zero_ts = [
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        },
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        },
-    ];
-    assert_eq!(
-        unsafe { libc::utimensat(libc::AT_FDCWD, ep_c.as_ptr(), zero_ts.as_ptr(), 0) },
-        0
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::overlay("/ovl_s17")
+            .lower(
+                FsTree::new()
+                    .empty_dir("sub")
+                    .empty_dir("empty_rm")
+                    .file_with(
+                        "epoch0.txt",
+                        "epoch_zero_data",
+                        EntryMeta::new().atime(0).mtime(0),
+                    )
+                    .file("ren_src.txt", "moved_data"),
+            )
+            .upper_empty(),
     );
-    fs::write(lo.join("ren_src.txt"), "moved_data")?;
-    fs::create_dir_all(lo.join("empty_rm"))?;
 
-    let mounts = vec![mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/ovl_s17"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
-        ],
-    }];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures: Vec<String> = Vec::new();
-
+    gauntlet_probe!(&gauntlet, |probe| {
         // 1. Prime cache on epoch 0.0 file, unlink it, verify stat now fails ENOENT.
         if fs::read_to_string("/ovl_s17/epoch0.txt").ok().as_deref() != Some("epoch_zero_data") {
-            failures.push("initial read of epoch0.txt failed".into());
+            probe.fail("initial read of epoch0.txt failed");
         }
         fs::remove_file("/ovl_s17/epoch0.txt").map_err(|e| format!("rm epoch0: {e}"))?;
         if fs::symlink_metadata("/ovl_s17/epoch0.txt").is_ok() {
-            failures.push("stale cache hit after unlinking epoch 0.0 file!".into());
+            probe.fail("stale cache hit after unlinking epoch 0.0 file!");
         }
 
         // 2. Prime negative cache on /ovl_s17/ren_dst.txt, rename ren_src -> ren_dst, verify
         //    immediate read sees moved_data and ren_src is ENOENT.
         if fs::symlink_metadata("/ovl_s17/ren_dst.txt").is_ok() {
-            failures.push("ren_dst.txt unexpectedly existed before rename".into());
+            probe.fail("ren_dst.txt unexpectedly existed before rename");
         }
         fs::rename("/ovl_s17/ren_src.txt", "/ovl_s17/ren_dst.txt")
             .map_err(|e| format!("rename: {e}"))?;
         if fs::read_to_string("/ovl_s17/ren_dst.txt").ok().as_deref() != Some("moved_data") {
-            failures.push("stale negative cache hit after suppressed rename!".into());
+            probe.fail("stale negative cache hit after suppressed rename!");
         }
         if fs::symlink_metadata("/ovl_s17/ren_src.txt").is_ok() {
-            failures.push("stale positive cache hit for old name after rename!".into());
+            probe.fail("stale positive cache hit for old name after rename!");
         }
 
         // 3. Prime cache on empty_rm, rmdir it (suppressed), verify ENOENT immediately.
         if !std::path::Path::new("/ovl_s17/empty_rm").is_dir() {
-            failures.push("empty_rm not a dir before rmdir".into());
+            probe.fail("empty_rm not a dir before rmdir");
         }
         fs::remove_dir("/ovl_s17/empty_rm").map_err(|e| format!("rmdir empty_rm: {e}"))?;
         if std::path::Path::new("/ovl_s17/empty_rm").exists() {
-            failures.push("stale cache hit after suppressed rmdir!".into());
+            probe.fail("stale cache hit after suppressed rmdir!");
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -940,10 +909,8 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         .with_mount(MountSpec::bind("/empty_nested/sub").rw())
         .with_workdir("/empty");
     let sub_host = gauntlet.bind("/empty_nested/sub");
-    let mirage = gauntlet.mirage();
 
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut errs: Vec<String> = Vec::new();
+    gauntlet_probe!(&gauntlet, |probe| {
         fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
             res.err().and_then(|e| e.raw_os_error())
         }
@@ -951,7 +918,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         // 1. `--workdir /empty` works.
         match std::env::current_dir() {
             Ok(d) if d == std::path::Path::new("/empty") => {}
-            other => errs.push(format!("workdir /empty mismatch: {other:?}")),
+            other => probe.fail(format!("workdir /empty mismatch: {other:?}")),
         }
 
         // 2. stat / lstat on /empty (dir, 0o555, nlink == 2; nlink == 3 with child mount).
@@ -959,14 +926,14 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         let meta2 =
             std::fs::symlink_metadata("/empty").map_err(|e| format!("lstat /empty: {e}"))?;
         if !meta1.is_dir() || (meta1.mode() & 0o777) != 0o555 || meta1.nlink() != 2 {
-            errs.push(format!(
+            probe.fail(format!(
                 "stat /empty unexpected: mode={:o} nlink={}",
                 meta1.mode(),
                 meta1.nlink()
             ));
         }
         if meta1.ino() != meta2.ino() || meta1.ino() == 0 {
-            errs.push(format!(
+            probe.fail(format!(
                 "stat/lstat inode mismatch: {} vs {}",
                 meta1.ino(),
                 meta2.ino()
@@ -975,7 +942,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         let nested_meta =
             std::fs::metadata("/empty_nested").map_err(|e| format!("stat /empty_nested: {e}"))?;
         if nested_meta.nlink() != 3 {
-            errs.push(format!(
+            probe.fail(format!(
                 "expected /empty_nested nlink=3, got {}",
                 nested_meta.nlink()
             ));
@@ -983,10 +950,10 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
 
         // 3. missing subpath -> ENOENT.
         if errno_of(std::fs::metadata("/empty/missing")) != Some(libc::ENOENT) {
-            errs.push("stat /empty/missing must be ENOENT".into());
+            probe.fail("stat /empty/missing must be ENOENT");
         }
         if errno_of(std::fs::File::open("/empty/missing")) != Some(libc::ENOENT) {
-            errs.push("open /empty/missing must be ENOENT".into());
+            probe.fail("open /empty/missing must be ENOENT");
         }
 
         // 4. open flags on /empty and /empty/new.
@@ -997,7 +964,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             )
         };
         if fd < 0 {
-            errs.push(format!(
+            probe.fail(format!(
                 "open(/empty, O_RDONLY|O_DIRECTORY) failed: {}",
                 std::io::Error::last_os_error()
             ));
@@ -1005,12 +972,12 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             // fstat
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(fd, &mut st) } != 0 {
-                errs.push(format!(
+                probe.fail(format!(
                     "fstat(empty_fd) failed: {}",
                     std::io::Error::last_os_error()
                 ));
             } else if st.st_ino != meta1.ino() || (st.st_mode as u32 & 0o777) != 0o555 {
-                errs.push(format!(
+                probe.fail(format!(
                     "fstat(empty_fd) mismatch: ino={} mode={:o}",
                     st.st_ino, st.st_mode
                 ));
@@ -1019,53 +986,53 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             let mut sfs = mirage::registry::ffi::statfs::default();
             let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
             if unsafe { libc::syscall(sys_fstatfs, fd, &mut sfs) } != 0 {
-                errs.push(format!(
+                probe.fail(format!(
                     "fstatfs(empty_fd) failed: {}",
                     std::io::Error::last_os_error()
                 ));
             } else if (sfs.f_flags & 1) == 0 {
-                errs.push(format!(
+                probe.fail(format!(
                     "fstatfs(empty_fd) missing ST_RDONLY: {:#x}",
                     sfs.f_flags
                 ));
             }
             // fchdir(empty_fd) + getcwd
             if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
-                errs.push("chdir(/) failed".into());
+                probe.fail("chdir(/) failed");
             }
             if unsafe { libc::fchdir(fd) } != 0 {
-                errs.push(format!(
+                probe.fail(format!(
                     "fchdir(empty_fd) failed: {}",
                     std::io::Error::last_os_error()
                 ));
             } else if std::env::current_dir().ok().as_deref()
                 != Some(std::path::Path::new("/empty"))
             {
-                errs.push("fchdir(empty_fd) did not update cwd to /empty".into());
+                probe.fail("fchdir(empty_fd) did not update cwd to /empty");
             }
             // fcntl F_GETFD / F_SETFD / F_GETFL
             let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if (fd_flags & libc::FD_CLOEXEC) == 0 {
-                errs.push(format!(
+                probe.fail(format!(
                     "expected FD_CLOEXEC set on empty_fd, got {fd_flags:#x}"
                 ));
             }
             if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
-                errs.push("F_SETFD(0) failed".into());
+                probe.fail("F_SETFD(0) failed");
             }
             if unsafe { libc::fcntl(fd, libc::F_GETFL) } < 0 {
-                errs.push("F_GETFL failed".into());
+                probe.fail("F_GETFL failed");
             }
             // dup2(empty_fd, pipe_w) closes pipe_w and delivers EOF on pipe_r.
             let mut pfds = [0i32; 2];
             if unsafe { libc::pipe(pfds.as_mut_ptr()) } == 0 {
                 if unsafe { libc::dup2(fd, pfds[1]) } < 0 {
-                    errs.push("dup2(empty_fd, pipe_w) failed".into());
+                    probe.fail("dup2(empty_fd, pipe_w) failed");
                 } else {
                     let mut b = [0u8; 1];
                     let n = unsafe { libc::read(pfds[0], b.as_mut_ptr().cast(), 1) };
                     if n != 0 {
-                        errs.push(format!(
+                        probe.fail(format!(
                             "expected EOF after dup2(empty_fd, pipe_w), got {n}"
                         ));
                     }
@@ -1077,7 +1044,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             }
             // lseek rewind on empty_fd
             if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
-                errs.push("lseek(empty_fd, 0, SEEK_SET) failed".into());
+                probe.fail("lseek(empty_fd, 0, SEEK_SET) failed");
             }
             unsafe { libc::close(fd) };
         }
@@ -1089,7 +1056,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
                 if r >= 0 {
                     unsafe { libc::close(r) };
                 }
-                errs.push(format!(
+                probe.fail(format!(
                     "open(/empty, {flag:#x}) expected EISDIR, got r={r} e={e:?}"
                 ));
             }
@@ -1101,7 +1068,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             if r_tmp >= 0 {
                 unsafe { libc::close(r_tmp) };
             }
-            errs.push(format!(
+            probe.fail(format!(
                 "open(/empty, O_TMPFILE) expected EROFS, got r={r_tmp} e={e_tmp:?}"
             ));
         }
@@ -1117,7 +1084,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             if r_creat >= 0 {
                 unsafe { libc::close(r_creat) };
             }
-            errs.push(format!(
+            probe.fail(format!(
                 "open(/empty/new, O_CREAT) expected EROFS, got r={r_creat} e={e_creat:?}"
             ));
         }
@@ -1126,37 +1093,37 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         if unsafe { libc::mkdir(c"/empty".as_ptr(), 0o755) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
         {
-            errs.push("mkdir(/empty) must fail EEXIST".into());
+            probe.fail("mkdir(/empty) must fail EEXIST");
         }
         if unsafe { libc::mkdir(c"/empty/new".as_ptr(), 0o755) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
         {
-            errs.push("mkdir(/empty/new) must fail EROFS".into());
+            probe.fail("mkdir(/empty/new) must fail EROFS");
         }
         if unsafe { libc::rmdir(c"/empty".as_ptr()) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBUSY)
         {
-            errs.push("rmdir(/empty) must fail EBUSY".into());
+            probe.fail("rmdir(/empty) must fail EBUSY");
         }
         if unsafe { libc::unlink(c"/empty/x".as_ptr()) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
         {
-            errs.push("unlink(/empty/x) must fail EROFS".into());
+            probe.fail("unlink(/empty/x) must fail EROFS");
         }
         if unsafe { libc::symlink(c"a".as_ptr(), c"/empty/l".as_ptr()) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
         {
-            errs.push("symlink(/empty/l) must fail EROFS".into());
+            probe.fail("symlink(/empty/l) must fail EROFS");
         }
 
         // 6. access.
         if unsafe { libc::access(c"/empty".as_ptr(), libc::R_OK | libc::X_OK) } != 0 {
-            errs.push("access(/empty, R_OK|X_OK) must succeed".into());
+            probe.fail("access(/empty, R_OK|X_OK) must succeed");
         }
         if unsafe { libc::access(c"/empty".as_ptr(), libc::W_OK) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
         {
-            errs.push("access(/empty, W_OK) must fail EROFS".into());
+            probe.fail("access(/empty, W_OK) must fail EROFS");
         }
 
         // 7. readlink, xattrs, execve.
@@ -1164,7 +1131,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         if unsafe { libc::readlink(c"/empty".as_ptr(), rbuf.as_mut_ptr().cast(), rbuf.len()) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
         {
-            errs.push("readlink(/empty) must fail EINVAL".into());
+            probe.fail("readlink(/empty) must fail EINVAL");
         }
         let mut xbuf = [0u8; 16];
         if unsafe {
@@ -1177,11 +1144,11 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA)
         {
-            errs.push("getxattr(/empty) must fail ENODATA".into());
+            probe.fail("getxattr(/empty) must fail ENODATA");
         }
         if unsafe { libc::listxattr(c"/empty".as_ptr(), xbuf.as_mut_ptr().cast(), xbuf.len()) } != 0
         {
-            errs.push("listxattr(/empty) must return 0".into());
+            probe.fail("listxattr(/empty) must return 0");
         }
         if unsafe {
             libc::setxattr(
@@ -1194,14 +1161,14 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
         {
-            errs.push("setxattr(/empty) must fail EROFS".into());
+            probe.fail("setxattr(/empty) must fail EROFS");
         }
         let argv = [c"/empty".as_ptr(), std::ptr::null()];
         let envp = [std::ptr::null()];
         if unsafe { libc::execve(c"/empty".as_ptr(), argv.as_ptr(), envp.as_ptr()) } != -1
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::EACCES)
         {
-            errs.push("execve(/empty) must fail EACCES".into());
+            probe.fail("execve(/empty) must fail EACCES");
         }
 
         // 8. readdir(/empty) is empty; readdir(/empty_nested) shows `sub`;
@@ -1210,7 +1177,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             .map_err(|e| format!("read_dir /empty: {e}"))?
             .collect();
         if !empty_entries.is_empty() {
-            errs.push(format!(
+            probe.fail(format!(
                 "expected /empty to be empty, got {empty_entries:?}"
             ));
         }
@@ -1222,23 +1189,17 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             })
             .collect();
         if nested_entries != vec!["sub".to_string()] {
-            errs.push(format!(
+            probe.fail(format!(
                 "expected /empty_nested entries [sub], got {nested_entries:?}"
             ));
         }
         if let Err(e) = std::fs::write("/empty_nested/sub/file.txt", b"ok") {
-            errs.push(format!("write /empty_nested/sub/file.txt failed: {e}"));
+            probe.fail(format!("write /empty_nested/sub/file.txt failed: {e}"));
         }
         if errno_of(std::fs::write("/empty_nested/nope", b"x")) != Some(libc::EROFS) {
-            errs.push("write /empty_nested/nope must fail EROFS".into());
+            probe.fail("write /empty_nested/nope must fail EROFS");
         }
-
-        if !errs.is_empty() {
-            return Err(errs.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     assert_eq!(fs::read(sub_host.join("file.txt"))?, b"ok");
 
     // `--workdir /empty/sub_missing --mkdir` must fail with EROFS.
@@ -1308,10 +1269,8 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
                 .tree(FsTree::new().file("hello.txt", "punch_ok")),
         );
     let parent_host = gauntlet_a.bind("/parent");
-    let mirage_a = gauntlet_a.mirage();
 
-    let probe_a = register_guest_entrypoint!(&mirage_a, |_unused: ()| -> GuestResult<(), String> {
-        let mut errs: Vec<String> = Vec::new();
+    gauntlet_probe!(&gauntlet_a, |probe| {
         fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
             res.err().and_then(|e| e.raw_os_error())
         }
@@ -1327,41 +1286,41 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
             let ps = p.to_string_lossy();
             let p_path = std::path::Path::new(ps.as_ref());
             if errno_of(std::fs::metadata(p_path)) != Some(libc::ENOENT) {
-                errs.push(format!("stat {ps} must be ENOENT"));
+                probe.fail(format!("stat {ps} must be ENOENT"));
             }
             if errno_of(std::fs::symlink_metadata(p_path)) != Some(libc::ENOENT) {
-                errs.push(format!("lstat {ps} must be ENOENT"));
+                probe.fail(format!("lstat {ps} must be ENOENT"));
             }
             let fd_r = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if fd_r >= 0 || c_errno() != Some(libc::ENOENT) {
                 if fd_r >= 0 {
                     unsafe { libc::close(fd_r) };
                 }
-                errs.push(format!("open(O_RDONLY) {ps} must be ENOENT"));
+                probe.fail(format!("open(O_RDONLY) {ps} must be ENOENT"));
             }
             let fd_w = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
             if fd_w >= 0 || c_errno() != Some(libc::ENOENT) {
                 if fd_w >= 0 {
                     unsafe { libc::close(fd_w) };
                 }
-                errs.push(format!("open(O_WRONLY) {ps} must be ENOENT"));
+                probe.fail(format!("open(O_WRONLY) {ps} must be ENOENT"));
             }
             for mode in [libc::F_OK, libc::R_OK, libc::W_OK] {
                 if unsafe { libc::access(p.as_ptr(), mode) } == 0 || c_errno() != Some(libc::ENOENT)
                 {
-                    errs.push(format!("access({ps}, {mode:#x}) must be ENOENT"));
+                    probe.fail(format!("access({ps}, {mode:#x}) must be ENOENT"));
                 }
             }
             if unsafe { libc::unlink(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
-                errs.push(format!("unlink {ps} must be ENOENT"));
+                probe.fail(format!("unlink {ps} must be ENOENT"));
             }
             if unsafe { libc::rmdir(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
-                errs.push(format!("rmdir {ps} must be ENOENT"));
+                probe.fail(format!("rmdir {ps} must be ENOENT"));
             }
             if unsafe { libc::rename(p.as_ptr(), c"/parent/renamed".as_ptr()) } == 0
                 || c_errno() != Some(libc::ENOENT)
             {
-                errs.push(format!("rename src {ps} must be ENOENT"));
+                probe.fail(format!("rename src {ps} must be ENOENT"));
             }
         }
 
@@ -1379,10 +1338,10 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
-                errs.push(format!("open(O_CREAT) {ps} must be ENOENT"));
+                probe.fail(format!("open(O_CREAT) {ps} must be ENOENT"));
             }
             if unsafe { libc::mkdir(p.as_ptr(), 0o755) } == 0 || c_errno() != Some(libc::ENOENT) {
-                errs.push(format!("mkdir {ps} must be ENOENT"));
+                probe.fail(format!("mkdir {ps} must be ENOENT"));
             }
         }
 
@@ -1400,15 +1359,15 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
-                errs.push(format!("open(O_CREAT) {ps} must be EROFS"));
+                probe.fail(format!("open(O_CREAT) {ps} must be EROFS"));
             }
             if unsafe { libc::mkdir(p.as_ptr(), 0o755) } == 0 || c_errno() != Some(libc::EROFS) {
-                errs.push(format!("mkdir {ps} must be EROFS"));
+                probe.fail(format!("mkdir {ps} must be EROFS"));
             }
             if unsafe { libc::symlink(c"/target".as_ptr(), p.as_ptr()) } == 0
                 || c_errno() != Some(libc::EROFS)
             {
-                errs.push(format!("symlink {ps} must be EROFS"));
+                probe.fail(format!("symlink {ps} must be EROFS"));
             }
         }
 
@@ -1419,12 +1378,12 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
             .collect();
         parent_entries.sort();
         if parent_entries != vec!["keep_dir", "punch", "visible.txt"] {
-            errs.push(format!("unexpected /parent entries: {parent_entries:?}"));
+            probe.fail(format!("unexpected /parent entries: {parent_entries:?}"));
         }
         let parent_meta = std::fs::metadata("/parent").map_err(|e| format!("stat /parent: {e}"))?;
         // nlink = 4 (`.`, `..`, `keep_dir`, `punch`; excludes `hidden_dir`).
         if parent_meta.nlink() != 4 {
-            errs.push(format!(
+            probe.fail(format!(
                 "expected /parent nlink=4, got {}",
                 parent_meta.nlink()
             ));
@@ -1434,7 +1393,7 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
         let punch_meta =
             std::fs::metadata("/parent/punch").map_err(|e| format!("stat /parent/punch: {e}"))?;
         if !punch_meta.is_dir() || (punch_meta.mode() & 0o777) != 0o555 || punch_meta.nlink() != 3 {
-            errs.push(format!(
+            probe.fail(format!(
                 "unexpected /parent/punch meta: mode={:o} nlink={}",
                 punch_meta.mode(),
                 punch_meta.nlink()
@@ -1445,12 +1404,12 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         if punch_entries != vec!["ok"] {
-            errs.push(format!(
+            probe.fail(format!(
                 "unexpected /parent/punch entries: {punch_entries:?}"
             ));
         }
         if errno_of(std::fs::metadata("/parent/punch/hidden_sibling.txt")) != Some(libc::ENOENT) {
-            errs.push("stat /parent/punch/hidden_sibling.txt must be ENOENT".into());
+            probe.fail("stat /parent/punch/hidden_sibling.txt must be ENOENT");
         }
         let punch_new = unsafe {
             libc::open(
@@ -1463,7 +1422,7 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
             if punch_new >= 0 {
                 unsafe { libc::close(punch_new) };
             }
-            errs.push("open(O_CREAT) /parent/punch/new must be EROFS".into());
+            probe.fail("open(O_CREAT) /parent/punch/new must be EROFS");
         }
         let punch_deep = unsafe {
             libc::open(
@@ -1476,24 +1435,18 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
             if punch_deep >= 0 {
                 unsafe { libc::close(punch_deep) };
             }
-            errs.push("open(O_CREAT) /parent/punch/missing/new must be ENOENT".into());
+            probe.fail("open(O_CREAT) /parent/punch/missing/new must be ENOENT");
         }
         match std::fs::read_to_string("/parent/punch/ok/hello.txt") {
             Ok(s) if s == "punch_ok" => {}
-            other => errs.push(format!("unexpected punch/ok content: {other:?}")),
+            other => probe.fail(format!("unexpected punch/ok content: {other:?}")),
         }
 
         // Unrelated sibling writes still work.
         if let Err(e) = std::fs::write("/parent/new_sibling.txt", b"ok") {
-            errs.push(format!("write /parent/new_sibling.txt failed: {e}"));
+            probe.fail(format!("write /parent/new_sibling.txt failed: {e}"));
         }
-
-        if !errs.is_empty() {
-            return Err(errs.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe_a(())?;
+    })?;
 
     // Host hidden nodes must remain untouched; sibling write landed on host.
     assert_eq!(fs::read(parent_host.join("hidden_file.txt"))?, b"secret");
@@ -1527,10 +1480,8 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
                 .tree(FsTree::new().file("hello.txt", "detached_ok")),
         )
         .with_workdir("/");
-    let mirage_b = gauntlet_b.mirage();
 
-    let probe_b = register_guest_entrypoint!(&mirage_b, |_unused: ()| -> GuestResult<(), String> {
-        let mut errs: Vec<String> = Vec::new();
+    gauntlet_probe!(&gauntlet_b, |probe| {
         fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
             res.err().and_then(|e| e.raw_os_error())
         }
@@ -1538,47 +1489,41 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
 
         match std::env::current_dir() {
             Ok(d) if d == std::path::Path::new("/") => {}
-            other => errs.push(format!("expected cwd /, got {other:?}")),
+            other => probe.fail(format!("expected cwd /, got {other:?}")),
         }
         let top_entries: Vec<String> = std::fs::read_dir("/")
             .map_err(|e| format!("readdir /: {e}"))?
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         if !top_entries.contains(&"app".to_string()) {
-            errs.push(format!("/ missing app: {top_entries:?}"));
+            probe.fail(format!("/ missing app: {top_entries:?}"));
         }
         for detached in ["etc", "var", "proc"] {
             if top_entries.contains(&detached.to_string()) {
-                errs.push(format!("/ leaked host entry {detached}: {top_entries:?}"));
+                probe.fail(format!("/ leaked host entry {detached}: {top_entries:?}"));
             }
         }
         if errno_of(std::fs::metadata("/etc")) != Some(libc::ENOENT) {
-            errs.push("stat /etc must be ENOENT under /:absent".into());
+            probe.fail("stat /etc must be ENOENT under /:absent");
         }
         if errno_of(std::fs::metadata("/etc/passwd")) != Some(libc::ENOENT) {
-            errs.push("stat /etc/passwd must be ENOENT under /:absent".into());
+            probe.fail("stat /etc/passwd must be ENOENT under /:absent");
         }
         if unsafe { libc::mkdir(c"/new_top".as_ptr(), 0o755) } == 0
             || c_errno() != Some(libc::EROFS)
         {
-            errs.push("mkdir /new_top must be EROFS under activated /:absent".into());
+            probe.fail("mkdir /new_top must be EROFS under activated /:absent");
         }
         if unsafe { libc::mkdir(c"/etc/sub".as_ptr(), 0o755) } == 0
             || c_errno() != Some(libc::ENOENT)
         {
-            errs.push("mkdir /etc/sub must be ENOENT under /:absent".into());
+            probe.fail("mkdir /etc/sub must be ENOENT under /:absent");
         }
         match std::fs::read_to_string("/app/hello.txt") {
             Ok(s) if s == "detached_ok" => {}
-            other => errs.push(format!("unexpected /app/hello.txt: {other:?}")),
+            other => probe.fail(format!("unexpected /app/hello.txt: {other:?}")),
         }
-
-        if !errs.is_empty() {
-            return Err(errs.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe_b(())?;
+    })?;
 
     // Subtest C: `--workdir /absent` must fail with ENOENT.
     let err = mirage::Mirage::new()
@@ -1634,10 +1579,8 @@ fn test_shadow_mount_truth_table() -> Result<()> {
     let slot_dir = gauntlet.mount("/parent/real_dir").host_path();
     let slot_file = gauntlet.mount("/parent/real_file.txt").host_path();
     let slot_ro_absent = gauntlet.mount("/parent/ro_absent").host_path();
-    let mirage = gauntlet.mirage();
 
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut errs: Vec<String> = Vec::new();
+    gauntlet_probe!(&gauntlet, |probe| {
         fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
             res.err().and_then(|e| e.raw_os_error())
         }
@@ -1661,10 +1604,10 @@ fn test_shadow_mount_truth_table() -> Result<()> {
             let ps = p.to_string_lossy();
             let p_path = std::path::Path::new(ps.as_ref());
             if errno_of(std::fs::metadata(p_path)) != Some(libc::ENOENT) {
-                errs.push(format!("stat {ps} must be ENOENT"));
+                probe.fail(format!("stat {ps} must be ENOENT"));
             }
             if errno_of(std::fs::symlink_metadata(p_path)) != Some(libc::ENOENT) {
-                errs.push(format!("lstat {ps} must be ENOENT"));
+                probe.fail(format!("lstat {ps} must be ENOENT"));
             }
             for flag in [libc::O_RDONLY, libc::O_WRONLY] {
                 let fd = unsafe { libc::open(p.as_ptr(), flag | libc::O_CLOEXEC) };
@@ -1672,25 +1615,25 @@ fn test_shadow_mount_truth_table() -> Result<()> {
                     if fd >= 0 {
                         unsafe { libc::close(fd) };
                     }
-                    errs.push(format!("open({ps}, {flag:#x}) must be ENOENT"));
+                    probe.fail(format!("open({ps}, {flag:#x}) must be ENOENT"));
                 }
             }
             for mode in [libc::F_OK, libc::W_OK] {
                 if unsafe { libc::access(p.as_ptr(), mode) } == 0 || c_errno() != Some(libc::ENOENT)
                 {
-                    errs.push(format!("access({ps}, {mode:#x}) must be ENOENT"));
+                    probe.fail(format!("access({ps}, {mode:#x}) must be ENOENT"));
                 }
             }
             if unsafe { libc::unlink(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
-                errs.push(format!("unlink {ps} must be ENOENT"));
+                probe.fail(format!("unlink {ps} must be ENOENT"));
             }
             if unsafe { libc::rmdir(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
-                errs.push(format!("rmdir {ps} must be ENOENT"));
+                probe.fail(format!("rmdir {ps} must be ENOENT"));
             }
             if unsafe { libc::rename(p.as_ptr(), c"/parent/renamed".as_ptr()) } == 0
                 || c_errno() != Some(libc::ENOENT)
             {
-                errs.push(format!("rename src {ps} must be ENOENT"));
+                probe.fail(format!("rename src {ps} must be ENOENT"));
             }
         }
         // Sub-path creates inside absent shadow dir -> ENOENT.
@@ -1705,18 +1648,18 @@ fn test_shadow_mount_truth_table() -> Result<()> {
             if fd_sub >= 0 {
                 unsafe { libc::close(fd_sub) };
             }
-            errs.push("open(O_CREAT) /parent/real_dir/child must be ENOENT".into());
+            probe.fail("open(O_CREAT) /parent/real_dir/child must be ENOENT");
         }
         if unsafe { libc::mkdir(c"/parent/real_dir/child".as_ptr(), 0o755) } == 0
             || c_errno() != Some(libc::ENOENT)
         {
-            errs.push("mkdir /parent/real_dir/child must be ENOENT".into());
+            probe.fail("mkdir /parent/real_dir/child must be ENOENT");
         }
         if parent_names() != vec!["keep_dir", "ro_present"] {
-            errs.push(format!("initial /parent entries: {:?}", parent_names()));
+            probe.fail(format!("initial /parent entries: {:?}", parent_names()));
         }
         if std::fs::metadata("/parent").unwrap().nlink() != 3 {
-            errs.push(format!(
+            probe.fail(format!(
                 "expected initial /parent nlink=3, got {}",
                 std::fs::metadata("/parent").unwrap().nlink()
             ));
@@ -1734,35 +1677,35 @@ fn test_shadow_mount_truth_table() -> Result<()> {
             if fd_ro >= 0 {
                 unsafe { libc::close(fd_ro) };
             }
-            errs.push("open(O_CREAT) /parent/ro_absent must be EROFS".into());
+            probe.fail("open(O_CREAT) /parent/ro_absent must be EROFS");
         }
         if unsafe { libc::mkdir(c"/parent/ro_absent".as_ptr(), 0o755) } == 0
             || c_errno() != Some(libc::EROFS)
         {
-            errs.push("mkdir /parent/ro_absent must be EROFS".into());
+            probe.fail("mkdir /parent/ro_absent must be EROFS");
         }
         match std::fs::read_to_string("/parent/ro_present") {
             Ok(s) if s == "persisted_ro" => {}
-            other => errs.push(format!("unexpected ro_present: {other:?}")),
+            other => probe.fail(format!("unexpected ro_present: {other:?}")),
         }
         if errno_of(std::fs::write("/parent/ro_present", b"no")) != Some(libc::EROFS) {
-            errs.push("write /parent/ro_present must be EROFS".into());
+            probe.fail("write /parent/ro_present must be EROFS");
         }
         if unsafe { libc::unlink(c"/parent/ro_present".as_ptr()) } == 0
             || c_errno() != Some(libc::EROFS)
         {
-            errs.push("unlink /parent/ro_present must be EROFS".into());
+            probe.fail("unlink /parent/ro_present must be EROFS");
         }
 
         // 2. Materialize /parent/real_dir as dir, write inside, rmdir back to absent.
         if let Err(e) = std::fs::create_dir("/parent/real_dir") {
-            errs.push(format!("mkdir /parent/real_dir failed: {e}"));
+            probe.fail(format!("mkdir /parent/real_dir failed: {e}"));
         } else {
             if !parent_names().contains(&"real_dir".to_string()) {
-                errs.push("real_dir missing from /parent after mkdir".into());
+                probe.fail("real_dir missing from /parent after mkdir");
             }
             if std::fs::metadata("/parent").unwrap().nlink() != 4 {
-                errs.push(format!(
+                probe.fail(format!(
                     "expected /parent nlink=4 after mkdir real_dir, got {}",
                     std::fs::metadata("/parent").unwrap().nlink()
                 ));
@@ -1770,51 +1713,51 @@ fn test_shadow_mount_truth_table() -> Result<()> {
             if errno_of(std::fs::read_to_string("/parent/real_dir/secret.txt"))
                 != Some(libc::ENOENT)
             {
-                errs.push("real_dir/secret.txt leaked after shadow mkdir".into());
+                probe.fail("real_dir/secret.txt leaked after shadow mkdir");
             }
             if let Err(e) = std::fs::write("/parent/real_dir/fresh.txt", b"shadow_data") {
-                errs.push(format!("write real_dir/fresh.txt failed: {e}"));
+                probe.fail(format!("write real_dir/fresh.txt failed: {e}"));
             }
             match std::fs::read_to_string("/parent/real_dir/fresh.txt") {
                 Ok(s) if s == "shadow_data" => {}
-                other => errs.push(format!("unexpected fresh.txt: {other:?}")),
+                other => probe.fail(format!("unexpected fresh.txt: {other:?}")),
             }
             if errno_of(std::fs::remove_dir("/parent/real_dir")) != Some(libc::ENOTEMPTY) {
-                errs.push("rmdir non-empty /parent/real_dir must be ENOTEMPTY".into());
+                probe.fail("rmdir non-empty /parent/real_dir must be ENOTEMPTY");
             }
             if let Err(e) = std::fs::remove_file("/parent/real_dir/fresh.txt") {
-                errs.push(format!("remove fresh.txt failed: {e}"));
+                probe.fail(format!("remove fresh.txt failed: {e}"));
             }
             if let Err(e) = std::fs::remove_dir("/parent/real_dir") {
-                errs.push(format!("rmdir /parent/real_dir failed: {e}"));
+                probe.fail(format!("rmdir /parent/real_dir failed: {e}"));
             }
             if errno_of(std::fs::metadata("/parent/real_dir")) != Some(libc::ENOENT) {
-                errs.push("real_dir must revert to ENOENT after rmdir".into());
+                probe.fail("real_dir must revert to ENOENT after rmdir");
             }
             if parent_names().contains(&"real_dir".to_string()) {
-                errs.push("real_dir must disappear from /parent after rmdir".into());
+                probe.fail("real_dir must disappear from /parent after rmdir");
             }
             if std::fs::metadata("/parent").unwrap().nlink() != 3 {
-                errs.push("expected /parent nlink=3 after rmdir real_dir".into());
+                probe.fail("expected /parent nlink=3 after rmdir real_dir");
             }
         }
 
         // 3. Materialize /parent/real_file.txt as file -> unlink -> dangling symlink -> unlink -> persist file.
         if let Err(e) = std::fs::write("/parent/real_file.txt", b"new_shadow_file") {
-            errs.push(format!("write /parent/real_file.txt failed: {e}"));
+            probe.fail(format!("write /parent/real_file.txt failed: {e}"));
         } else {
             match std::fs::read_to_string("/parent/real_file.txt") {
                 Ok(s) if s == "new_shadow_file" => {}
-                other => errs.push(format!("unexpected real_file.txt: {other:?}")),
+                other => probe.fail(format!("unexpected real_file.txt: {other:?}")),
             }
             if !parent_names().contains(&"real_file.txt".to_string()) {
-                errs.push("real_file.txt missing after write".into());
+                probe.fail("real_file.txt missing after write");
             }
             if let Err(e) = std::fs::remove_file("/parent/real_file.txt") {
-                errs.push(format!("unlink /parent/real_file.txt failed: {e}"));
+                probe.fail(format!("unlink /parent/real_file.txt failed: {e}"));
             }
             if errno_of(std::fs::symlink_metadata("/parent/real_file.txt")) != Some(libc::ENOENT) {
-                errs.push("real_file.txt must revert to ENOENT after unlink".into());
+                probe.fail("real_file.txt must revert to ENOENT after unlink");
             }
         }
         if unsafe {
@@ -1824,48 +1767,42 @@ fn test_shadow_mount_truth_table() -> Result<()> {
             )
         } != 0
         {
-            errs.push(format!(
+            probe.fail(format!(
                 "symlink /parent/real_file.txt failed: {:?}",
                 c_errno()
             ));
         } else {
             match std::fs::read_link("/parent/real_file.txt") {
                 Ok(p) if p == std::path::Path::new("/nowhere_target") => {}
-                other => errs.push(format!("unexpected readlink: {other:?}")),
+                other => probe.fail(format!("unexpected readlink: {other:?}")),
             }
             if !parent_names().contains(&"real_file.txt".to_string()) {
-                errs.push("dangling symlink real_file.txt missing from readdir".into());
+                probe.fail("dangling symlink real_file.txt missing from readdir");
             }
             if let Err(e) = std::fs::remove_file("/parent/real_file.txt") {
-                errs.push(format!("unlink symlink /parent/real_file.txt failed: {e}"));
+                probe.fail(format!("unlink symlink /parent/real_file.txt failed: {e}"));
             }
             if parent_names().contains(&"real_file.txt".to_string()) {
-                errs.push("real_file.txt must disappear after symlink unlink".into());
+                probe.fail("real_file.txt must disappear after symlink unlink");
             }
         }
         if let Err(e) = std::fs::write("/parent/real_file.txt", b"persisted_value") {
-            errs.push(format!("persist write /parent/real_file.txt failed: {e}"));
+            probe.fail(format!("persist write /parent/real_file.txt failed: {e}"));
         }
 
         // 4. Known seam: raw rename(2) across mount boundary -> EXDEV (never EBUSY).
         if let Err(e) = std::fs::write("/parent/src.txt", b"x") {
-            errs.push(format!("write /parent/src.txt failed: {e}"));
+            probe.fail(format!("write /parent/src.txt failed: {e}"));
         } else if unsafe { libc::rename(c"/parent/src.txt".as_ptr(), c"/parent/real_dir".as_ptr()) }
             == 0
             || c_errno() != Some(libc::EXDEV)
         {
-            errs.push(format!(
+            probe.fail(format!(
                 "cross-mount rename into shadow must be EXDEV, got {:?}",
                 c_errno()
             ));
         }
-
-        if !errs.is_empty() {
-            return Err(errs.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     // Verify host state after guest exit.
     assert_eq!(
@@ -2377,10 +2314,8 @@ done
 
     // 4. In-guest closure: spawned thread sees distinct TID in `/proc/thread-self`,
     //    and small-buffer `getdents64("/proc")` returns `EINVAL`.
-    let m = mirage::Mirage::new().mount(mirage::Mount::Proc {
-        mount_point: std::path::PathBuf::from("/proc"),
-    });
-    let probe = register_guest_entrypoint!(&m, |_unused: ()| -> GuestResult<(), String> {
+    let proc_g = Gauntlet::bare(&GAUNTLET_ENV).with_mount(MountSpec::proc("/proc"));
+    gauntlet_probe!(&proc_g, |_probe| {
         let tgid = unsafe { libc::getpid() };
         let handle = std::thread::spawn(
             move || -> std::result::Result<(String, String, i32), String> {
@@ -2434,9 +2369,7 @@ done
                 "expected getdents64(/proc, 8) == -1/EINVAL, got rc={rc} errno={errno:?}"
             ));
         }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     Ok(())
 }

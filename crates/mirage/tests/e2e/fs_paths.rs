@@ -8,7 +8,7 @@ use std::{
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use anyhow::anyhow;
 use gauntlet::{Result, *};
-use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use mirage::AccessMode;
 use nix::errno::Errno;
 use rstest::rstest;
 use rstest_reuse::apply;
@@ -702,8 +702,7 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         fs::write(host.join("c.txt"), "c")?;
         Ok(())
     });
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(gauntlet, |probe| {
         let read_next_name = |dir: *mut libc::DIR| -> Option<String> {
             let ent = unsafe { libc::readdir(dir) };
             if ent.is_null() {
@@ -716,9 +715,14 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         // 1. telldir -> drain to EOF -> seekdir -> resume at exact suffix.
         let dir = unsafe { libc::opendir(c"/work".as_ptr()) };
         if dir.is_null() {
-            return Err(format!("opendir failed: {}", io::Error::last_os_error()));
+            probe.fail(format!("opendir failed: {}", io::Error::last_os_error()));
+            return Ok(());
         }
-        let first = read_next_name(dir).ok_or_else(|| "expected first entry".to_string())?;
+        let Some(first) = read_next_name(dir) else {
+            unsafe { libc::closedir(dir) };
+            probe.fail("expected first entry");
+            return Ok(());
+        };
         let saved_pos = unsafe { libc::telldir(dir) };
         let mut expected_suffix = Vec::new();
         while let Some(name) = read_next_name(dir) {
@@ -726,9 +730,10 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         }
         if expected_suffix.len() < 4 {
             unsafe { libc::closedir(dir) };
-            return Err(format!(
+            probe.fail(format!(
                 "expected at least 4 remaining entries after {first:?}, got {expected_suffix:?}"
             ));
+            return Ok(());
         }
 
         unsafe { libc::seekdir(dir, saved_pos) };
@@ -738,13 +743,18 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         }
         if resumed != expected_suffix {
             unsafe { libc::closedir(dir) };
-            return Err(format!(
+            probe.fail(format!(
                 "seekdir mismatch: expected {expected_suffix:?}, got {resumed:?}"
             ));
+            return Ok(());
         }
 
         // 2. Create a new file and call rewinddir(): must refresh snapshot.
-        fs::write("/work/d.txt", "d").map_err(|e| format!("write d.txt failed: {e}"))?;
+        if let Err(e) = fs::write("/work/d.txt", "d") {
+            unsafe { libc::closedir(dir) };
+            probe.fail(format!("write d.txt failed: {e}"));
+            return Ok(());
+        }
         unsafe { libc::rewinddir(dir) };
         let mut refreshed = Vec::new();
         while let Some(name) = read_next_name(dir) {
@@ -752,9 +762,10 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         }
         unsafe { libc::closedir(dir) };
         if !refreshed.iter().any(|n| n == "d.txt") {
-            return Err(format!(
+            probe.fail(format!(
                 "rewinddir did not observe newly created d.txt: {refreshed:?}"
             ));
+            return Ok(());
         }
 
         // 3. Raw lseek on a directory fd after getdents64 EOF.
@@ -765,7 +776,8 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
             )
         };
         if dfd < 0 {
-            return Err(format!("open dir failed: {}", io::Error::last_os_error()));
+            probe.fail(format!("open dir failed: {}", io::Error::last_os_error()));
+            return Ok(());
         }
         let mut dbuf = [0u8; 4096];
         let mut total_entries = 0i64;
@@ -774,7 +786,8 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
                 unsafe { libc::syscall(libc::SYS_getdents64, dfd, dbuf.as_mut_ptr(), dbuf.len()) };
             if n < 0 {
                 unsafe { libc::close(dfd) };
-                return Err(format!("getdents64 failed: {}", io::Error::last_os_error()));
+                probe.fail(format!("getdents64 failed: {}", io::Error::last_os_error()));
+                return Ok(());
             }
             if n == 0 {
                 break;
@@ -789,9 +802,10 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         let cur = unsafe { libc::lseek(dfd, 0, libc::SEEK_CUR) };
         if cur != total_entries {
             unsafe { libc::close(dfd) };
-            return Err(format!(
+            probe.fail(format!(
                 "lseek(dirfd, 0, SEEK_CUR): expected {total_entries}, got {cur}"
             ));
+            return Ok(());
         }
         // Rewind via SEEK_SET(0) and immediately query SEEK_CUR(0) before any
         // getdents64: must return 0 rather than leaking the stale host offset.
@@ -799,37 +813,37 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         let after_rewind = unsafe { libc::lseek(dfd, 0, libc::SEEK_CUR) };
         if rewound != 0 || after_rewind != 0 {
             unsafe { libc::close(dfd) };
-            return Err(format!(
+            probe.fail(format!(
                 "lseek rewind/query mismatch: rewound={rewound}, after_rewind={after_rewind}"
             ));
+            return Ok(());
         }
         let neg = unsafe { libc::lseek(dfd, -1, libc::SEEK_SET) };
         let neg_errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
         unsafe { libc::close(dfd) };
         if neg != -1 || neg_errno != libc::EINVAL {
-            return Err(format!(
+            probe.fail(format!(
                 "lseek(dirfd, -1, SEEK_SET): expected (-1, EINVAL), got ({neg}, {neg_errno})"
             ));
+            return Ok(());
         }
 
         // 4. Regular-file lseek continues to work normally.
         let rfd = unsafe { libc::open(c"/work/a.txt".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if rfd < 0 {
-            return Err(format!("open a.txt failed: {}", io::Error::last_os_error()));
+            probe.fail(format!("open a.txt failed: {}", io::Error::last_os_error()));
+            return Ok(());
         }
         let end = unsafe { libc::lseek(rfd, 0, libc::SEEK_END) };
         let pos = unsafe { libc::lseek(rfd, 4, libc::SEEK_SET) };
         let cur = unsafe { libc::lseek(rfd, 2, libc::SEEK_CUR) };
         unsafe { libc::close(rfd) };
         if (end, pos, cur) != (10, 4, 6) {
-            return Err(format!(
+            probe.fail(format!(
                 "regular file lseek mismatch: expected (10, 4, 6), got ({end}, {pos}, {cur})"
             ));
         }
-
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -859,9 +873,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             Ok(())
         });
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    gauntlet_probe!(gauntlet, |probe| {
         type LegacyDirent = (String, u8, i64);
         let read_legacy_dir =
             |fd: i32| -> std::result::Result<Vec<LegacyDirent>, (libc::c_long, i32)> {
@@ -872,7 +884,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         libc::syscall(libc::SYS_getdents, fd, dbuf.as_mut_ptr(), dbuf.len())
                     };
                     if n < 0 {
-                        return Err((n, last_err()));
+                        return Err((n, io::Error::last_os_error().raw_os_error().unwrap_or(0)));
                     }
                     if n == 0 {
                         break;
@@ -896,30 +908,20 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let rc = unsafe { libc::stat(path.as_ptr(), &mut st) };
             if rc != 0 {
-                return Err(format!("stat({path:?}) failed: err={}", last_err()));
+                return Err(format!(
+                    "stat({path:?}) failed: err={}",
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                ));
             }
             Ok(st.st_mtime)
         };
 
-        let bad_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if bad_ptr == libc::MAP_FAILED {
-            return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
-        }
-
-        let mut failures: Vec<String> = Vec::new();
+        let bad_guard = probe.guard_page();
+        let bad_ptr = bad_guard.ptr();
 
         // 1. Legacy SYS_getdents on merged overlay directory.
         if let Err(e) = fs::remove_file("/virt_legacy/ovl/hidden.txt") {
-            failures.push(format!("s1 remove_file(hidden.txt) failed: {e}"));
+            probe.fail(format!("s1 remove_file(hidden.txt) failed: {e}"));
         } else {
             let dfd = unsafe {
                 libc::open(
@@ -928,9 +930,9 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 )
             };
             if dfd < 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "s1 open(/virt_legacy/ovl) failed: err={}",
-                    last_err()
+                    probe.last_errno()
                 ));
             } else {
                 match read_legacy_dir(dfd) {
@@ -939,7 +941,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         for req in ["lower.txt", "lower_u.txt", "lower_f.txt", "upper.txt"] {
                             match find(req) {
                                 Some((_, t, _)) if *t == libc::DT_REG => {}
-                                other => failures.push(format!(
+                                other => probe.fail(format!(
                                     "s1 getdents missing or wrong d_type for {req}: {other:?} (all={entries:?})"
                                 )),
                             }
@@ -947,26 +949,26 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         for req in [".", ".."] {
                             match find(req) {
                                 Some((_, t, _)) if *t == libc::DT_DIR => {}
-                                other => failures.push(format!(
+                                other => probe.fail(format!(
                                     "s1 getdents missing or wrong d_type for {req}: {other:?}"
                                 )),
                             }
                         }
                         if find("hidden.txt").is_some() || find(".wh.hidden.txt").is_some() {
-                            failures.push(format!(
+                            probe.fail(format!(
                                 "s1 getdents leaked whiteout/hidden entry: {entries:?}"
                             ));
                         }
                         for (expected_off, (_, _, d_off)) in (1i64..).zip(entries.iter()) {
                             if *d_off != expected_off {
-                                failures.push(format!(
+                                probe.fail(format!(
                                     "s1 getdents non-monotonic d_off: expected {expected_off}, got {d_off} (all={entries:?})"
                                 ));
                                 break;
                             }
                         }
                     }
-                    Err(e) => failures.push(format!("s1 getdents failed: {e:?}")),
+                    Err(e) => probe.fail(format!("s1 getdents failed: {e:?}")),
                 }
 
                 // Rewind and test EINVAL (too small) + EFAULT (PROT_NONE) + recovery.
@@ -975,68 +977,54 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 let rc = unsafe {
                     libc::syscall(libc::SYS_getdents, dfd, small.as_mut_ptr(), small.len())
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EINVAL) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s1 getdents(small_buf=8): expected (-1, EINVAL), got ({rc}, {err})"
                     ));
                 }
                 let rc = unsafe { libc::syscall(libc::SYS_getdents, dfd, bad_ptr, 4096usize) };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EFAULT) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s1 getdents(bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
                     ));
                 }
                 match read_legacy_dir(dfd) {
                     Ok(entries) => {
                         if !entries.iter().any(|(n, _, _)| n == "lower.txt") {
-                            failures.push(format!(
+                            probe.fail(format!(
                                 "s1 getdents after EINVAL/EFAULT lost entries: {entries:?}"
                             ));
                         }
                     }
-                    Err(e) => failures.push(format!("s1 getdents recovery failed: {e:?}")),
+                    Err(e) => probe.fail(format!("s1 getdents recovery failed: {e:?}")),
                 }
                 unsafe { libc::close(dfd) };
             }
         }
 
         // 2. Legacy SYS_getdents on synthetic directory FD (/virt_legacy).
-        let synth_legacy_fd = gauntlet::probe::find_unused_fd(200);
-        let synth_raw = unsafe {
-            libc::open(
-                c"/virt_legacy".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        let has_synth = if synth_raw < 0 {
-            failures.push(format!("s2 open(/virt_legacy) failed: err={}", last_err()));
-            false
-        } else {
-            let dup_rc = unsafe { libc::dup2(synth_raw, synth_legacy_fd) };
-            unsafe { libc::close(synth_raw) };
-            if dup_rc != synth_legacy_fd {
-                failures.push(format!(
-                    "s2 dup2({synth_raw}, {synth_legacy_fd}) returned {dup_rc}: err={}",
-                    last_err()
-                ));
-                false
-            } else {
-                match read_legacy_dir(synth_legacy_fd) {
+        let (synth_legacy_fd, has_synth) = match probe.open_synthetic_fd(c"/virt_legacy", 200) {
+            Ok(fd) => {
+                match read_legacy_dir(fd) {
                     Ok(entries) => {
                         for req in ["ro", "ovl"] {
                             match entries.iter().find(|(n, _, _)| n == req) {
                                 Some((_, t, _)) if *t == libc::DT_DIR => {}
-                                other => failures.push(format!(
+                                other => probe.fail(format!(
                                     "s2 synth getdents missing/wrong d_type for {req}: {other:?} (all={entries:?})"
                                 )),
                             }
                         }
                     }
-                    Err(e) => failures.push(format!("s2 synth getdents failed: {e:?}")),
+                    Err(e) => probe.fail(format!("s2 synth getdents failed: {e:?}")),
                 }
-                true
+                (fd, true)
+            }
+            Err(e) => {
+                probe.fail(format!("s2 {e}"));
+                (-1, false)
             }
         };
 
@@ -1048,24 +1036,24 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             };
             let p = c"/virt_legacy/ovl/lower.txt";
             let rc = unsafe { libc::syscall(libc::SYS_utime, p.as_ptr(), &times) };
-            let err = if rc < 0 { last_err() } else { 0 };
+            let err = if rc < 0 { probe.last_errno() } else { 0 };
             if (rc, err) != (0, 0) {
-                failures.push(format!(
+                probe.fail(format!(
                     "s3 utime(lower.txt): expected (0, 0), got ({rc}, {err})"
                 ));
             } else {
                 match stat_mtime(p) {
                     Ok(1_700_000_123) => {}
-                    other => failures.push(format!(
+                    other => probe.fail(format!(
                         "s3 utime(lower.txt) mtime mismatch: expected 1700000123, got {other:?}"
                     )),
                 }
             }
             let ro = c"/virt_legacy/ro/ro.txt";
             let rc = unsafe { libc::syscall(libc::SYS_utime, ro.as_ptr(), &times) };
-            let err = if rc < 0 { last_err() } else { 0 };
+            let err = if rc < 0 { probe.last_errno() } else { 0 };
             if (rc, err) != (-1, libc::EROFS) {
-                failures.push(format!(
+                probe.fail(format!(
                     "s3 utime(ro.txt): expected (-1, EROFS), got ({rc}, {err})"
                 ));
             }
@@ -1085,24 +1073,24 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             ];
             let p = c"/virt_legacy/ovl/lower_u.txt";
             let rc = unsafe { libc::syscall(libc::SYS_utimes, p.as_ptr(), tvs.as_ptr()) };
-            let err = if rc < 0 { last_err() } else { 0 };
+            let err = if rc < 0 { probe.last_errno() } else { 0 };
             if (rc, err) != (0, 0) {
-                failures.push(format!(
+                probe.fail(format!(
                     "s4 utimes(lower_u.txt): expected (0, 0), got ({rc}, {err})"
                 ));
             } else {
                 match stat_mtime(p) {
                     Ok(1_700_000_456) => {}
-                    other => failures.push(format!(
+                    other => probe.fail(format!(
                         "s4 utimes(lower_u.txt) mtime mismatch: expected 1700000456, got {other:?}"
                     )),
                 }
             }
             let ro = c"/virt_legacy/ro/ro.txt";
             let rc = unsafe { libc::syscall(libc::SYS_utimes, ro.as_ptr(), tvs.as_ptr()) };
-            let err = if rc < 0 { last_err() } else { 0 };
+            let err = if rc < 0 { probe.last_errno() } else { 0 };
             if (rc, err) != (-1, libc::EROFS) {
-                failures.push(format!(
+                probe.fail(format!(
                     "s4 utimes(ro.txt): expected (-1, EROFS), got ({rc}, {err})"
                 ));
             }
@@ -1128,7 +1116,10 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 )
             };
             if ovl_dir < 0 {
-                failures.push(format!("s5 open(ovl dir) failed: err={}", last_err()));
+                probe.fail(format!(
+                    "s5 open(ovl dir) failed: err={}",
+                    probe.last_errno()
+                ));
             } else {
                 let rc = unsafe {
                     libc::syscall(
@@ -1138,15 +1129,15 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         tvs.as_ptr(),
                     )
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (0, 0) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s5 futimesat(ovl_dir, lower_f.txt): expected (0, 0), got ({rc}, {err})"
                     ));
                 } else {
                     match stat_mtime(c"/virt_legacy/ovl/lower_f.txt") {
                         Ok(1_700_000_789) => {}
-                        other => failures.push(format!(
+                        other => probe.fail(format!(
                             "s5 futimesat(lower_f.txt) mtime mismatch: expected 1700000789, got {other:?}"
                         )),
                     }
@@ -1161,7 +1152,10 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 )
             };
             if ro_dir < 0 {
-                failures.push(format!("s5 open(ro dir) failed: err={}", last_err()));
+                probe.fail(format!(
+                    "s5 open(ro dir) failed: err={}",
+                    probe.last_errno()
+                ));
             } else {
                 let rc = unsafe {
                     libc::syscall(
@@ -1171,9 +1165,9 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         tvs.as_ptr(),
                     )
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EROFS) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s5 futimesat(ro_dir, ro.txt): expected (-1, EROFS), got ({rc}, {err})"
                     ));
                 }
@@ -1187,7 +1181,10 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 )
             };
             if ro_file < 0 {
-                failures.push(format!("s5 open(ro.txt) failed: err={}", last_err()));
+                probe.fail(format!(
+                    "s5 open(ro.txt) failed: err={}",
+                    probe.last_errno()
+                ));
             } else {
                 let rc = unsafe {
                     libc::syscall(
@@ -1197,9 +1194,9 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         tvs.as_ptr(),
                     )
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EROFS) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s5 futimesat(ro_file, NULL): expected (-1, EROFS), got ({rc}, {err})"
                     ));
                 }
@@ -1215,25 +1212,16 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         tvs.as_ptr(),
                     )
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
+                let err = if rc < 0 { probe.last_errno() } else { 0 };
                 if (rc, err) != (-1, libc::EBUSY) {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "s5 futimesat(synth_fd, NULL): expected (-1, EBUSY), got ({rc}, {err})"
                     ));
                 }
                 unsafe { libc::close(synth_legacy_fd) };
             }
         }
-
-        unsafe { libc::munmap(bad_ptr, 4096) };
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     // Host-side CoW check: lower files untouched, upper files carry updated mtimes.
     for (name, expected_mtime) in [
@@ -1269,32 +1257,32 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
         fs::write(ovl.lower("other.txt"), "world")?;
         Ok(())
     });
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures = Vec::new();
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-
+    gauntlet_probe!(gauntlet, |probe| {
         let file_fd = unsafe { libc::open(c"/work/reg.txt".as_ptr(), libc::O_RDONLY) };
         if file_fd < 0 {
-            return Err(format!("open(/work/reg.txt) failed: {}", last_err()));
+            probe.fail(format!(
+                "open(/work/reg.txt) failed: {}",
+                probe.last_errno()
+            ));
+            return Ok(());
         }
         let mut buf = [0u8; 512];
         let rc =
             unsafe { libc::syscall(libc::SYS_getdents64, file_fd, buf.as_mut_ptr(), buf.len()) };
-        if rc != -1 || last_err() != libc::ENOTDIR {
-            failures.push(format!(
+        if rc != -1 || probe.last_errno() != libc::ENOTDIR {
+            probe.fail(format!(
                 "getdents64(reg_file): expected (-1, ENOTDIR), got ({rc}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         #[cfg(target_arch = "x86_64")]
         {
             let rc =
                 unsafe { libc::syscall(libc::SYS_getdents, file_fd, buf.as_mut_ptr(), buf.len()) };
-            if rc != -1 || last_err() != libc::ENOTDIR {
-                failures.push(format!(
+            if rc != -1 || probe.last_errno() != libc::ENOTDIR {
+                probe.fail(format!(
                     "getdents(reg_file): expected (-1, ENOTDIR), got ({rc}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
         }
@@ -1302,15 +1290,16 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
 
         let dir_fd = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if dir_fd < 0 {
-            return Err(format!("open(/work) failed: {}", last_err()));
+            probe.fail(format!("open(/work) failed: {}", probe.last_errno()));
+            return Ok(());
         }
         let end_off = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_END) };
         if end_off <= 0 {
-            failures.push(format!("pre-read lseek(SEEK_END) returned {end_off}"));
+            probe.fail(format!("pre-read lseek(SEEK_END) returned {end_off}"));
         }
         let n = unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
         if n != 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "getdents64 after pre-read SEEK_END expected 0 (EOF), got {n}"
             ));
         }
@@ -1318,7 +1307,7 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
         let seek_pos = unsafe { libc::lseek(dir_fd, 99, libc::SEEK_SET) };
         let cur_pos = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_CUR) };
         if seek_pos != 99 || cur_pos != 99 {
-            failures.push(format!(
+            probe.fail(format!(
                 "past-EOF seek mismatch: SEEK_SET(99)={seek_pos}, SEEK_CUR(0)={cur_pos}"
             ));
         }
@@ -1327,68 +1316,43 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
         let n = unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
         unsafe { libc::close(dir_fd) };
         if rw != 0 || n <= 0 {
-            failures.push(format!("rewind after past-EOF failed: rw={rw}, n={n}"));
+            probe.fail(format!("rewind after past-EOF failed: rw={rw}, n={n}"));
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
-/// `O_NOFOLLOW`, `O_PATH`, accmode `3`, `O_CREAT|O_EXCL`, virtual ancestor
+/// O_NOFOLLOW, O_PATH, accmode 3, O_CREAT|O_EXCL, virtual ancestor
 /// `O_WRONLY`/`O_RDWR` (`EISDIR`), `mkdir` `Links::Stop`, and
 /// `AT_SYMLINK_NOFOLLOW` on `fchownat`/`faccessat2`.
 #[apply(gauntlet_lib_test)]
 fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(&ovl_lower)?;
-    fs::create_dir_all(&ovl_upper)?;
-    fs::write(ovl_lower.join("file.txt"), "lower_content")?;
-    std::os::unix::fs::symlink("file.txt", ovl_lower.join("sym_to_file"))?;
-    std::os::unix::fs::symlink("missing_target", ovl_lower.join("dangling_sym"))?;
-    std::os::unix::fs::symlink("/ro_s6/ro.txt", ovl_lower.join("sym_to_ro"))?;
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/work_s6")
+                .lower(
+                    FsTree::new()
+                        .file("file.txt", "lower_content")
+                        .symlink("sym_to_file", "file.txt")
+                        .symlink("dangling_sym", "missing_target")
+                        .symlink("sym_to_ro", "/ro_s6/ro.txt"),
+                )
+                .upper_empty(),
+        )
+        .with_mount(
+            MountSpec::bind("/ro_s6")
+                .ro()
+                .tree(FsTree::new().file("ro.txt", "ro_content")),
+        )
+        .with_mount(
+            MountSpec::bind("/virt_s6/sub")
+                .ro()
+                .tree(FsTree::new().file("ro.txt", "ro_content")),
+        );
 
-    let ro_tmp = tempfile::tempdir()?;
-    fs::write(ro_tmp.path().join("ro.txt"), "ro_content")?;
-
-    let mounts = vec![
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/work_s6"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/ro_s6"),
-            host: ro_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/virt_s6/sub"),
-            host: ro_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let mut failures = Vec::new();
-
+    gauntlet_probe!(gauntlet, |probe| {
         // 1. open(symlink, O_NOFOLLOW) -> ELOOP.
         let fd = unsafe {
             libc::open(
@@ -1396,13 +1360,13 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
                 libc::O_RDONLY | libc::O_NOFOLLOW,
             )
         };
-        if fd >= 0 || last_err() != libc::ELOOP {
+        if fd >= 0 || probe.last_errno() != libc::ELOOP {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(sym, O_NOFOLLOW): expected (-1, ELOOP), got ({fd}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -1414,9 +1378,9 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
             )
         };
         if fd < 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "open(sym, O_PATH|O_NOFOLLOW) failed: {}",
-                last_err()
+                probe.last_errno()
             ));
         } else {
             let mut buf = [0u8; 64];
@@ -1424,9 +1388,9 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
                 unsafe { libc::readlinkat(fd, c"".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
             unsafe { libc::close(fd) };
             if n != 8 || &buf[..8] != b"file.txt" {
-                failures.push(format!(
+                probe.fail(format!(
                     "O_PATH|O_NOFOLLOW fd did not point to symlink itself: n={n}, err={}",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
         }
@@ -1435,13 +1399,19 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
         let fd_opath =
             unsafe { libc::open(c"/ro_s6/ro.txt".as_ptr(), libc::O_PATH | libc::O_WRONLY) };
         if fd_opath < 0 {
-            failures.push(format!("open(ro, O_PATH|O_WRONLY) failed: {}", last_err()));
+            probe.fail(format!(
+                "open(ro, O_PATH|O_WRONLY) failed: {}",
+                probe.last_errno()
+            ));
         } else {
             unsafe { libc::close(fd_opath) };
         }
         let fd_acc3 = unsafe { libc::open(c"/ro_s6/ro.txt".as_ptr(), 3) };
         if fd_acc3 < 0 {
-            failures.push(format!("open(ro, accmode=3) failed: {}", last_err()));
+            probe.fail(format!(
+                "open(ro, accmode=3) failed: {}",
+                probe.last_errno()
+            ));
         } else {
             unsafe { libc::close(fd_acc3) };
         }
@@ -1455,13 +1425,13 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
                 0o644,
             )
         };
-        if fd_excl >= 0 || last_err() != libc::EEXIST {
+        if fd_excl >= 0 || probe.last_errno() != libc::EEXIST {
             if fd_excl >= 0 {
                 unsafe { libc::close(fd_excl) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(existing, O_CREAT|O_EXCL): expected (-1, EEXIST), got ({fd_excl}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         let fd_ro_excl = unsafe {
@@ -1471,26 +1441,26 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
                 0o644,
             )
         };
-        if fd_ro_excl >= 0 || last_err() != libc::EROFS {
+        if fd_ro_excl >= 0 || probe.last_errno() != libc::EROFS {
             if fd_ro_excl >= 0 {
                 unsafe { libc::close(fd_ro_excl) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(ro existing, O_CREAT|O_EXCL): expected (-1, EROFS), got ({fd_ro_excl}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         // 5. O_WRONLY / O_RDWR on virtual ancestor -> EISDIR.
         for (label, flag) in [("O_WRONLY", libc::O_WRONLY), ("O_RDWR", libc::O_RDWR)] {
             let fd = unsafe { libc::open(c"/virt_s6".as_ptr(), flag) };
-            if fd >= 0 || last_err() != libc::EISDIR {
+            if fd >= 0 || probe.last_errno() != libc::EISDIR {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
-                failures.push(format!(
+                probe.fail(format!(
                     "open(/virt_s6, {label}): expected (-1, EISDIR), got ({fd}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
         }
@@ -1503,14 +1473,14 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
         let mrc = unsafe {
             libc::mkdirat(libc::AT_FDCWD, c"/work_s6/dangling_sym".as_ptr(), 0o755) as libc::c_long
         };
-        if mrc != -1 || last_err() != libc::EEXIST {
-            failures.push(format!(
+        if mrc != -1 || probe.last_errno() != libc::EEXIST {
+            probe.fail(format!(
                 "mkdir(dangling_sym): expected (-1, EEXIST), got ({mrc}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         if std::path::Path::new("/work_s6/missing_target").exists() {
-            failures.push("mkdir(dangling_sym) followed symlink and created missing_target".into());
+            probe.fail("mkdir(dangling_sym) followed symlink and created missing_target");
         }
 
         // 7. fchownat(AT_SYMLINK_NOFOLLOW) on symlink to RO target must NOT fail with EROFS.
@@ -1524,9 +1494,9 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
             )
         };
         if rc != 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "fchownat(sym_to_ro, AT_SYMLINK_NOFOLLOW) failed: rc={rc}, err={}",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -1542,21 +1512,15 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
             )
         };
         if rc != 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "faccessat2(dangling_sym, F_OK, AT_SYMLINK_NOFOLLOW): expected 0, got ({rc}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     assert!(
-        !ovl_upper.join("file.txt").exists(),
+        !gauntlet.upper("/work_s6", "file.txt").exists(),
         "O_CREAT|O_EXCL on existing lower file must not copy it up to upper"
     );
     Ok(())
@@ -1569,41 +1533,19 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
 fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(&ovl_lower)?;
-    fs::create_dir_all(&ovl_upper)?;
-    std::os::unix::fs::symlink("/bin/sh", ovl_lower.join("sh_link"))?;
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/work_ep")
+                .lower(FsTree::new().symlink("sh_link", "/bin/sh"))
+                .upper_empty(),
+        )
+        .with_mount(
+            MountSpec::bind("/virt_ep/ro")
+                .ro()
+                .tree(FsTree::new().file("ro.txt", "ro")),
+        );
 
-    let ro_tmp = tempfile::tempdir()?;
-    fs::write(ro_tmp.path().join("ro.txt"), "ro")?;
-
-    let mounts = vec![
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/work_ep"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/virt_ep/ro"),
-            host: ro_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let mut failures = Vec::new();
-
+    gauntlet_probe!(gauntlet, |probe| {
         // 1. O_TMPFILE opened in mount root /work_ep must NOT record /work_ep in fd_paths (so
         //    ftruncate/fchmod must NOT fail with EBUSY).
         const O_TMPFILE_PORTABLE: libc::c_int = libc::O_DIRECTORY | 0o2000_0000;
@@ -1615,23 +1557,26 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
             )
         };
         if tmp_fd < 0 {
-            let err = last_err();
+            let err = probe.last_errno();
             if err != libc::EOPNOTSUPP {
-                failures.push(format!("open(/work_ep, O_TMPFILE|O_RDWR) failed: {err}"));
+                probe.fail(format!("open(/work_ep, O_TMPFILE|O_RDWR) failed: {err}"));
             }
         } else {
             if unsafe { libc::ftruncate(tmp_fd, 16) } != 0 {
-                failures.push(format!("ftruncate(O_TMPFILE) failed: {}", last_err()));
+                probe.fail(format!(
+                    "ftruncate(O_TMPFILE) failed: {}",
+                    probe.last_errno()
+                ));
             }
             if unsafe { libc::fchmod(tmp_fd, 0o644) } != 0 {
-                failures.push(format!("fchmod(O_TMPFILE) failed: {}", last_err()));
+                probe.fail(format!("fchmod(O_TMPFILE) failed: {}", probe.last_errno()));
             }
             let data = b"tmpfile_ok";
             let wn = unsafe { libc::pwrite(tmp_fd, data.as_ptr().cast(), data.len(), 0) };
             if wn != data.len() as isize {
-                failures.push(format!(
+                probe.fail(format!(
                     "pwrite(O_TMPFILE) failed: {wn}, err={}",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             // linkat(tmp_fd, "", AT_FDCWD, "/work_ep/mat.txt", AT_EMPTY_PATH):
@@ -1649,12 +1594,12 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
             if lrc == 0 {
                 let content = fs::read_to_string("/work_ep/mat.txt").unwrap_or_default();
                 if !content.starts_with("tmpfile_ok") {
-                    failures.push(format!(
+                    probe.fail(format!(
                         "linkat(O_TMPFILE) materialized wrong content: {content:?}"
                     ));
                 }
-            } else if last_err() == libc::EBUSY {
-                failures.push("linkat(O_TMPFILE, AT_EMPTY_PATH) falsely returned EBUSY".into());
+            } else if probe.last_errno() == libc::EBUSY {
+                probe.fail("linkat(O_TMPFILE, AT_EMPTY_PATH) falsely returned EBUSY");
             }
             unsafe { libc::close(tmp_fd) };
         }
@@ -1663,7 +1608,7 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
         let synth_fd =
             unsafe { libc::open(c"/virt_ep".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if synth_fd < 0 {
-            failures.push(format!("open(/virt_ep) failed: {}", last_err()));
+            probe.fail(format!("open(/virt_ep) failed: {}", probe.last_errno()));
         } else {
             let sys_newfstatat =
                 mirage::registry::generated::Sysnr::newfstatat.id() as libc::c_long;
@@ -1680,9 +1625,9 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
                 )
             };
             if rc != 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "newfstatat(synth_fd, '', AT_EMPTY_PATH) failed: rc={rc}, err={}",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             let mut stx = mirage::registry::ffi::statx::default();
@@ -1697,16 +1642,16 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
                 )
             };
             if rc2 != 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "statx(synth_fd, '', AT_EMPTY_PATH) failed: rc={rc2}, err={}",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             if rc == 0
                 && rc2 == 0
                 && (st.st_ino != stx.stx_ino || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR)
             {
-                failures.push(format!(
+                probe.fail(format!(
                     "AT_EMPTY_PATH stat/statx mismatch on synth_fd: st_ino={} stx_ino={} mode={:#o}",
                     st.st_ino, stx.stx_ino, st.st_mode
                 ));
@@ -1715,10 +1660,10 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
             // 3. fchownat with AT_EMPTY_PATH on synth_fd (EBUSY), ro_fd (EROFS), bad_fd (EBADF).
             let rc_synth =
                 unsafe { libc::fchownat(synth_fd, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) };
-            if rc_synth != -1 || last_err() != libc::EBUSY {
-                failures.push(format!(
+            if rc_synth != -1 || probe.last_errno() != libc::EBUSY {
+                probe.fail(format!(
                     "fchownat(synth_fd, '', AT_EMPTY_PATH): expected (-1, EBUSY), got ({rc_synth}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             unsafe { libc::close(synth_fd) };
@@ -1727,20 +1672,20 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
         let ro_fd = unsafe { libc::open(c"/virt_ep/ro/ro.txt".as_ptr(), libc::O_RDONLY) };
         if ro_fd >= 0 {
             let rc_ro = unsafe { libc::fchownat(ro_fd, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) };
-            if rc_ro != -1 || last_err() != libc::EROFS {
-                failures.push(format!(
+            if rc_ro != -1 || probe.last_errno() != libc::EROFS {
+                probe.fail(format!(
                     "fchownat(ro_fd, '', AT_EMPTY_PATH): expected (-1, EROFS), got ({rc_ro}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             unsafe { libc::close(ro_fd) };
         }
 
         let rc_bad = unsafe { libc::fchownat(99999, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) };
-        if rc_bad != -1 || last_err() != libc::EBADF {
-            failures.push(format!(
+        if rc_bad != -1 || probe.last_errno() != libc::EBADF {
+            probe.fail(format!(
                 "fchownat(99999, '', AT_EMPTY_PATH): expected (-1, EBADF), got ({rc_bad}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -1768,15 +1713,15 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
                         libc::AT_SYMLINK_NOFOLLOW,
                     )
                 };
-                if rc_nf == -1 && last_err() == libc::ELOOP {
+                if rc_nf == -1 && probe.last_errno() == libc::ELOOP {
                     unsafe { libc::_exit(0) };
                 }
-                unsafe { libc::_exit(last_err().clamp(1, 98)) };
+                unsafe { libc::_exit(probe.last_errno().clamp(1, 98)) };
             }
             let mut st = 0i32;
             unsafe { libc::waitpid(pid, &mut st, 0) };
             if !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0 {
-                failures.push(format!(
+                probe.fail(format!(
                     "execveat(sh_link, AT_SYMLINK_NOFOLLOW): expected ELOOP (child exit 0), got st={st:#x} (exit={})",
                     libc::WEXITSTATUS(st)
                 ));
@@ -1788,7 +1733,7 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
             mirage::registry::generated::Sysnr::memfd_create.id() as libc::c_long;
         let mfd = unsafe { libc::syscall(sys_memfd_create, c"ep_script".as_ptr(), 0u32) } as i32;
         if mfd < 0 {
-            failures.push(format!("memfd_create failed: {}", last_err()));
+            probe.fail(format!("memfd_create failed: {}", probe.last_errno()));
         } else {
             let script = b"#!/bin/sh\nexit 17\n";
             unsafe {
@@ -1818,18 +1763,12 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
                 libc::close(mfd);
             }
             if !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 17 {
-                failures.push(format!(
+                probe.fail(format!(
                     "execveat(memfd, '', AT_EMPTY_PATH) expected exit 17, got st={st:#x}"
                 ));
             }
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -1843,50 +1782,32 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
         return Ok(());
     }
 
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(ovl_lower.join("sub"))?;
-    fs::create_dir_all(ovl_lower.join("nested"))?;
-    fs::create_dir_all(&ovl_upper)?;
-    fs::write(ovl_lower.join("sub/ok.txt"), "openat2_ok")?;
-    std::os::unix::fs::symlink("sub/ok.txt", ovl_lower.join("link_rel"))?;
-    std::os::unix::fs::symlink("/sub/ok.txt", ovl_lower.join("link_abs"))?;
-    std::os::unix::fs::symlink("/outside_o2/secret.txt", ovl_lower.join("link_escape"))?;
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/work_o2")
+                .lower(
+                    FsTree::new()
+                        .empty_dir("sub")
+                        .empty_dir("nested")
+                        .file("sub/ok.txt", "openat2_ok")
+                        .symlink("link_rel", "sub/ok.txt")
+                        .symlink("link_abs", "/sub/ok.txt")
+                        .symlink("link_escape", "/outside_o2/secret.txt"),
+                )
+                .upper_empty(),
+        )
+        .with_mount(
+            MountSpec::bind("/work_o2/nested")
+                .ro()
+                .tree(FsTree::new().file("nested.txt", "nested")),
+        )
+        .with_mount(
+            MountSpec::bind("/outside_o2")
+                .ro()
+                .tree(FsTree::new().file("secret.txt", "secret")),
+        );
 
-    let nested_tmp = tempfile::tempdir()?;
-    fs::write(nested_tmp.path().join("nested.txt"), "nested")?;
-
-    let outside_tmp = tempfile::tempdir()?;
-    fs::write(outside_tmp.path().join("secret.txt"), "secret")?;
-
-    let mounts = vec![
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/work_o2"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/work_o2/nested"),
-            host: nested_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/outside_o2"),
-            host: outside_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(gauntlet, |probe| {
         #[repr(C)]
         struct OpenHow {
             flags: u64,
@@ -1900,7 +1821,6 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
         const RESOLVE_IN_ROOT: u64 = 0x10;
 
         let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let do_openat2 = |dirfd: i32, path: &std::ffi::CStr, flags: u64, resolve: u64| -> i32 {
             let how = OpenHow {
                 flags,
@@ -1921,30 +1841,32 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
         let work_fd =
             unsafe { libc::open(c"/work_o2".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if work_fd < 0 {
-            return Err(format!("open(/work_o2) failed: {}", last_err()));
+            probe.fail(format!("open(/work_o2) failed: {}", probe.last_errno()));
+            return Ok(());
         }
 
-        let mut failures = Vec::new();
-        let expect_ok_content =
-            |failures: &mut Vec<String>, label: &str, fd: i32, expected: &[u8]| {
-                if fd < 0 {
-                    failures.push(format!("{label}: expected ok, got err={}", last_err()));
-                    return;
-                }
-                let mut buf = [0u8; 32];
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                unsafe { libc::close(fd) };
-                if n != expected.len() as isize || &buf[..expected.len()] != expected {
-                    failures.push(format!("{label}: read mismatch n={n}"));
-                }
-            };
-        let expect_err = |failures: &mut Vec<String>, label: &str, fd: i32, expected: i32| {
-            let err = last_err();
+        let expect_ok_content = |probe: &mut Probe, label: &str, fd: i32, expected: &[u8]| {
+            if fd < 0 {
+                probe.fail(format!(
+                    "{label}: expected ok, got err={}",
+                    probe.last_errno()
+                ));
+                return;
+            }
+            let mut buf = [0u8; 32];
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            unsafe { libc::close(fd) };
+            if n != expected.len() as isize || &buf[..expected.len()] != expected {
+                probe.fail(format!("{label}: read mismatch n={n}"));
+            }
+        };
+        let expect_err = |probe: &mut Probe, label: &str, fd: i32, expected: i32| {
+            let err = probe.last_errno();
             if fd >= 0 || err != expected {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
-                failures.push(format!(
+                probe.fail(format!(
                     "{label}: expected (-1, {expected}), got ({fd}, {err})"
                 ));
             }
@@ -1952,7 +1874,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 
         // 1. RESOLVE_BENEATH
         expect_ok_content(
-            &mut failures,
+            &mut probe,
             "RESOLVE_BENEATH valid relative",
             do_openat2(
                 work_fd,
@@ -1963,7 +1885,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             b"openat2_ok",
         );
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_BENEATH dotdot escape",
             do_openat2(
                 work_fd,
@@ -1974,7 +1896,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             libc::EXDEV,
         );
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_BENEATH absolute path",
             do_openat2(
                 work_fd,
@@ -1985,7 +1907,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             libc::EXDEV,
         );
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_BENEATH symlink escape",
             do_openat2(
                 work_fd,
@@ -1998,7 +1920,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 
         // 2. RESOLVE_IN_ROOT
         expect_ok_content(
-            &mut failures,
+            &mut probe,
             "RESOLVE_IN_ROOT leading slash",
             do_openat2(
                 work_fd,
@@ -2009,7 +1931,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             b"openat2_ok",
         );
         expect_ok_content(
-            &mut failures,
+            &mut probe,
             "RESOLVE_IN_ROOT clamped dotdot",
             do_openat2(
                 work_fd,
@@ -2020,7 +1942,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             b"openat2_ok",
         );
         expect_ok_content(
-            &mut failures,
+            &mut probe,
             "RESOLVE_IN_ROOT absolute symlink",
             do_openat2(work_fd, c"link_abs", libc::O_RDONLY as u64, RESOLVE_IN_ROOT),
             b"openat2_ok",
@@ -2028,7 +1950,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 
         // 3. RESOLVE_NO_SYMLINKS
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_NO_SYMLINKS symlink",
             do_openat2(
                 work_fd,
@@ -2039,7 +1961,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             libc::ELOOP,
         );
         expect_ok_content(
-            &mut failures,
+            &mut probe,
             "RESOLVE_NO_SYMLINKS regular",
             do_openat2(
                 work_fd,
@@ -2052,7 +1974,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 
         // 4. RESOLVE_NO_MAGICLINKS
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_NO_MAGICLINKS /proc/self/fd/0",
             do_openat2(
                 libc::AT_FDCWD,
@@ -2065,7 +1987,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 
         // 5. RESOLVE_NO_XDEV
         expect_ok_content(
-            &mut failures,
+            &mut probe,
             "RESOLVE_NO_XDEV same mount",
             do_openat2(
                 work_fd,
@@ -2076,7 +1998,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             b"openat2_ok",
         );
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_NO_XDEV cross mount",
             do_openat2(
                 work_fd,
@@ -2089,7 +2011,7 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 
         // 6. Invalid flags -> EINVAL
         expect_err(
-            &mut failures,
+            &mut probe,
             "RESOLVE_BENEATH|RESOLVE_IN_ROOT",
             do_openat2(
                 work_fd,
@@ -2100,19 +2022,14 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             libc::EINVAL,
         );
         expect_err(
-            &mut failures,
+            &mut probe,
             "unknown resolve bit",
             do_openat2(work_fd, c"sub/ok.txt", libc::O_RDONLY as u64, 0x1000),
             libc::EINVAL,
         );
 
         unsafe { libc::close(work_fd) };
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -2123,87 +2040,64 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(ovl_lower.join("a/b"))?;
-    fs::create_dir_all(ovl_lower.join("dir"))?;
-    fs::create_dir_all(ovl_lower.join("empty_dir"))?;
-    fs::create_dir_all(&ovl_upper)?;
-
-    fs::write(ovl_lower.join("file.txt"), "root_file")?;
-    fs::write(ovl_lower.join("target.txt"), "wrong_root_target")?;
-    fs::write(ovl_lower.join("a/target.txt"), "right_a_target")?;
-    std::os::unix::fs::symlink("a/b", ovl_lower.join("link_to_a_b"))?;
-    std::os::unix::fs::symlink("dir", ovl_lower.join("sym_dir"))?;
-    std::os::unix::fs::symlink("file.txt", ovl_lower.join("sym_file"))?;
-
     // Build a 30-level deep directory chain and 10 symlinks chaining through it
     // (10 * 30 = 300 component steps > old MAX_DEPTH 255, but only 10 symlinks <= 40).
     let mut deep_rel = std::path::PathBuf::from("d");
     for _ in 0..29 {
         deep_rel.push("d");
     }
-    fs::create_dir_all(ovl_lower.join(&deep_rel))?;
-    fs::write(ovl_lower.join(&deep_rel).join("leaf.txt"), "deep_ok")?;
-    std::os::unix::fs::symlink(
-        std::path::Path::new("/work_s7")
-            .join(&deep_rel)
-            .join("leaf.txt"),
-        ovl_lower.join("hop0"),
-    )?;
+    let mut lower = FsTree::new()
+        .empty_dir("a/b")
+        .empty_dir("dir")
+        .empty_dir("empty_dir")
+        .file("file.txt", "root_file")
+        .file("target.txt", "wrong_root_target")
+        .file("a/target.txt", "right_a_target")
+        .symlink("link_to_a_b", "a/b")
+        .symlink("sym_dir", "dir")
+        .symlink("sym_file", "file.txt")
+        .file(deep_rel.join("leaf.txt"), "deep_ok")
+        .symlink(
+            "hop0",
+            std::path::Path::new("/work_s7")
+                .join(&deep_rel)
+                .join("leaf.txt"),
+        );
     for i in 1..10 {
         // Each hop traverses 30 `d` components to reach a symlink back to `/work_s7/hop{i-1}`.
         let hop_name = format!("hop{i}");
-        std::os::unix::fs::symlink(
-            format!("/work_s7/hop{}", i - 1),
-            ovl_lower.join(&deep_rel).join(&hop_name),
-        )?;
-        std::os::unix::fs::symlink(
-            std::path::Path::new("/work_s7")
-                .join(&deep_rel)
-                .join(&hop_name),
-            ovl_lower.join(&hop_name),
-        )?;
+        lower = lower
+            .symlink(deep_rel.join(&hop_name), format!("/work_s7/hop{}", i - 1))
+            .symlink(
+                &hop_name,
+                std::path::Path::new("/work_s7")
+                    .join(&deep_rel)
+                    .join(&hop_name),
+            );
     }
 
-    let mounts = vec![mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/work_s7"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    }];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
+    let gauntlet = gauntlet.with_mount(MountSpec::overlay("/work_s7").lower(lower).upper_empty());
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let mut failures = Vec::new();
-
+    gauntlet_probe!(gauntlet, |probe| {
         // 1. Trailing slashes on non-dir / dir / symlinks / open(O_CREAT) / unlink / rmdir / mkdir
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::stat(c"/work_s7/file.txt/".as_ptr(), &mut st) } != -1
-            || last_err() != libc::ENOTDIR
+            || probe.last_errno() != libc::ENOTDIR
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "stat(file.txt/): expected ENOTDIR, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         let fd = unsafe { libc::open(c"/work_s7/file.txt/".as_ptr(), libc::O_RDONLY) };
-        if fd >= 0 || last_err() != libc::ENOTDIR {
+        if fd >= 0 || probe.last_errno() != libc::ENOTDIR {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(file.txt/, O_RDONLY): expected ENOTDIR, got ({fd}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -2214,32 +2108,32 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
                 0o644,
             )
         };
-        if fd >= 0 || last_err() != libc::EISDIR {
+        if fd >= 0 || probe.last_errno() != libc::EISDIR {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(new_trailing/, O_CREAT|O_WRONLY): expected EISDIR, got ({fd}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         if unsafe { libc::lstat(c"/work_s7/sym_dir/".as_ptr(), &mut st) } != 0
             || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "lstat(sym_dir/): expected dir ok, mode={:#o}, err={}",
                 st.st_mode,
-                last_err()
+                probe.last_errno()
             ));
         }
 
         if unsafe { libc::lstat(c"/work_s7/sym_file/".as_ptr(), &mut st) } != -1
-            || last_err() != libc::ENOTDIR
+            || probe.last_errno() != libc::ENOTDIR
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "lstat(sym_file/): expected ENOTDIR, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -2251,10 +2145,10 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
                 rlbuf.len(),
             )
         };
-        if rl != -1 || last_err() != libc::EINVAL {
-            failures.push(format!(
+        if rl != -1 || probe.last_errno() != libc::EINVAL {
+            probe.fail(format!(
                 "readlink(sym_dir/): expected (-1, EINVAL), got ({rl}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         let rl2 = unsafe {
@@ -2264,10 +2158,10 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
                 rlbuf.len(),
             )
         };
-        if rl2 != -1 || last_err() != libc::ENOTDIR {
-            failures.push(format!(
+        if rl2 != -1 || probe.last_errno() != libc::ENOTDIR {
+            probe.fail(format!(
                 "readlink(sym_file/): expected (-1, ENOTDIR), got ({rl2}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
@@ -2278,114 +2172,117 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
             )
         };
         if fd < 0 {
-            failures.push(format!(
+            probe.fail(format!(
                 "open(sym_dir/, O_RDONLY|O_NOFOLLOW): expected ok, got err={}",
-                last_err()
+                probe.last_errno()
             ));
         } else {
             unsafe { libc::close(fd) };
         }
 
         if unsafe { libc::unlink(c"/work_s7/file.txt/".as_ptr()) } != -1
-            || last_err() != libc::ENOTDIR
+            || probe.last_errno() != libc::ENOTDIR
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "unlink(file.txt/): expected ENOTDIR, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         if !std::path::Path::new("/work_s7/file.txt").exists() {
-            failures.push("unlink(file.txt/) deleted file.txt!".into());
+            probe.fail("unlink(file.txt/) deleted file.txt!");
         }
 
         if unsafe { libc::rmdir(c"/work_s7/empty_dir/.".as_ptr()) } != -1
-            || last_err() != libc::EINVAL
+            || probe.last_errno() != libc::EINVAL
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "rmdir(empty_dir/.): expected EINVAL, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         if !std::path::Path::new("/work_s7/empty_dir").exists() {
-            failures.push("rmdir(empty_dir/.) deleted empty_dir!".into());
+            probe.fail("rmdir(empty_dir/.) deleted empty_dir!");
         }
 
         if unsafe { libc::mkdir(c"/work_s7/new_dir/".as_ptr(), 0o755) } != 0 {
-            failures.push(format!("mkdir(new_dir/) failed: {}", last_err()));
+            probe.fail(format!("mkdir(new_dir/) failed: {}", probe.last_errno()));
         }
 
         // 2. Left-to-right `..` after symlink expansion + intermediate checks
         match fs::read_to_string("/work_s7/link_to_a_b/../target.txt") {
             Ok(s) if s == "right_a_target" => {}
-            other => failures.push(format!(
+            other => probe.fail(format!(
                 "link_to_a_b/../target.txt: expected right_a_target, got {other:?}"
             )),
         }
         let fd =
             unsafe { libc::open(c"/work_s7/nonexistent/../file.txt".as_ptr(), libc::O_RDONLY) };
-        if fd >= 0 || last_err() != libc::ENOENT {
+        if fd >= 0 || probe.last_errno() != libc::ENOENT {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(nonexistent/../file.txt): expected ENOENT, got ({fd}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         let fd = unsafe { libc::open(c"/work_s7/file.txt/../file.txt".as_ptr(), libc::O_RDONLY) };
-        if fd >= 0 || last_err() != libc::ENOTDIR {
+        if fd >= 0 || probe.last_errno() != libc::ENOTDIR {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
             }
-            failures.push(format!(
+            probe.fail(format!(
                 "open(file.txt/../file.txt): expected ENOTDIR, got ({fd}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
         if unsafe { libc::stat(c"/work_s7/file.txt/.".as_ptr(), &mut st) } != -1
-            || last_err() != libc::ENOTDIR
+            || probe.last_errno() != libc::ENOTDIR
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "stat(file.txt/.): expected ENOTDIR, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         // 3. Empty paths without AT_EMPTY_PATH -> ENOENT
         if unsafe { libc::rename(c"".as_ptr(), c"/work_s7/r_dst".as_ptr()) } != -1
-            || last_err() != libc::ENOENT
+            || probe.last_errno() != libc::ENOENT
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "rename('', dst): expected ENOENT, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         if unsafe { libc::rename(c"/work_s7/file.txt".as_ptr(), c"".as_ptr()) } != -1
-            || last_err() != libc::ENOENT
+            || probe.last_errno() != libc::ENOENT
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "rename(src, ''): expected ENOENT, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         if unsafe { libc::link(c"".as_ptr(), c"/work_s7/l_dst".as_ptr()) } != -1
-            || last_err() != libc::ENOENT
+            || probe.last_errno() != libc::ENOENT
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "link('', dst): expected ENOENT, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
         if unsafe { libc::link(c"/work_s7/file.txt".as_ptr(), c"".as_ptr()) } != -1
-            || last_err() != libc::ENOENT
+            || probe.last_errno() != libc::ENOENT
         {
-            failures.push(format!(
+            probe.fail(format!(
                 "link(src, ''): expected ENOENT, got {}",
-                last_err()
+                probe.last_errno()
             ));
         }
-        if unsafe { libc::chdir(c"".as_ptr()) } != -1 || last_err() != libc::ENOENT {
-            failures.push(format!("chdir(''): expected ENOENT, got {}", last_err()));
+        if unsafe { libc::chdir(c"".as_ptr()) } != -1 || probe.last_errno() != libc::ENOENT {
+            probe.fail(format!(
+                "chdir(''): expected ENOENT, got {}",
+                probe.last_errno()
+            ));
         }
         let sys_execveat = mirage::registry::generated::Sysnr::execveat.id() as libc::c_long;
         let argv: [*const libc::c_char; 2] = [c"empty".as_ptr(), std::ptr::null()];
@@ -2400,25 +2297,19 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
                 0i32,
             )
         };
-        if erc != -1 || last_err() != libc::ENOENT {
-            failures.push(format!(
+        if erc != -1 || probe.last_errno() != libc::ENOENT {
+            probe.fail(format!(
                 "execveat(AT_FDCWD, '', 0): expected (-1, ENOENT), got ({erc}, {})",
-                last_err()
+                probe.last_errno()
             ));
         }
 
         // 4. Deep symlink chain (> 255 total steps, <= 40 symlinks) must succeed.
         match fs::read_to_string("/work_s7/hop9") {
             Ok(s) if s == "deep_ok" => {}
-            other => failures.push(format!("deep hop9: expected deep_ok, got {other:?}")),
+            other => probe.fail(format!("deep hop9: expected deep_ok, got {other:?}")),
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -2428,67 +2319,54 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
 /// handle `thread-self`, `tgid`, `task/<tid>`, `.` segments, and synthetic FDs.
 #[apply(gauntlet_lib_test)]
 fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(ovl_lower.join("real"))?;
-    fs::create_dir_all(ovl_lower.join("doomed_dir"))?;
-    fs::create_dir_all(&ovl_upper)?;
-    fs::write(ovl_lower.join("sibling.txt"), "found_sibling")?;
-    std::os::unix::fs::symlink("real", ovl_lower.join("link_to_real"))?;
-
     // Very long host directory path (> 80 bytes) mounted at short guest path `/s7`.
-    let long_tmp = tempfile::tempdir()?;
-    let long_host = long_tmp
-        .path()
+    let long_host = gauntlet
+        .tmp
+        .create_dir("long_host_s7")
         .join("very_long_host_directory_segment_one")
         .join("very_long_host_directory_segment_two");
     fs::create_dir_all(&long_host)?;
 
-    let mounts = vec![
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/work_s7b"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/s7"),
-            host: long_host.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        },
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/virt_s7b/child"),
-            host: long_host.clone(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/work_s7b")
+                .lower(
+                    FsTree::new()
+                        .empty_dir("real")
+                        .empty_dir("doomed_dir")
+                        .file("sibling.txt", "found_sibling")
+                        .symlink("link_to_real", "real"),
+                )
+                .upper_empty(),
+        )
+        .with_mount(MountSpec::bind("/s7").rw().host(&long_host))
+        .with_mount(MountSpec::bind("/virt_s7b/child").ro().host(&long_host));
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let mut failures = Vec::new();
-
+    gauntlet_probe!(gauntlet, |probe| {
         // 1. chdir into symlink -> getcwd returns canonical target, `..` resolves from target.
         if unsafe { libc::chdir(c"/work_s7b/link_to_real".as_ptr()) } != 0 {
-            return Err(format!("chdir(link_to_real) failed: {}", last_err()));
+            probe.fail(format!(
+                "chdir(link_to_real) failed: {}",
+                probe.last_errno()
+            ));
+            return Ok(());
         }
-        let cwd = std::env::current_dir().map_err(|e| format!("getcwd failed: {e}"))?;
+        let cwd = match std::env::current_dir() {
+            Ok(c) => c,
+            Err(e) => {
+                probe.fail(format!("getcwd failed: {e}"));
+                return Ok(());
+            }
+        };
         if cwd != std::path::Path::new("/work_s7b/real") {
-            failures.push(format!(
+            probe.fail(format!(
                 "getcwd after chdir(link_to_real): expected /work_s7b/real, got {}",
                 cwd.display()
             ));
         }
         match fs::read_to_string("../sibling.txt") {
             Ok(s) if s == "found_sibling" => {}
-            other => failures.push(format!(
+            other => probe.fail(format!(
                 "../sibling.txt from symlink cwd: expected found_sibling, got {other:?}"
             )),
         }
@@ -2501,18 +2379,18 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             )
         };
         if dir_fd < 0 {
-            failures.push(format!("open(link_to_real) failed: {}", last_err()));
+            probe.fail(format!("open(link_to_real) failed: {}", probe.last_errno()));
         } else {
             match fs::read_link(format!("/proc/self/fd/{dir_fd}")) {
                 Ok(p) if p == std::path::Path::new("/work_s7b/real") => {}
-                other => failures.push(format!(
+                other => probe.fail(format!(
                     "readlink(/proc/self/fd/{dir_fd}): expected /work_s7b/real, got {other:?}"
                 )),
             }
             // Normalized `.` segment in /proc/self/./fd/<N> must still translate.
             match fs::read_link(format!("/proc/self/./fd/{dir_fd}")) {
                 Ok(p) if p == std::path::Path::new("/work_s7b/real") => {}
-                other => failures.push(format!(
+                other => probe.fail(format!(
                     "readlink(/proc/self/./fd/{dir_fd}): expected /work_s7b/real, got {other:?}"
                 )),
             }
@@ -2549,7 +2427,9 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             })
             .join()
             .unwrap();
-            failures.extend(worker_errs);
+            for err in worker_errs {
+                probe.fail(err);
+            }
             unsafe { libc::close(dir_fd) };
         }
 
@@ -2559,7 +2439,7 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
         let synth_fd =
             unsafe { libc::open(c"/virt_s7b".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if synth_fd < 0 {
-            failures.push(format!("open(/virt_s7b) failed: {}", last_err()));
+            probe.fail(format!("open(/virt_s7b) failed: {}", probe.last_errno()));
         } else {
             for p in [
                 format!("/proc/self/fd/{synth_fd}"),
@@ -2568,7 +2448,7 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
                 match fs::read_link(&p) {
                     Ok(got) if got == std::path::Path::new("/virt_s7b") => {}
                     other => {
-                        failures.push(format!("readlink({p}): expected /virt_s7b, got {other:?}"))
+                        probe.fail(format!("readlink({p}): expected /virt_s7b, got {other:?}"))
                     }
                 }
             }
@@ -2580,10 +2460,10 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
                     rlbuf.len(),
                 )
             };
-            if rl_anc != -1 || last_err() != libc::EINVAL {
-                failures.push(format!(
+            if rl_anc != -1 || probe.last_errno() != libc::EINVAL {
+                probe.fail(format!(
                     "readlink(/virt_s7b): expected (-1, EINVAL), got ({rl_anc}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             let rl_empty = unsafe {
@@ -2594,10 +2474,10 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
                     rlbuf.len(),
                 )
             };
-            if rl_empty != -1 || last_err() != libc::EINVAL {
-                failures.push(format!(
+            if rl_empty != -1 || probe.last_errno() != libc::EINVAL {
+                probe.fail(format!(
                     "readlinkat(synth_fd, ''): expected (-1, EINVAL), got ({rl_empty}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
             unsafe { libc::close(synth_fd) };
@@ -2605,9 +2485,15 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
 
         // 4. mkdir on a virtual ancestor must NOT clobber CWD.
         let _ = unsafe { libc::mkdir(c"/virt_s7b".as_ptr(), 0o755) };
-        let cwd_after_mkdir = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
+        let cwd_after_mkdir = match std::env::current_dir() {
+            Ok(c) => c,
+            Err(e) => {
+                probe.fail(format!("getcwd: {e}"));
+                return Ok(());
+            }
+        };
         if cwd_after_mkdir != std::path::Path::new("/work_s7b/real") {
-            failures.push(format!(
+            probe.fail(format!(
                 "mkdir(/virt_s7b) clobbered CWD to {}",
                 cwd_after_mkdir.display()
             ));
@@ -2616,58 +2502,54 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
         // 5. getcwd at entry: exact-fit guest buffer works even when host_cwd is much longer, and
         //    ERANGE never leaks host bytes into guest buffer.
         if unsafe { libc::chdir(c"/s7".as_ptr()) } != 0 {
-            return Err(format!("chdir(/s7) failed: {}", last_err()));
+            probe.fail(format!("chdir(/s7) failed: {}", probe.last_errno()));
+            return Ok(());
         }
         let sys_getcwd = mirage::registry::generated::Sysnr::getcwd.id() as libc::c_long;
         let mut exact_buf = [0u8; 4]; // "/s7\0"
         let rc = unsafe { libc::syscall(sys_getcwd, exact_buf.as_mut_ptr(), exact_buf.len()) };
         if rc != 4 || &exact_buf != b"/s7\0" {
-            failures.push(format!(
+            probe.fail(format!(
                 "getcwd(buf, 4) in /s7: expected (4, '/s7\\0'), got ({rc}, {:?}, err={})",
                 exact_buf,
-                last_err()
+                probe.last_errno()
             ));
         }
         let mut small_buf = [0xAAu8; 3];
         let rc_small =
             unsafe { libc::syscall(sys_getcwd, small_buf.as_mut_ptr(), small_buf.len()) };
-        if rc_small != -1 || last_err() != libc::ERANGE || small_buf != [0xAA; 3] {
-            failures.push(format!(
+        if rc_small != -1 || probe.last_errno() != libc::ERANGE || small_buf != [0xAA; 3] {
+            probe.fail(format!(
                 "getcwd(buf, 3) in /s7: expected (-1, ERANGE, untouched), got ({rc_small}, {}, {:?})",
-                last_err(),
+                probe.last_errno(),
                 small_buf
             ));
         }
 
         // 6. getcwd returns ENOENT if lower CWD is whiteouted.
         if unsafe { libc::chdir(c"/work_s7b/doomed_dir".as_ptr()) } != 0 {
-            return Err(format!("chdir(doomed_dir) failed: {}", last_err()));
+            probe.fail(format!("chdir(doomed_dir) failed: {}", probe.last_errno()));
+            return Ok(());
         }
         if unsafe { libc::rmdir(c"/work_s7b/doomed_dir".as_ptr()) } != 0 {
-            failures.push(format!("rmdir(doomed_dir) failed: {}", last_err()));
+            probe.fail(format!("rmdir(doomed_dir) failed: {}", probe.last_errno()));
         } else {
             let mut buf = [0u8; 64];
             let rc_gone = unsafe { libc::syscall(sys_getcwd, buf.as_mut_ptr(), buf.len()) };
-            if rc_gone != -1 || last_err() != libc::ENOENT {
-                failures.push(format!(
+            if rc_gone != -1 || probe.last_errno() != libc::ENOENT {
+                probe.fail(format!(
                     "getcwd after whiteouted CWD: expected (-1, ENOENT), got ({rc_gone}, {})",
-                    last_err()
+                    probe.last_errno()
                 ));
             }
         }
 
         // 7. chdir("/") succeeds cleanly.
         if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
-            failures.push(format!("chdir('/') failed: {}", last_err()));
+            probe.fail(format!("chdir('/') failed: {}", probe.last_errno()));
         } else if std::env::current_dir().ok().as_deref() != Some(std::path::Path::new("/")) {
-            failures.push("getcwd after chdir('/') did not return '/'".into());
+            probe.fail("getcwd after chdir('/') did not return '/'");
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }

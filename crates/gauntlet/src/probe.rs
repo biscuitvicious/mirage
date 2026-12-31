@@ -363,6 +363,35 @@ impl Probe {
         find_unused_fd(start)
     }
 
+    /// Open `path` as a directory (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and
+    /// relocate it to an unused FD slot `>= min_fd`.
+    pub fn open_synthetic_fd(&self, path: &CStr, min_fd: i32) -> std::result::Result<i32, String> {
+        let raw_fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(format!(
+                "open({path:?}, O_DIRECTORY) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let slot = self.find_unused_fd(min_fd);
+        if raw_fd != slot {
+            let d = unsafe { libc::dup2(raw_fd, slot) };
+            unsafe { libc::close(raw_fd) };
+            if d != slot {
+                return Err(format!(
+                    "dup2({raw_fd}, {slot}) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(slot)
+    }
+
     pub fn read_dir_entries_fd(&self, fd: i32) -> std::result::Result<Vec<String>, String> {
         read_dir_entries_fd(fd)
     }
@@ -648,5 +677,10 @@ mod tests {
         assert_eq!(raw.len(), mem::size_of::<libc::utsname>());
         // Ensure uname actually wrote over the poison bytes at offset 0.
         assert_ne!(raw[0], 0xAA);
+
+        let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        let fd = Probe::new().open_synthetic_fd(&dir_c, 200).unwrap();
+        assert!(fd >= 200);
+        unsafe { libc::close(fd) };
     }
 }
