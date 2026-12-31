@@ -131,6 +131,7 @@ pub struct BootstrapInit {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub seccomp: bool,
+    pub init_mode: bool,
     pub identity: IdentityConfig,
     /// Optional FD overrides applied in the child via posix_spawn file actions.
     pub stdin_fd: Option<RawFd>,
@@ -154,6 +155,7 @@ pub struct BootstrapForkChild {
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
     pub seccomp: bool,
+    pub init_mode: bool,
 }
 
 #[derive(Debug)]
@@ -166,6 +168,7 @@ pub struct BootstrapForkParent {
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
     pub seccomp: bool,
+    pub init_mode: bool,
     pub is_closure: bool,
     pub identity: IdentityConfig,
     /// Parent-held ends of any `Stdio::Piped` streams. Kept open for the whole
@@ -219,6 +222,7 @@ pub struct BootstrapOptions {
     pub stdout: Stdio,
     pub stderr: Stdio,
     pub seccomp: bool,
+    pub init_mode: bool,
     pub identity: IdentityConfig,
     pub host_env: HashMap<OsString, OsString>,
     /// Override stdio FDs in the spawned child (via posix_spawn file actions).
@@ -252,6 +256,7 @@ impl Default for BootstrapOptions {
             stdout: Stdio::Inherit,
             stderr: Stdio::Inherit,
             seccomp: true,
+            init_mode: false,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
             stdout_fd: None,
@@ -300,6 +305,7 @@ pub struct Mirage {
     stdout: Stdio,
     stderr: Stdio,
     seccomp: bool,
+    init_mode: bool,
     identity: IdentityConfig,
     inherit_fds: Vec<RawFd>,
     stdin_fd: Option<RawFd>,
@@ -321,6 +327,7 @@ impl Mirage {
             stdout: Stdio::Inherit,
             stderr: Stdio::Inherit,
             seccomp: true,
+            init_mode: false,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
             stdout_fd: None,
@@ -426,6 +433,13 @@ impl Mirage {
     /// Enable or disable seccomp-bpf syscall filtering (default: true).
     pub fn seccomp(mut self, seccomp: bool) -> Self {
         self.seccomp = seccomp;
+        self
+    }
+
+    /// Enable or disable coherent PID namespace virtualization (`--init` mode,
+    /// default: false).
+    pub fn init(mut self, init_mode: bool) -> Self {
+        self.init_mode = init_mode;
         self
     }
 
@@ -713,6 +727,7 @@ impl Mirage {
             stdout: self.stdout,
             stderr: self.stderr,
             seccomp: self.seccomp,
+            init_mode: self.init_mode,
             identity: self.identity,
             stdin_fd: self.stdin_fd,
             stdout_fd: self.stdout_fd,
@@ -1315,6 +1330,7 @@ impl Bootstrap {
             stdout,
             stderr,
             seccomp,
+            init_mode,
             identity,
             stdin_fd,
             stdout_fd,
@@ -1362,6 +1378,7 @@ impl Bootstrap {
             stderr,
             identity,
             seccomp,
+            init_mode,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -1575,6 +1592,7 @@ fn serialize_trampoline_payload(
     write_error_fd: libc::c_int,
     sync_pipe_read: libc::c_int,
     seccomp: bool,
+    init_mode: bool,
     host_workdir: &Path,
     host_cmd: &OsStr,
     argv: &[OsString],
@@ -1584,6 +1602,7 @@ fn serialize_trampoline_payload(
     buf.extend_from_slice(&write_error_fd.to_le_bytes());
     buf.extend_from_slice(&sync_pipe_read.to_le_bytes());
     buf.push(seccomp as u8);
+    buf.push(init_mode as u8);
 
     let workdir_bytes = host_workdir.as_os_str().as_bytes();
     buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
@@ -1630,6 +1649,7 @@ struct TrampolinePayload {
     argv: Vec<CString>,
     envp: Vec<CString>,
     seccomp: bool,
+    init_mode: bool,
 }
 
 impl TrampolinePayload {
@@ -1680,6 +1700,7 @@ impl TrampolinePayload {
         let write_error_fd = read_i32(&mut cursor)?;
         let sync_pipe_read = read_i32(&mut cursor)?;
         let seccomp = read_u8(&mut cursor)? != 0;
+        let init_mode = read_u8(&mut cursor)? != 0;
 
         let workdir_len = read_u32(&mut cursor)? as usize;
         if cursor + workdir_len > data.len() {
@@ -1727,6 +1748,7 @@ impl TrampolinePayload {
             argv,
             envp,
             seccomp,
+            init_mode,
         })
     }
 }
@@ -1765,6 +1787,7 @@ pub fn check_trampoline() -> bool {
                 argv: payload.argv,
                 envp: payload.envp,
                 seccomp: payload.seccomp,
+                init_mode: payload.init_mode,
             };
             let _ = fork_child.dispatch();
         }
@@ -2047,7 +2070,12 @@ impl BootstrapInit {
         }
 
         let seccomp = self.seccomp;
-        info!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
+        let init_mode = self.init_mode;
+        info!(
+            "Seccomp: {}, Init mode: {}",
+            if seccomp { "enabled" } else { "disabled" },
+            if init_mode { "enabled" } else { "disabled" }
+        );
 
         let (bytes, arg1) = if let Some(closure) = &self.closure {
             info!(entry = ?closure.name, "Spawning in-guest closure under tracing hypervisor");
@@ -2060,6 +2088,7 @@ impl BootstrapInit {
                 result_fd: closure.result_fd,
                 inherit_fds: closure.inherit_fds.clone(),
                 seccomp,
+                init_mode,
             };
             (payload.serialize(), c"__mirage_guest_closure__")
         } else {
@@ -2067,6 +2096,7 @@ impl BootstrapInit {
                 write_error_fd.as_raw_fd(),
                 sync_pipe_read.as_raw_fd(),
                 seccomp,
+                init_mode,
                 &self.host_workdir,
                 &self.host_cmd,
                 &self.argv,
@@ -2329,6 +2359,7 @@ impl BootstrapInit {
             guest_workdir: self.guest_workdir,
             guest_exe_path: self.guest_exe_path,
             seccomp,
+            init_mode,
             is_closure: self.closure.is_some(),
             identity: self.identity,
             parent_pipes,
@@ -2358,6 +2389,7 @@ impl Bootstrap {
             stdout,
             stderr,
             seccomp,
+            init_mode,
             identity,
             stdin_fd,
             stdout_fd,
@@ -2407,6 +2439,7 @@ impl Bootstrap {
             stderr,
             identity,
             seccomp,
+            init_mode,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -2448,7 +2481,8 @@ impl BootstrapForkChild {
                 // PR_SET_NO_NEW_PRIVS is required before installing a filter without
                 // CAP_SYS_ADMIN.
                 super::seccomp::set_no_new_privs().map_err(|e| (StartupStage::Seccomp, e))?;
-                super::seccomp::install_filter().map_err(|e| (StartupStage::Seccomp, e))?;
+                super::seccomp::install_filter(self.init_mode)
+                    .map_err(|e| (StartupStage::Seccomp, e))?;
             }
 
             execve(&self.host_cmd, &self.argv, &self.envp)
@@ -2511,6 +2545,7 @@ impl BootstrapForkParent {
             guest_workdir,
             guest_exe_path,
             seccomp,
+            init_mode,
             is_closure,
             identity,
             parent_pipes,
@@ -2647,6 +2682,11 @@ impl BootstrapForkParent {
                 root_thread.env.fs.lock().cwd = guest_workdir;
                 // Track the exec'd binary's guest path for /proc/self/exe synthesis
                 root_thread.env.mm.lock().exe_guest_path = Some(guest_exe_path);
+                // Initialize virtual PID map (guest PID 1) when --init is enabled
+                if init_mode {
+                    root_thread.env.pid_map =
+                        Some(Shared::new(super::pid_map::PidMap::new(child_pid.as_raw())));
+                }
             }
 
             // Snapshot inherited path FDs so *at syscalls can resolve

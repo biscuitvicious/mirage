@@ -3,7 +3,7 @@
 ## Roadmap & Status
 
 - [x] **Step 1 (Experiment)** — [Validate `PTRACE_SETSIGINFO` and `siginfo_t` rewriting on Linux and Android](#step-1-experiment--validate-ptrace_setsiginfo-and-siginfo_t-rewriting-on-linux-and-android) *(promoted → Step 3)*
-- [ ] **Step 2 (Action)** — [Add `--init` mode, mode-aware seccomp filter, `PidMap`, and basic PID getters](#step-2-action--add---init-mode-mode-aware-seccomp-filter-pidmap-and-basic-pid-getters)
+- [x] **Step 2 (Action)** — [Add `--init` mode, mode-aware seccomp filter, `PidMap`, and basic PID getters](#step-2-action--add---init-mode-mode-aware-seccomp-filter-pidmap-and-basic-pid-getters)
 - [ ] **Step 3 (Action)** — [Virtualize `kill`/`tkill`/`tgkill` and `siginfo_t.si_pid` signal delivery](#step-3-action--virtualize-killtkilltgkill-and-siginfo_tsi_pid-signal-delivery)
 - [ ] **Step 4 (Action)** — [Bidirectional `wait4`/`waitid` translation and PID 1 orphan reparenting](#step-4-action--bidirectional-wait4waitid-translation-and-pid-1-orphan-reparenting)
 - [ ] **Step 5 (Action)** — [Extend `ProcFilesystem` for Init Mode (`/proc/<guest_pid>` filtering and synthesis)](#step-5-action--extend-procfilesystem-for-init-mode-procguest_pid-filtering-and-synthesis)
@@ -142,11 +142,14 @@ Ensure every signal sent *or* received within an `--init` guest tree uses guest 
 
 ---
 
-### Step 4 (Action) — Bidirectional `wait4`/`waitid` translation and PID 1 orphan reparenting
+### Step 4 (Action) — Bidirectional `wait4`/`waitid` + `fork`/`clone` return-value translation and PID 1 orphan reparenting
 
-Keep process-lifecycle waits and orphan adoption coherent with guest PID 1.
+Keep process creation and lifecycle waits coherent with guest PID 1.
 
 **Scope & files:**
+- `crates/mirage/src/tracer/handle/` (`clone.rs` / `handle.rs`):
+  - Translate `fork`/`vfork`/`clone`/`clone3` exit return values (`host_child_tid -> guest_tid` via `PidMap::host_to_guest`) so `let pid = fork(); ... kill(pid, ...); waitpid(pid, ...);` stays 100% coherent for shells (`sh`), `std::process::Command`, and tests.
+  - Rewrite 4-byte `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` outputs at `PTRACE_EVENT_CLONE`/`FORK`/`VFORK` while the child is still frozen (handling arch-specific `clone` arg indices: `x86_64` `args[3]` vs `aarch64` `args[4]` for `child_tid`, and `clone3` `clone_args` offsets 16/24) so glibc/musl/bionic `pthread_create`/`pthread_kill`/`pthread_join` and `fork()` TLS TIDs all carry `guest_tid`.
 - `crates/mirage/src/tracer/handle/` (new `wait.rs` or inside `signal.rs` / `process.rs` handler):
   - `wait4(pid, wstatus, options, rusage)`:
     - Entry: translate `pid > 0` from `guest_pid -> host_pid` (return `-ECHILD` if unmapped or not a child of caller). Handle `pid == -1` (any child), `pid == 0` (caller's virtual PGID), and `pid < -1` (virtual PGID `-pid`, completed in Step 6).

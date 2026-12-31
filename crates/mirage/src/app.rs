@@ -143,6 +143,11 @@ pub struct Args {
     #[arg(long)]
     no_seccomp: bool,
 
+    /// Enable coherent PID namespace virtualization (`--init` mode): root guest
+    /// runs as PID 1 and PID-bearing syscalls translate through `PidMap`.
+    #[arg(long)]
+    init: bool,
+
     #[arg(short, long)]
     verbose: bool,
 
@@ -236,6 +241,7 @@ where
         stdout,
         stderr,
         seccomp: !app_args.no_seccomp,
+        init_mode: app_args.init,
         identity,
         ..BootstrapOptions::default()
     })
@@ -630,5 +636,14 @@ mod tests {
         let err =
             Args::try_parse_from(["mirage", "-m", "/proc:proc:ro", "--", "/bin/sh"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn test_cli_init_flag() {
+        let default_args = Args::parse_from(["mirage", "--", "/bin/sh"]);
+        assert!(!default_args.init);
+
+        let init_args = Args::parse_from(["mirage", "--init", "--", "/bin/sh"]);
+        assert!(init_args.init);
     }
 }

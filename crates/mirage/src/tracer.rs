@@ -5,6 +5,7 @@ pub mod guest;
 pub mod handle;
 pub mod hypervisor;
 pub mod memory;
+pub mod pid_map;
 pub mod process;
 pub mod process_env;
 pub mod seccomp;

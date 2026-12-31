@@ -23,6 +23,8 @@ mod identity;
 mod mounts;
 #[path = "e2e/overlay.rs"]
 mod overlay;
+#[path = "e2e/pid_namespace.rs"]
+mod pid_namespace;
 #[path = "e2e/process.rs"]
 mod process;
 #[path = "e2e/real_world.rs"]

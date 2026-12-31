@@ -522,6 +522,7 @@ pub struct Gauntlet {
     pub timeout: Option<Duration>,
     pub execution: Execution,
     pub seccomp: bool,
+    pub init_mode: bool,
     pub clear_env: Option<bool>,
 }
 
@@ -552,6 +553,7 @@ impl Gauntlet {
             timeout: None,
             execution: Execution::default(),
             seccomp: true,
+            init_mode: false,
             clear_env: None,
         }
     }
@@ -661,6 +663,7 @@ impl Gauntlet {
             timeout: self.timeout,
             execution: self.execution,
             seccomp: self.seccomp,
+            init_mode: self.init_mode,
             clear_env: self.clear_env,
         }
     }
@@ -704,6 +707,13 @@ impl Gauntlet {
     pub fn with_domainname(&self, domainname: impl Into<OsString>) -> Self {
         let mut g = self.clone_with(self.mounts.clone());
         g.domainname = Some(domainname.into());
+        g
+    }
+
+    /// Enable or disable `--init` mode (coherent PID namespace virtualization).
+    pub fn with_init(&self, init: bool) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.init_mode = init;
         g
     }
 
@@ -787,12 +797,13 @@ impl Gauntlet {
     }
 
     /// Build a [`mirage::Mirage`] carrying every configured knob on this
-    /// gauntlet (mounts, rootfs, seccomp, clear_env, workdir, mkdir, uid/gid,
-    /// hostname/domainname, inherit_fds, and envs).
+    /// gauntlet (mounts, rootfs, seccomp, init_mode, clear_env, workdir, mkdir,
+    /// uid/gid, hostname/domainname, inherit_fds, and envs).
     pub fn mirage(&self) -> mirage::Mirage {
         let mut mirage = mirage::Mirage::new()
             .mounts(self.mounts.clone())
             .seccomp(self.seccomp)
+            .init(self.init_mode)
             .mkdir(self.mkdir);
         if let Some(clear) = self.clear_env {
             mirage = mirage.clear_env(clear);

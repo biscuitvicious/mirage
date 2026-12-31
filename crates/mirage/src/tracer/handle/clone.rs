@@ -67,6 +67,22 @@ pub fn clone_fork_event_stop(
             child_thread.tgid = child_tgid;
             child_thread.env = child_env;
 
+            if let Some(pid_map) = &thread.env.pid_map {
+                let entry = pid_map.lock().register_clone(
+                    thread.pid.as_raw(),
+                    child_pid.as_raw(),
+                    is_thread,
+                );
+                debug!(
+                    parent = %thread.pid,
+                    child = %child_pid,
+                    guest_tid = entry.guest_tid,
+                    guest_tgid = entry.guest_tgid,
+                    guest_ppid = entry.guest_ppid,
+                    "Registered clone/fork in PidMap"
+                );
+            }
+
             info!(
                 parent = %thread.pid,
                 child = %child_pid,

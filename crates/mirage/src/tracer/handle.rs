@@ -12,6 +12,7 @@ mod link;
 mod mknod;
 mod open;
 mod path;
+mod pid;
 pub(super) mod proc_fd;
 mod rename;
 mod resource;
@@ -35,7 +36,7 @@ use crate::tracee::{
 
 use super::{
     ThreadAction,
-    seccomp::is_seccomp_traced_syscall,
+    seccomp::is_seccomp_traced_syscall_for_mode,
     thread::TracedThread,
     work_state::{CurrentSyscall, SyscallSuppression},
 };
@@ -78,12 +79,14 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         return suppress(thread, syscall, Err(Errno::EPERM));
     }
 
-    if !is_seccomp_traced_syscall(syscall.nr) {
+    let init_mode = thread.env.pid_map.is_some();
+    if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode) {
         return Ok(());
     }
 
     let nr = syscall.nr;
     match nr {
+        getpid | getppid | gettid if init_mode => return pid::get_pid_entry(thread, syscall),
         clone => identity::capture_clone_flags(thread, syscall),
         clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
         clone3 => {}
@@ -188,7 +191,8 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         return Ok(());
     }
 
-    if !is_seccomp_traced_syscall(syscall.nr) {
+    let init_mode = thread.env.pid_map.is_some();
+    if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode) {
         return Ok(());
     }
 

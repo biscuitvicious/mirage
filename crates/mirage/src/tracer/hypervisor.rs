@@ -1268,6 +1268,9 @@ impl Hypervisor {
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
                     thread.env.uts.lock().close_pending_tgid(thread.tgid);
                 }
+                if let Some(pid_map) = &thread.env.pid_map {
+                    pid_map.lock().mark_exited(pid.as_raw());
+                }
             }
             Err(e) => {
                 {
@@ -1414,6 +1417,9 @@ impl Hypervisor {
                         // PTRACE_EVENT_EXIT outside group-stop; clear the flag
                         // so resume() never calls PTRACE_LISTEN (which returns EIO).
                         thread.work.in_group_stop = false;
+                        if let Some(pid_map) = &thread.env.pid_map {
+                            pid_map.lock().mark_exited(thread.pid.as_raw());
+                        }
                         debug!("Process exiting");
                         Ok(ThreadAction::Resume)
                     }

@@ -531,6 +531,7 @@ pub(crate) struct ClosurePayload {
     /// `InheritedFd` env values against this set before running the closure.
     pub(crate) inherit_fds: Vec<i32>,
     pub(crate) seccomp: bool,
+    pub(crate) init_mode: bool,
 }
 
 impl ClosurePayload {
@@ -541,6 +542,7 @@ impl ClosurePayload {
         buf.extend_from_slice(&self.env_fd.to_le_bytes());
         buf.extend_from_slice(&self.result_fd.to_le_bytes());
         buf.push(self.seccomp as u8);
+        buf.push(self.init_mode as u8);
 
         let workdir_bytes = self.host_workdir.as_os_str().as_bytes();
         buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
@@ -567,6 +569,7 @@ impl ClosurePayload {
         let env_fd = read_i32(&data, &mut cursor)?;
         let result_fd = read_i32(&data, &mut cursor)?;
         let seccomp = read_u8(&data, &mut cursor)? != 0;
+        let init_mode = read_u8(&data, &mut cursor)? != 0;
 
         let workdir_len = read_u32(&data, &mut cursor)? as usize;
         let workdir = OsStr::from_bytes(take(&data, &mut cursor, workdir_len)?).to_os_string();
@@ -591,6 +594,7 @@ impl ClosurePayload {
             result_fd,
             inherit_fds,
             seccomp,
+            init_mode,
         })
     }
 }
@@ -648,7 +652,8 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
         if payload.seccomp {
             crate::tracer::seccomp::set_no_new_privs()
                 .map_err(|e| anyhow!("set_no_new_privs: {e}"))?;
-            crate::tracer::seccomp::install_filter().map_err(|e| anyhow!("install_filter: {e}"))?;
+            crate::tracer::seccomp::install_filter(payload.init_mode)
+                .map_err(|e| anyhow!("install_filter: {e}"))?;
         }
         // Bootstrap protocol done; the error pipe is no longer needed.
         unsafe { libc::close(payload.write_error_fd) };

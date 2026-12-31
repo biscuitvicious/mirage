@@ -715,6 +715,10 @@ pub fn exec_event_stop(
 
     threads.retain(|pid, _| !sibling_pids.contains(pid));
 
+    if let Some(pid_map) = &thread.env.pid_map {
+        pid_map.lock().on_exec(thread.tgid);
+    }
+
     // Prune all FDs closed by execve (`O_CLOEXEC` / `FD_CLOEXEC`, reconciled
     // with `/proc/<pid>/fd`) so closed synthetic or real FDs can never shadow
     // newly opened FDs in the exec'd program.

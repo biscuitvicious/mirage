@@ -501,6 +501,9 @@ pub struct ProcessEnvironment {
     /// Virtual UTS namespace (`hostname`, `domainname`, pending proc writes),
     /// shared across the root's process tree.
     pub uts: Shared<UtsState>,
+    /// Bidirectional host↔guest PID/TID map when `--init` mode is enabled;
+    /// `None` in default VFS mode (host PIDs remain untouched).
+    pub pid_map: Option<Shared<super::pid_map::PidMap>>,
 }
 
 impl ProcessEnvironment {
@@ -515,6 +518,7 @@ impl ProcessEnvironment {
                 identity.hostname.clone(),
                 identity.domainname.clone(),
             )),
+            pid_map: None,
         }
     }
 
@@ -565,6 +569,7 @@ impl ProcessEnvironment {
             identity,
             rlimits,
             uts: self.uts.clone(),
+            pid_map: self.pid_map.clone(),
         }
     }
 

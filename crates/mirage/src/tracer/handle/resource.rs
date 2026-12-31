@@ -117,9 +117,30 @@ pub fn prlimit64_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     }
 
     // Support self (`pid == 0`), current thread TID, or thread-group leader
-    // TGID (`getpid()` from a worker thread). Nonexistent PIDs return `ESRCH`,
-    // and unrelated live host PIDs return `EPERM`.
-    if pid != 0 && pid != thread.pid.as_raw() && pid != thread.tgid {
+    // TGID (`getpid()` from a worker thread). In `--init` mode, translate the
+    // guest PID through `PidMap` first so out-of-tree host PIDs return `ESRCH`.
+    if let Some(pid_map) = &thread.env.pid_map {
+        if pid != 0 {
+            let Some(target_host_tid) = pid_map.lock().guest_to_host_alive(pid) else {
+                trace!(pid, "prlimit64 targeting unmapped/exited guest PID");
+                return super::suppress(thread, syscall, Err(Errno::ESRCH));
+            };
+            if target_host_tid != thread.pid.as_raw() && target_host_tid != thread.tgid {
+                let errno = if Path::new(&format!("/proc/{target_host_tid}")).exists() {
+                    Errno::EPERM
+                } else {
+                    Errno::ESRCH
+                };
+                trace!(
+                    pid,
+                    target_host_tid,
+                    ?errno,
+                    "prlimit64 targeting other guest PID, suppressing"
+                );
+                return super::suppress(thread, syscall, Err(errno));
+            }
+        }
+    } else if pid != 0 && pid != thread.pid.as_raw() && pid != thread.tgid {
         let errno = if Path::new(&format!("/proc/{pid}")).exists() {
             Errno::EPERM
         } else {

@@ -1,0 +1,329 @@
+//! Bidirectional virtual PID/TID/TGID/PPID/PGID/SID map for `--init` mode.
+//!
+//! Shared across every thread and process in one `--init` guest tree via
+//! `Shared<PidMap>`. The root guest process is registered at bootstrap with
+//! virtual PID `1` (`tgid = 1`, `ppid = 0`, `pgid = 1`, `sid = 1`). All
+//! subsequent guest TIDs/PIDs are allocated monotonically starting at `2` and
+//! are never reused, preventing ABA aliasing on delayed signals, `wait4`, or
+//! stale `/proc` lookups.
+
+use std::collections::HashMap;
+
+/// Lifecycle state of a tracked guest thread/process entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadState {
+    /// Currently running (or stopped in ptrace/group-stop) and addressable.
+    Alive,
+    /// Exited (`PTRACE_EVENT_EXIT` or reaped); kept for host→guest translation
+    /// until replaced or pruned.
+    Zombie,
+}
+
+/// Complete virtual PID namespace record for a single host TID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidEntry {
+    /// Real host thread ID (`tid`, as seen by ptrace).
+    pub host_tid: i32,
+    /// Real host thread-group ID (`tgid` / host PID).
+    pub host_tgid: i32,
+    /// Virtual guest thread ID (monotonic, never reused).
+    pub guest_tid: i32,
+    /// Virtual guest thread-group ID (shared across `CLONE_THREAD` siblings).
+    pub guest_tgid: i32,
+    /// Virtual guest parent process ID (`0` for PID 1).
+    pub guest_ppid: i32,
+    /// Virtual guest process group ID.
+    pub guest_pgid: i32,
+    /// Virtual guest session ID.
+    pub guest_sid: i32,
+    /// Current lifecycle state of this thread.
+    pub state: ThreadState,
+}
+
+/// Bidirectional host↔guest PID/TID map for an `--init` mode guest tree.
+#[derive(Debug)]
+pub struct PidMap {
+    /// Next monotonic guest TID/PID to allocate (starts at `2`; never reused).
+    next_guest_pid: i32,
+    /// Map from real `host_tid` to its virtual [`PidEntry`].
+    by_host: HashMap<i32, PidEntry>,
+    /// Reverse index from virtual `guest_tid` to real `host_tid`.
+    by_guest: HashMap<i32, i32>,
+}
+
+impl PidMap {
+    /// Creates a new `PidMap` rooted at `root_host_pid` mapped to guest PID `1`.
+    pub fn new(root_host_pid: i32) -> Self {
+        let root = PidEntry {
+            host_tid: root_host_pid,
+            host_tgid: root_host_pid,
+            guest_tid: 1,
+            guest_tgid: 1,
+            guest_ppid: 0,
+            guest_pgid: 1,
+            guest_sid: 1,
+            state: ThreadState::Alive,
+        };
+        let mut by_host = HashMap::new();
+        let mut by_guest = HashMap::new();
+        by_host.insert(root_host_pid, root);
+        by_guest.insert(1, root_host_pid);
+        Self {
+            next_guest_pid: 2,
+            by_host,
+            by_guest,
+        }
+    }
+
+    /// Returns the entry for a real `host_tid`, if tracked.
+    pub fn get_by_host(&self, host_tid: i32) -> Option<PidEntry> {
+        self.by_host.get(&host_tid).copied()
+    }
+
+    /// Returns the entry for a virtual `guest_tid`, if tracked.
+    pub fn get_by_guest(&self, guest_tid: i32) -> Option<PidEntry> {
+        let &host_tid = self.by_guest.get(&guest_tid)?;
+        self.by_host.get(&host_tid).copied()
+    }
+
+    /// Resolves a virtual `guest_tid` to its real `host_tid` iff the entry is
+    /// still [`ThreadState::Alive`].
+    pub fn guest_to_host_alive(&self, guest_tid: i32) -> Option<i32> {
+        let entry = self.get_by_guest(guest_tid)?;
+        (entry.state == ThreadState::Alive).then_some(entry.host_tid)
+    }
+
+    /// Resolves a real `host_tid` to its virtual `guest_tid` (alive or zombie).
+    pub fn host_to_guest(&self, host_tid: i32) -> Option<i32> {
+        self.by_host.get(&host_tid).map(|e| e.guest_tid)
+    }
+
+    /// Returns the virtual `guest_tgid` for `host_tid`.
+    pub fn guest_tgid_of_host(&self, host_tid: i32) -> Option<i32> {
+        self.by_host.get(&host_tid).map(|e| e.guest_tgid)
+    }
+
+    /// Returns the virtual `guest_ppid` for `host_tid`.
+    pub fn guest_ppid_of_host(&self, host_tid: i32) -> Option<i32> {
+        self.by_host.get(&host_tid).map(|e| e.guest_ppid)
+    }
+
+    /// Returns the virtual `guest_tid` for `host_tid`.
+    pub fn guest_tid_of_host(&self, host_tid: i32) -> Option<i32> {
+        self.by_host.get(&host_tid).map(|e| e.guest_tid)
+    }
+
+    /// Registers a newly forked process or cloned thread with a fresh
+    /// monotonic guest TID. Any stale entry reusing `child_host_tid` is evicted
+    /// first to eliminate ABA aliasing.
+    pub fn register_clone(
+        &mut self,
+        parent_host_tid: i32,
+        child_host_tid: i32,
+        is_thread: bool,
+    ) -> PidEntry {
+        // Evict any stale mapping if the kernel recycled `child_host_tid`.
+        if let Some(stale) = self.by_host.remove(&child_host_tid) {
+            self.by_guest.remove(&stale.guest_tid);
+        }
+
+        let parent = self
+            .by_host
+            .get(&parent_host_tid)
+            .copied()
+            .expect("parent host TID must be registered in PidMap before clone/fork");
+
+        let guest_tid = self.next_guest_pid;
+        self.next_guest_pid = self
+            .next_guest_pid
+            .checked_add(1)
+            .expect("guest PID counter overflowed i32::MAX");
+
+        let entry = if is_thread {
+            PidEntry {
+                host_tid: child_host_tid,
+                host_tgid: parent.host_tgid,
+                guest_tid,
+                guest_tgid: parent.guest_tgid,
+                guest_ppid: parent.guest_ppid,
+                guest_pgid: parent.guest_pgid,
+                guest_sid: parent.guest_sid,
+                state: ThreadState::Alive,
+            }
+        } else {
+            PidEntry {
+                host_tid: child_host_tid,
+                host_tgid: child_host_tid,
+                guest_tid,
+                guest_tgid: guest_tid,
+                guest_ppid: parent.guest_tgid,
+                guest_pgid: parent.guest_pgid,
+                guest_sid: parent.guest_sid,
+                state: ThreadState::Alive,
+            }
+        };
+
+        self.by_host.insert(child_host_tid, entry);
+        self.by_guest.insert(guest_tid, child_host_tid);
+        entry
+    }
+
+    /// Updates the map on `PTRACE_EVENT_EXEC`: drops all non-leader sibling
+    /// threads of `host_tgid` and ensures the TGID leader entry is marked
+    /// [`ThreadState::Alive`] (covering non-leader `execve` via `de_thread()`
+    /// even if the original leader had already called `pthread_exit`).
+    pub fn on_exec(&mut self, host_tgid: i32) {
+        let stale_tids: Vec<(i32, i32)> = self
+            .by_host
+            .values()
+            .filter(|e| e.host_tgid == host_tgid && e.host_tid != host_tgid)
+            .map(|e| (e.host_tid, e.guest_tid))
+            .collect();
+        for (htid, gtid) in stale_tids {
+            self.by_host.remove(&htid);
+            self.by_guest.remove(&gtid);
+        }
+        if let Some(leader) = self.by_host.get_mut(&host_tgid) {
+            leader.state = ThreadState::Alive;
+        }
+    }
+
+    /// Marks `host_tid` as [`ThreadState::Zombie`]. If it was the last alive
+    /// thread of a non-PID-1 process, reparents all alive children of that
+    /// process to guest PID `1`.
+    pub fn mark_exited(&mut self, host_tid: i32) {
+        let exiting_tgid = match self.by_host.get_mut(&host_tid) {
+            Some(entry) => {
+                entry.state = ThreadState::Zombie;
+                entry.guest_tgid
+            }
+            None => return,
+        };
+
+        if exiting_tgid == 1 {
+            return;
+        }
+
+        let any_alive_in_tgid = self
+            .by_host
+            .values()
+            .any(|e| e.guest_tgid == exiting_tgid && e.state == ThreadState::Alive);
+        if !any_alive_in_tgid {
+            for entry in self.by_host.values_mut() {
+                if entry.state == ThreadState::Alive && entry.guest_ppid == exiting_tgid {
+                    entry.guest_ppid = 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pid_map_root_initialization() {
+        let map = PidMap::new(5000);
+        let root = map.get_by_host(5000).expect("root entry");
+        assert_eq!(root.host_tid, 5000);
+        assert_eq!(root.host_tgid, 5000);
+        assert_eq!(root.guest_tid, 1);
+        assert_eq!(root.guest_tgid, 1);
+        assert_eq!(root.guest_ppid, 0);
+        assert_eq!(root.guest_pgid, 1);
+        assert_eq!(root.guest_sid, 1);
+        assert_eq!(root.state, ThreadState::Alive);
+
+        assert_eq!(map.get_by_guest(1), Some(root));
+        assert_eq!(map.guest_to_host_alive(1), Some(5000));
+        assert_eq!(map.host_to_guest(5000), Some(1));
+        assert_eq!(map.guest_tgid_of_host(5000), Some(1));
+        assert_eq!(map.guest_ppid_of_host(5000), Some(0));
+        assert_eq!(map.guest_tid_of_host(5000), Some(1));
+        assert_eq!(map.get_by_guest(99), None);
+        assert_eq!(map.host_to_guest(9999), None);
+    }
+
+    #[test]
+    fn test_pid_map_fork_thread_and_monotonic_non_reuse() {
+        let mut map = PidMap::new(100);
+        let t1 = map.register_clone(100, 101, true);
+        assert_eq!(
+            (t1.host_tgid, t1.guest_tid, t1.guest_tgid, t1.guest_ppid),
+            (100, 2, 1, 0)
+        );
+
+        map.mark_exited(101);
+        assert_eq!(map.guest_to_host_alive(2), None);
+        assert_eq!(map.host_to_guest(101), Some(2));
+
+        // Recycling host TID 101 must evict the stale reverse entry and allocate
+        // a brand-new monotonic guest TID (3, never reusing 2).
+        let t2 = map.register_clone(100, 101, true);
+        assert_eq!(t2.guest_tid, 3);
+        assert_eq!(t2.guest_tgid, 1);
+        assert_eq!(map.get_by_guest(2), None);
+        assert_eq!(map.get_by_guest(3), Some(t2));
+
+        // Fork creates a new guest TGID and sets guest_ppid to parent's TGID.
+        let child = map.register_clone(101, 200, false);
+        assert_eq!(
+            (
+                child.host_tgid,
+                child.guest_tid,
+                child.guest_tgid,
+                child.guest_ppid
+            ),
+            (200, 4, 4, 1)
+        );
+        let grandchild = map.register_clone(200, 300, false);
+        assert_eq!(
+            (
+                grandchild.guest_tid,
+                grandchild.guest_tgid,
+                grandchild.guest_ppid
+            ),
+            (5, 5, 4)
+        );
+    }
+
+    #[test]
+    fn test_pid_map_on_exec_drops_siblings_and_revives_leader() {
+        let mut map = PidMap::new(100);
+        let child = map.register_clone(100, 200, false);
+        let worker = map.register_clone(200, 201, true);
+        let unrelated = map.register_clone(100, 300, false);
+
+        // Simulate leader calling pthread_exit before worker calls execve().
+        map.mark_exited(200);
+        assert_eq!(map.guest_to_host_alive(child.guest_tid), None);
+
+        map.on_exec(200);
+        assert_eq!(map.get_by_host(201), None);
+        assert_eq!(map.get_by_guest(worker.guest_tid), None);
+        assert_eq!(map.guest_to_host_alive(child.guest_tid), Some(200));
+        assert_eq!(map.get_by_host(300), Some(unrelated));
+    }
+
+    #[test]
+    fn test_pid_map_mark_exited_reparents_only_when_last_thread_exits() {
+        let mut map = PidMap::new(100);
+        let parent = map.register_clone(100, 200, false);
+        let _parent_worker = map.register_clone(200, 201, true);
+        let _grandchild = map.register_clone(200, 300, false);
+
+        // Leader exits while worker is still alive: grandchild keeps parent PPID.
+        map.mark_exited(200);
+        assert_eq!(map.guest_ppid_of_host(300), Some(parent.guest_tgid));
+
+        // Worker exits (last thread of parent TGID): grandchild reparents to 1.
+        map.mark_exited(201);
+        assert_eq!(map.guest_ppid_of_host(300), Some(1));
+
+        // Marking an unknown host TID or PID 1 is a safe no-op for reparenting.
+        map.mark_exited(9999);
+        map.mark_exited(100);
+        assert_eq!(map.guest_ppid_of_host(300), Some(1));
+    }
+}
