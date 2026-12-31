@@ -3,7 +3,7 @@ CARGO_WORKSPACE_DIR = { value = "", relative = true }
 RUST_TEST_THREADS = { value = "4" }
 
 [alias]
-regen = "run -p linux --bin mirage-registry-gen --target x86_64-unknown-linux-gnu -- crates/mirage/src/registry/generated.rs"
+regen = "run -p linux --bin mirage-registry-gen --target x86_64-unknown-linux-gnu -- crates/mirage/src/registry/generated.rs crates/mirage/src/registry/generated_sys.rs"
 
 [target.x86_64-unknown-linux-musl]
 linker = "clang"

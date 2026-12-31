@@ -27,3 +27,45 @@ _sysctl(args ptr[inout, array[int8]])
 tuxcall()
 uselib(library ptr[in, filename])
 vserver()
+
+# Supplemental syscall definitions folded in from registry/extra.rs
+getxattr(path ptr[in, filename], name vma, value vma, size intptr) intptr
+lgetxattr(path ptr[in, filename], name vma, value vma, size intptr) intptr
+fgetxattr(fd fd, name vma, value vma, size intptr) intptr
+setxattr(path ptr[in, filename], name vma, value vma, size intptr, flags int32) intptr
+lsetxattr(path ptr[in, filename], name vma, value vma, size intptr, flags int32) intptr
+fsetxattr(fd fd, name vma, value vma, size intptr, flags int32) intptr
+listxattr(path ptr[in, filename], list vma, size intptr) intptr
+llistxattr(path ptr[in, filename], list vma, size intptr) intptr
+flistxattr(fd fd, list vma, size intptr) intptr
+removexattr(path ptr[in, filename], name vma) intptr
+lremovexattr(path ptr[in, filename], name vma) intptr
+fremovexattr(fd fd, name vma) intptr
+getxattrat(dirfd fd_dir, pathname ptr[in, filename], at_flags flags[at_flags], name vma, value vma, size intptr) intptr
+setxattrat(dirfd fd_dir, pathname ptr[in, filename], at_flags flags[at_flags], name vma, value vma, size intptr) intptr
+listxattrat(dirfd fd_dir, pathname ptr[in, filename], at_flags flags[at_flags], list vma, size intptr) intptr
+removexattrat(dirfd fd_dir, pathname ptr[in, filename], at_flags flags[at_flags], name vma) intptr
+file_getattr(dirfd fd_dir, pathname ptr[in, filename], value vma, size intptr, at_flags flags[at_flags]) intptr
+file_setattr(dirfd fd_dir, pathname ptr[in, filename], value vma, size intptr, at_flags flags[at_flags]) intptr
+inotify_add_watch(fd fd, pathname ptr[in, filename], mask int32) int32
+fanotify_mark(fd fd, flags int32, mask int64, dirfd fd_dir[opt], pathname ptr[in, filename]) int32
+fchmodat2(dirfd fd_dir, pathname ptr[in, filename], mode int32, flags flags[fchmodat2_flags]) int32
+bind(sockfd fd_sock, addr vma, addrlen int32) int32
+connect(sockfd fd_sock, addr vma, addrlen int32) int32
+
+# Refined struct types and additional tested syscalls
+statfs(path ptr[in, filename], buf ptr[out, statfs])
+fstatfs(fd fd, buf ptr[out, statfs])
+uname(buf ptr[out, utsname])
+utimes(filename ptr[in, filename], times ptr[in, timeval_pair])
+futimesat(dir fd_dir, pathname ptr[in, filename], times ptr[in, timeval_pair])
+utimensat(dir fd_dir, pathname ptr[in, filename], times ptr[in, timespec_pair], flags flags[utimensat_flags])
+execve(file ptr[in, filename], argv ptr[in, array[ptr[in, string]]], envp ptr[in, array[ptr[in, string]]])
+execveat(dirfd fd_dir, file ptr[in, filename], argv ptr[in, array[ptr[in, string]]], envp ptr[in, array[ptr[in, string]]], flags flags[at_flags])
+fanotify_init(flags flags[fanotify_flags], event_f_flags flags[open_flags]) fd
+sendmmsg(fd fd_sock, mmsg ptr[in, mmsghdr], vlen int32, f flags[send_flags])
+recvmmsg(fd fd_sock, mmsg ptr[out, mmsghdr], vlen int32, f flags[recv_flags], timeout ptr[in, timespec])
+io_uring_setup(entries int32, params ptr[inout, io_uring_params]) fd
+landlock_create_ruleset(attr ptr[in, landlock_ruleset_attr], size intptr, flags flags[landlock_flags]) fd
+setns(fd fd, nstype flags[clone_flags])
+open_tree(dfd fd_dir, filename ptr[in, filename], flags flags[open_tree_flags]) fd

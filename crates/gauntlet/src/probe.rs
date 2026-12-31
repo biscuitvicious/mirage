@@ -7,7 +7,7 @@ use std::{
     fmt, io, mem, ptr,
 };
 
-use mirage::{GuestResult, registry::ffi::dirent64_header};
+use mirage::{GuestResult, registry::ffi::dirent64_header, registry::sys};
 use nix::errno::Errno;
 
 /// RAII single unmapped (`PROT_NONE`) guard page for testing `EFAULT` handling.
@@ -50,6 +50,65 @@ impl GuardPage {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Typed unmapped pointer wrapper accepted by every `mirage::registry::sys`
+    /// pointer/buffer/path trait (including `InPtrArg<T>` and `InRawPtr`).
+    pub fn arg(&self) -> GuardPtr {
+        GuardPtr(self.ptr)
+    }
+}
+
+/// Copy wrapper around a [`GuardPage`]'s `PROT_NONE` address implementing all
+/// `mirage::registry::sys` pointer traits without coherence conflicts with `&T`.
+#[derive(Debug, Clone, Copy)]
+pub struct GuardPtr(*mut libc::c_void);
+
+impl sys::PathArg for GuardPtr {
+    fn to_cstr_arg(self) -> sys::CStrArg<'static> {
+        sys::CStrArg::Borrowed(self.0.cast(), std::marker::PhantomData)
+    }
+}
+
+impl sys::AddrArg for GuardPtr {
+    fn into_addr(self) -> *mut libc::c_void {
+        self.0
+    }
+}
+
+impl sys::InBufArg for GuardPtr {
+    fn into_in_buf(self) -> *const libc::c_void {
+        self.0
+    }
+}
+
+impl sys::OutBufArg for GuardPtr {
+    fn into_out_buf(self) -> *mut libc::c_void {
+        self.0
+    }
+}
+
+impl<T> sys::InPtrArg<T> for GuardPtr {
+    fn into_in_ptr(self) -> *const T {
+        self.0.cast()
+    }
+}
+
+impl<T> sys::OutPtrArg<T> for GuardPtr {
+    fn into_out_ptr(self) -> *mut T {
+        self.0.cast()
+    }
+}
+
+impl sys::InRawPtr for GuardPtr {
+    fn into_in_raw_ptr(self) -> *const libc::c_void {
+        self.0
+    }
+}
+
+impl sys::OutRawPtr for GuardPtr {
+    fn into_out_raw_ptr(self) -> *mut libc::c_void {
+        self.0
+    }
 }
 
 impl Drop for GuardPage {
@@ -57,6 +116,42 @@ impl Drop for GuardPage {
         unsafe {
             libc::munmap(self.ptr, self.len);
         }
+    }
+}
+
+impl sys::PathArg for &GuardPage {
+    fn to_cstr_arg(self) -> sys::CStrArg<'static> {
+        sys::CStrArg::Borrowed(self.c_ptr(), std::marker::PhantomData)
+    }
+}
+
+impl sys::AddrArg for &GuardPage {
+    fn into_addr(self) -> *mut libc::c_void {
+        self.ptr
+    }
+}
+
+impl sys::InBufArg for &GuardPage {
+    fn into_in_buf(self) -> *const libc::c_void {
+        self.ptr
+    }
+}
+
+impl sys::OutBufArg for &GuardPage {
+    fn into_out_buf(self) -> *mut libc::c_void {
+        self.ptr
+    }
+}
+
+impl<T> sys::OutPtrArg<T> for &GuardPage {
+    fn into_out_ptr(self) -> *mut T {
+        self.ptr.cast()
+    }
+}
+
+impl sys::OutRawPtr for &GuardPage {
+    fn into_out_raw_ptr(self) -> *mut libc::c_void {
+        self.ptr
     }
 }
 
@@ -345,6 +440,48 @@ impl Probe {
                 "{label}: expected (-1, one of {expected:?}), got ({rc}, {err})"
             ));
         }
+    }
+
+    pub fn expect_sys_ok(&mut self, label: &str, res: sys::SysResult) -> Option<i64> {
+        match res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.failures
+                    .push(format!("{label}: expected Ok, got {e:?} ({})", e as i32));
+                None
+            }
+        }
+    }
+
+    pub fn expect_sys_err(&mut self, label: &str, expected: Errno, res: sys::SysResult) {
+        match res {
+            Ok(v) => self.failures.push(format!(
+                "{label}: expected {expected:?} ({}), got Ok({v})",
+                expected as i32
+            )),
+            Err(got) if got != expected => self.failures.push(format!(
+                "{label}: expected {expected:?} ({}), got {got:?} ({})",
+                expected as i32, got as i32
+            )),
+            Err(_) => {}
+        }
+    }
+
+    pub fn expect_sys_err_in(&mut self, label: &str, expected: &[Errno], res: sys::SysResult) {
+        match res {
+            Ok(v) => self.failures.push(format!(
+                "{label}: expected one of {expected:?}, got Ok({v})"
+            )),
+            Err(got) if !expected.contains(&got) => self.failures.push(format!(
+                "{label}: expected one of {expected:?}, got {got:?} ({})",
+                got as i32
+            )),
+            Err(_) => {}
+        }
+    }
+
+    pub fn expect_sys_efault(&mut self, label: &str, res: sys::SysResult) {
+        self.expect_sys_err(label, Errno::EFAULT, res);
     }
 
     pub fn last_errno(&self) -> i32 {
@@ -682,5 +819,42 @@ mod tests {
         let fd = Probe::new().open_synthetic_fd(&dir_c, 200).unwrap();
         assert!(fd >= 200);
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn expect_sys_helpers_and_guard_page_trait_impls() {
+        let gp = GuardPage::new().unwrap();
+        let mut sfs = mirage::registry::ffi::statfs::default();
+
+        let mut ok = Probe::new();
+        assert_eq!(
+            ok.expect_sys_ok("statfs_root", unsafe { sys::statfs(c"/", &mut sfs) }),
+            Some(0)
+        );
+        ok.expect_sys_efault("statfs_guard", unsafe { sys::statfs(c"/", &gp) });
+        ok.expect_sys_err("close_bad", Errno::EBADF, unsafe { sys::close(-1) });
+        ok.expect_sys_err_in("close_bad_in", &[Errno::EBADF, Errno::EINVAL], unsafe {
+            sys::close(-1)
+        });
+        assert!(ok.finish().is_ok());
+
+        let mut bad = Probe::new();
+        assert_eq!(bad.expect_sys_ok("bad_ok", Err(Errno::ENOENT)), None);
+        bad.expect_sys_err("bad_err_ok", Errno::EPERM, Ok(7));
+        bad.expect_sys_err("bad_err_wrong", Errno::EPERM, Err(Errno::ENOENT));
+        bad.expect_sys_err_in("bad_in_ok", &[Errno::EINVAL], Ok(0));
+        bad.expect_sys_err_in("bad_in_wrong", &[Errno::EINVAL], Err(Errno::EACCES));
+        bad.expect_sys_efault("bad_efault", Ok(0));
+        let err = bad.finish().unwrap_err();
+        for needle in [
+            "bad_ok",
+            "bad_err_ok",
+            "bad_err_wrong",
+            "bad_in_ok",
+            "bad_in_wrong",
+            "bad_efault",
+        ] {
+            assert!(err.contains(needle), "missing {needle} in:\n{err}");
+        }
     }
 }

@@ -48,5 +48,21 @@ fn main() -> anyhow::Result<()> {
     } else {
         print!("{}", output);
     }
+
+    if let Some(sys_out_path) = std::env::args().nth(2) {
+        let sys_output = linux::registry_gen::generate_sys(
+            &sys_txt,
+            &x86_64_txt,
+            &arm64_txt,
+            override_txt.as_deref(),
+        )?;
+        let sys_output = format_code(&sys_output).unwrap_or_else(|| {
+            eprintln!(
+                "warning: rustfmt failed or not found for sys wrappers, using unformatted output"
+            );
+            sys_output
+        });
+        fs::write(&sys_out_path, sys_output)?;
+    }
     Ok(())
 }

@@ -2378,7 +2378,7 @@ pub static OPEN: SyscallDef = SyscallDef {
             },
         },
     ],
-    ret: RetType::Void,
+    ret: RetType::Fd,
     paths: PathRelation::Single(SyscallPathDef {
         path_idx: 0,
         dirfd_idx: None,
@@ -2565,7 +2565,7 @@ pub static READV: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -2591,7 +2591,7 @@ pub static PREADV: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -2625,7 +2625,7 @@ pub static PREADV2: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -2721,7 +2721,7 @@ pub static WRITEV: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_in",
+                struct_name: "array[iovec_in]",
             },
         },
         ArgDef {
@@ -2747,7 +2747,7 @@ pub static PWRITEV: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_in",
+                struct_name: "array[iovec_in]",
             },
         },
         ArgDef {
@@ -2781,7 +2781,7 @@ pub static PWRITEV2: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_in",
+                struct_name: "array[iovec_in]",
             },
         },
         ArgDef {
@@ -2845,8 +2845,8 @@ pub static COPY_FILE_RANGE: SyscallDef = SyscallDef {
         ArgDef {
             name: "off_in",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fileoff[int64]",
             },
         },
         ArgDef {
@@ -2859,8 +2859,8 @@ pub static COPY_FILE_RANGE: SyscallDef = SyscallDef {
         ArgDef {
             name: "off_out",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fileoff[int64]",
             },
         },
         ArgDef {
@@ -3021,7 +3021,7 @@ pub static SPLICE: SyscallDef = SyscallDef {
             name: "offin",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "fileoff[int64",
+                struct_name: "fileoff[int64]",
             },
         },
         ArgDef {
@@ -3035,7 +3035,7 @@ pub static SPLICE: SyscallDef = SyscallDef {
             name: "offout",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "fileoff[int64",
+                struct_name: "fileoff[int64]",
             },
         },
         ArgDef {
@@ -3067,7 +3067,7 @@ pub static VMSPLICE: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_in",
+                struct_name: "array[iovec_in]",
             },
         },
         ArgDef {
@@ -3105,8 +3105,8 @@ pub static SENDFILE: SyscallDef = SyscallDef {
         ArgDef {
             name: "off",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fileoff[intptr]",
             },
         },
         ArgDef {
@@ -3312,7 +3312,7 @@ pub static POLL: SyscallDef = SyscallDef {
             name: "fds",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[pollfd",
+                struct_name: "array[pollfd]",
             },
         },
         ArgDef {
@@ -3335,7 +3335,7 @@ pub static PPOLL: SyscallDef = SyscallDef {
             name: "fds",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[pollfd",
+                struct_name: "array[pollfd]",
             },
         },
         ArgDef {
@@ -3375,29 +3375,29 @@ pub static SELECT: SyscallDef = SyscallDef {
         ArgDef {
             name: "inp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fd_set",
             },
         },
         ArgDef {
             name: "outp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fd_set",
             },
         },
         ArgDef {
             name: "exp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fd_set",
             },
         },
         ArgDef {
             name: "tvp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "timeval",
             },
         },
     ],
@@ -3415,29 +3415,29 @@ pub static PSELECT6: SyscallDef = SyscallDef {
         ArgDef {
             name: "inp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fd_set",
             },
         },
         ArgDef {
             name: "outp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fd_set",
             },
         },
         ArgDef {
             name: "exp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "fd_set",
             },
         },
         ArgDef {
             name: "tvp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "timespec",
             },
         },
         ArgDef {
@@ -3485,7 +3485,7 @@ pub static EPOLL_WAIT: SyscallDef = SyscallDef {
             name: "events",
             kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                struct_name: "array[epoll_event",
+                struct_name: "array[epoll_event]",
             },
         },
         ArgDef {
@@ -3512,7 +3512,7 @@ pub static EPOLL_PWAIT: SyscallDef = SyscallDef {
             name: "events",
             kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                struct_name: "array[epoll_event",
+                struct_name: "array[epoll_event]",
             },
         },
         ArgDef {
@@ -3550,7 +3550,7 @@ pub static EPOLL_PWAIT2: SyscallDef = SyscallDef {
             name: "events",
             kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                struct_name: "array[epoll_event",
+                struct_name: "array[epoll_event]",
             },
         },
         ArgDef {
@@ -3752,7 +3752,7 @@ pub static MMAP: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -3791,7 +3791,7 @@ pub static MUNMAP: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -3807,7 +3807,7 @@ pub static MREMAP: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -3825,7 +3825,7 @@ pub static MREMAP: SyscallDef = SyscallDef {
         },
         ArgDef {
             name: "newaddr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
     ],
     ret: RetType::Void,
@@ -3837,7 +3837,7 @@ pub static REMAP_FILE_PAGES: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "size",
@@ -3869,7 +3869,7 @@ pub static MPROTECT: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -3891,7 +3891,7 @@ pub static MSYNC: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -3913,7 +3913,7 @@ pub static MADVISE: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -3941,7 +3941,7 @@ pub static PROCESS_MADVISE: SyscallDef = SyscallDef {
             name: "vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_in",
+                struct_name: "array[iovec_in]",
             },
         },
         ArgDef {
@@ -4036,7 +4036,7 @@ pub static MBIND: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -4085,21 +4085,21 @@ pub static MOVE_PAGES: SyscallDef = SyscallDef {
             name: "pages",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[vma",
+                struct_name: "array[vma]",
             },
         },
         ArgDef {
             name: "nodes",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[int32",
+                struct_name: "array[int32]",
             },
         },
         ArgDef {
             name: "status",
             kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                struct_name: "array[int32",
+                struct_name: "array[int32]",
             },
         },
         ArgDef {
@@ -4191,7 +4191,7 @@ pub static GET_MEMPOLICY: SyscallDef = SyscallDef {
         },
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "flags",
@@ -4209,7 +4209,7 @@ pub static SET_MEMPOLICY_HOME_NODE: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -4233,7 +4233,7 @@ pub static MINCORE: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "size",
@@ -4256,7 +4256,7 @@ pub static MLOCK: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "size",
@@ -4272,7 +4272,7 @@ pub static MLOCK2: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "size",
@@ -4294,7 +4294,7 @@ pub static MUNLOCK: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "size",
@@ -4429,7 +4429,7 @@ pub static PKEY_MPROTECT: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "len",
@@ -4506,7 +4506,7 @@ pub static MAP_SHADOW_STACK: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "addr",
-            kind: ArgKind::Int,
+            kind: ArgKind::Addr,
         },
         ArgDef {
             name: "size",
@@ -5120,7 +5120,7 @@ pub static UTIMES: SyscallDef = SyscallDef {
             name: "times",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "itimerval",
+                struct_name: "timeval_pair",
             },
         },
     ],
@@ -5152,7 +5152,7 @@ pub static FUTIMESAT: SyscallDef = SyscallDef {
             name: "times",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "itimerval",
+                struct_name: "timeval_pair",
             },
         },
     ],
@@ -5184,7 +5184,7 @@ pub static UTIMENSAT: SyscallDef = SyscallDef {
             name: "times",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "itimerval",
+                struct_name: "timespec_pair",
             },
         },
         ArgDef {
@@ -5258,21 +5258,21 @@ pub static CLONE3: SyscallDef = SyscallDef {
             kind: ArgKind::Int,
         },
     ],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
 pub static GETGID: SyscallDef = SyscallDef {
     name: "getgid",
     args: &[],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
 pub static GETEGID: SyscallDef = SyscallDef {
     name: "getegid",
     args: &[],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
@@ -5299,14 +5299,14 @@ pub static SETGID: SyscallDef = SyscallDef {
 pub static GETUID: SyscallDef = SyscallDef {
     name: "getuid",
     args: &[],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
 pub static GETEUID: SyscallDef = SyscallDef {
     name: "geteuid",
     args: &[],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
@@ -5332,7 +5332,7 @@ pub static GETPGID: SyscallDef = SyscallDef {
         name: "pid",
         kind: ArgKind::Int,
     }],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
@@ -5342,21 +5342,21 @@ pub static GETPGRP: SyscallDef = SyscallDef {
         name: "pid",
         kind: ArgKind::Int,
     }],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
 pub static GETPID: SyscallDef = SyscallDef {
     name: "getpid",
     args: &[],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
 pub static GETTID: SyscallDef = SyscallDef {
     name: "gettid",
     args: &[],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
@@ -5520,8 +5520,8 @@ pub static GETGROUPS: SyscallDef = SyscallDef {
         ArgDef {
             name: "list",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "array[gid]",
             },
         },
     ],
@@ -5540,7 +5540,7 @@ pub static SETGROUPS: SyscallDef = SyscallDef {
             name: "list",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[gid",
+                struct_name: "array[gid]",
             },
         },
     ],
@@ -6413,9 +6413,9 @@ pub static STATFS: SyscallDef = SyscallDef {
         },
         ArgDef {
             name: "buf",
-            kind: ArgKind::Buffer {
+            kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                len_arg_idx: None,
+                struct_name: "statfs",
             },
         },
     ],
@@ -6438,9 +6438,9 @@ pub static FSTATFS: SyscallDef = SyscallDef {
         },
         ArgDef {
             name: "buf",
-            kind: ArgKind::Buffer {
+            kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                len_arg_idx: None,
+                struct_name: "statfs",
             },
         },
     ],
@@ -6544,7 +6544,7 @@ pub static KEXEC_LOAD: SyscallDef = SyscallDef {
             name: "segments",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[kexec_segment",
+                struct_name: "array[kexec_segment]",
             },
         },
         ArgDef {
@@ -6571,7 +6571,7 @@ pub static SYSLOG: SyscallDef = SyscallDef {
             name: "buf",
             kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                struct_name: "array[int8",
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
@@ -6587,9 +6587,9 @@ pub static UNAME: SyscallDef = SyscallDef {
     name: "uname",
     args: &[ArgDef {
         name: "buf",
-        kind: ArgKind::Buffer {
+        kind: ArgKind::StructPtr {
             direction: Direction::Out,
-            len_arg_idx: None,
+            struct_name: "utsname",
         },
     }],
     ret: RetType::Void,
@@ -7498,7 +7498,7 @@ pub static PROCESS_VM_READV: SyscallDef = SyscallDef {
             name: "loc_vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -7509,7 +7509,7 @@ pub static PROCESS_VM_READV: SyscallDef = SyscallDef {
             name: "rem_vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -7536,7 +7536,7 @@ pub static PROCESS_VM_WRITEV: SyscallDef = SyscallDef {
             name: "loc_vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -7547,7 +7547,7 @@ pub static PROCESS_VM_WRITEV: SyscallDef = SyscallDef {
             name: "rem_vec",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[iovec_out",
+                struct_name: "array[iovec_out]",
             },
         },
         ArgDef {
@@ -7909,7 +7909,7 @@ pub static SETHOSTNAME: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[int8",
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
@@ -7928,7 +7928,7 @@ pub static SETDOMAINNAME: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[int8",
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
@@ -8081,7 +8081,7 @@ pub static PIDFD_OPEN: SyscallDef = SyscallDef {
             kind: ArgKind::Int,
         },
     ],
-    ret: RetType::Void,
+    ret: RetType::Int,
     paths: PathRelation::None,
 };
 
@@ -8233,7 +8233,7 @@ pub static GET_KERNEL_SYMS: SyscallDef = SyscallDef {
         name: "table",
         kind: ArgKind::StructPtr {
             direction: Direction::Out,
-            struct_name: "array[int8",
+            struct_name: "array[int8]",
         },
     }],
     ret: RetType::Void,
@@ -8253,29 +8253,29 @@ pub static GETPMSG: SyscallDef = SyscallDef {
         ArgDef {
             name: "hdr",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
             name: "dat",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
             name: "band",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "int32",
             },
         },
         ArgDef {
             name: "flag",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "int32",
             },
         },
     ],
@@ -8293,15 +8293,15 @@ pub static NFSSERVCTL: SyscallDef = SyscallDef {
         ArgDef {
             name: "argp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
             name: "resp",
             kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "inout",
+                direction: Direction::InOut,
+                struct_name: "array[int8]",
             },
         },
     ],
@@ -8323,14 +8323,14 @@ pub static PUTPMSG: SyscallDef = SyscallDef {
             name: "hdr",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[int8",
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
             name: "dat",
             kind: ArgKind::StructPtr {
                 direction: Direction::In,
-                struct_name: "array[int8",
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
@@ -8364,7 +8364,7 @@ pub static QUERY_MODULE: SyscallDef = SyscallDef {
             name: "buf",
             kind: ArgKind::StructPtr {
                 direction: Direction::Out,
-                struct_name: "array[int8",
+                struct_name: "array[int8]",
             },
         },
         ArgDef {
@@ -8398,8 +8398,8 @@ pub static _SYSCTL: SyscallDef = SyscallDef {
     args: &[ArgDef {
         name: "args",
         kind: ArgKind::StructPtr {
-            direction: Direction::In,
-            struct_name: "inout",
+            direction: Direction::InOut,
+            struct_name: "array[int8]",
         },
     }],
     ret: RetType::Void,
@@ -8434,6 +8434,982 @@ pub static VSERVER: SyscallDef = SyscallDef {
     args: &[],
     ret: RetType::Void,
     paths: PathRelation::None,
+};
+
+pub static GETXATTR: SyscallDef = SyscallDef {
+    name: "getxattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static LGETXATTR: SyscallDef = SyscallDef {
+    name: "lgetxattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static FGETXATTR: SyscallDef = SyscallDef {
+    name: "fgetxattr",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static SETXATTR: SyscallDef = SyscallDef {
+    name: "setxattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static LSETXATTR: SyscallDef = SyscallDef {
+    name: "lsetxattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static FSETXATTR: SyscallDef = SyscallDef {
+    name: "fsetxattr",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static LISTXATTR: SyscallDef = SyscallDef {
+    name: "listxattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "list",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static LLISTXATTR: SyscallDef = SyscallDef {
+    name: "llistxattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "list",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static FLISTXATTR: SyscallDef = SyscallDef {
+    name: "flistxattr",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "list",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static REMOVEXATTR: SyscallDef = SyscallDef {
+    name: "removexattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static LREMOVEXATTR: SyscallDef = SyscallDef {
+    name: "lremovexattr",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static FREMOVEXATTR: SyscallDef = SyscallDef {
+    name: "fremovexattr",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static GETXATTRAT: SyscallDef = SyscallDef {
+    name: "getxattrat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "at_flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static SETXATTRAT: SyscallDef = SyscallDef {
+    name: "setxattrat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "at_flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static LISTXATTRAT: SyscallDef = SyscallDef {
+    name: "listxattrat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "at_flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+        ArgDef {
+            name: "list",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static REMOVEXATTRAT: SyscallDef = SyscallDef {
+    name: "removexattrat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "at_flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+        ArgDef {
+            name: "name",
+            kind: ArgKind::Addr,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static FILE_GETATTR: SyscallDef = SyscallDef {
+    name: "file_getattr",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "at_flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static FILE_SETATTR: SyscallDef = SyscallDef {
+    name: "file_setattr",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "value",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "at_flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static INOTIFY_ADD_WATCH: SyscallDef = SyscallDef {
+    name: "inotify_add_watch",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "mask",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: None,
+    }),
+};
+
+pub static FANOTIFY_MARK: SyscallDef = SyscallDef {
+    name: "fanotify_mark",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "mask",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: true,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(3),
+            },
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 4,
+        dirfd_idx: Some(3),
+    }),
+};
+
+pub static FCHMODAT2: SyscallDef = SyscallDef {
+    name: "fchmodat2",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "mode",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Flags {
+                collection: "fchmodat2_flags",
+            },
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static BIND: SyscallDef = SyscallDef {
+    name: "bind",
+    args: &[
+        ArgDef {
+            name: "sockfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Socket,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "addr",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "addrlen",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static CONNECT: SyscallDef = SyscallDef {
+    name: "connect",
+    args: &[
+        ArgDef {
+            name: "sockfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Socket,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "addr",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "addrlen",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static EXECVE: SyscallDef = SyscallDef {
+    name: "execve",
+    args: &[
+        ArgDef {
+            name: "file",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "argv",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "array[ptr[in, string]]",
+            },
+        },
+        ArgDef {
+            name: "envp",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "array[ptr[in, string]]",
+            },
+        },
+    ],
+    ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
+};
+
+pub static EXECVEAT: SyscallDef = SyscallDef {
+    name: "execveat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "file",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "argv",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "array[ptr[in, string]]",
+            },
+        },
+        ArgDef {
+            name: "envp",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "array[ptr[in, string]]",
+            },
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Flags {
+                collection: "at_flags",
+            },
+        },
+    ],
+    ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
+pub static FANOTIFY_INIT: SyscallDef = SyscallDef {
+    name: "fanotify_init",
+    args: &[
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Flags {
+                collection: "fanotify_flags",
+            },
+        },
+        ArgDef {
+            name: "event_f_flags",
+            kind: ArgKind::Flags {
+                collection: "open_flags",
+            },
+        },
+    ],
+    ret: RetType::Fd,
+    paths: PathRelation::None,
+};
+
+pub static SENDMMSG: SyscallDef = SyscallDef {
+    name: "sendmmsg",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Socket,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "mmsg",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "mmsghdr",
+            },
+        },
+        ArgDef {
+            name: "vlen",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "f",
+            kind: ArgKind::Flags {
+                collection: "send_flags",
+            },
+        },
+    ],
+    ret: RetType::Void,
+    paths: PathRelation::None,
+};
+
+pub static RECVMMSG: SyscallDef = SyscallDef {
+    name: "recvmmsg",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Socket,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "mmsg",
+            kind: ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name: "mmsghdr",
+            },
+        },
+        ArgDef {
+            name: "vlen",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "f",
+            kind: ArgKind::Flags {
+                collection: "recv_flags",
+            },
+        },
+        ArgDef {
+            name: "timeout",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "timespec",
+            },
+        },
+    ],
+    ret: RetType::Void,
+    paths: PathRelation::None,
+};
+
+pub static IO_URING_SETUP: SyscallDef = SyscallDef {
+    name: "io_uring_setup",
+    args: &[
+        ArgDef {
+            name: "entries",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "params",
+            kind: ArgKind::StructPtr {
+                direction: Direction::InOut,
+                struct_name: "io_uring_params",
+            },
+        },
+    ],
+    ret: RetType::Fd,
+    paths: PathRelation::None,
+};
+
+pub static LANDLOCK_CREATE_RULESET: SyscallDef = SyscallDef {
+    name: "landlock_create_ruleset",
+    args: &[
+        ArgDef {
+            name: "attr",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "landlock_ruleset_attr",
+            },
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Flags {
+                collection: "landlock_flags",
+            },
+        },
+    ],
+    ret: RetType::Fd,
+    paths: PathRelation::None,
+};
+
+pub static SETNS: SyscallDef = SyscallDef {
+    name: "setns",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "nstype",
+            kind: ArgKind::Flags {
+                collection: "clone_flags",
+            },
+        },
+    ],
+    ret: RetType::Void,
+    paths: PathRelation::None,
+};
+
+pub static OPEN_TREE: SyscallDef = SyscallDef {
+    name: "open_tree",
+    args: &[
+        ArgDef {
+            name: "dfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "filename",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Flags {
+                collection: "open_tree_flags",
+            },
+        },
+    ],
+    ret: RetType::Fd,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
@@ -8696,5 +9672,37 @@ pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
     m.insert(Sysnr::tuxcall, &TUXCALL);
     m.insert(Sysnr::uselib, &USELIB);
     m.insert(Sysnr::vserver, &VSERVER);
+    m.insert(Sysnr::getxattr, &GETXATTR);
+    m.insert(Sysnr::lgetxattr, &LGETXATTR);
+    m.insert(Sysnr::fgetxattr, &FGETXATTR);
+    m.insert(Sysnr::setxattr, &SETXATTR);
+    m.insert(Sysnr::lsetxattr, &LSETXATTR);
+    m.insert(Sysnr::fsetxattr, &FSETXATTR);
+    m.insert(Sysnr::listxattr, &LISTXATTR);
+    m.insert(Sysnr::llistxattr, &LLISTXATTR);
+    m.insert(Sysnr::flistxattr, &FLISTXATTR);
+    m.insert(Sysnr::removexattr, &REMOVEXATTR);
+    m.insert(Sysnr::lremovexattr, &LREMOVEXATTR);
+    m.insert(Sysnr::fremovexattr, &FREMOVEXATTR);
+    m.insert(Sysnr::getxattrat, &GETXATTRAT);
+    m.insert(Sysnr::setxattrat, &SETXATTRAT);
+    m.insert(Sysnr::listxattrat, &LISTXATTRAT);
+    m.insert(Sysnr::removexattrat, &REMOVEXATTRAT);
+    m.insert(Sysnr::file_getattr, &FILE_GETATTR);
+    m.insert(Sysnr::file_setattr, &FILE_SETATTR);
+    m.insert(Sysnr::inotify_add_watch, &INOTIFY_ADD_WATCH);
+    m.insert(Sysnr::fanotify_mark, &FANOTIFY_MARK);
+    m.insert(Sysnr::fchmodat2, &FCHMODAT2);
+    m.insert(Sysnr::bind, &BIND);
+    m.insert(Sysnr::connect, &CONNECT);
+    m.insert(Sysnr::execve, &EXECVE);
+    m.insert(Sysnr::execveat, &EXECVEAT);
+    m.insert(Sysnr::fanotify_init, &FANOTIFY_INIT);
+    m.insert(Sysnr::sendmmsg, &SENDMMSG);
+    m.insert(Sysnr::recvmmsg, &RECVMMSG);
+    m.insert(Sysnr::io_uring_setup, &IO_URING_SETUP);
+    m.insert(Sysnr::landlock_create_ruleset, &LANDLOCK_CREATE_RULESET);
+    m.insert(Sysnr::setns, &SETNS);
+    m.insert(Sysnr::open_tree, &OPEN_TREE);
     m
 });

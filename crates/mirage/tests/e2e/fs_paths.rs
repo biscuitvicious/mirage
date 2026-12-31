@@ -1808,33 +1808,25 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
         );
 
     gauntlet_probe!(gauntlet, |probe| {
-        #[repr(C)]
-        struct OpenHow {
-            flags: u64,
-            mode: u64,
-            resolve: u64,
-        }
         const RESOLVE_NO_XDEV: u64 = 0x01;
         const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
         const RESOLVE_NO_SYMLINKS: u64 = 0x04;
         const RESOLVE_BENEATH: u64 = 0x08;
         const RESOLVE_IN_ROOT: u64 = 0x10;
 
-        let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
-        let do_openat2 = |dirfd: i32, path: &std::ffi::CStr, flags: u64, resolve: u64| -> i32 {
-            let how = OpenHow {
+        let do_openat2 = |dirfd: i32, path: &CStr, flags: u64, resolve: u64| -> sys::SysResult {
+            let how = mirage::registry::ffi::open_how {
                 flags,
                 mode: 0,
                 resolve,
             };
             unsafe {
-                libc::syscall(
-                    sys_openat2,
+                sys::openat2(
                     dirfd,
-                    path.as_ptr(),
-                    &how as *const OpenHow,
-                    std::mem::size_of::<OpenHow>(),
-                ) as i32
+                    path,
+                    &how,
+                    std::mem::size_of::<mirage::registry::ffi::open_how>(),
+                )
             }
         };
 
@@ -1845,32 +1837,39 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             return Ok(());
         }
 
-        let expect_ok_content = |probe: &mut Probe, label: &str, fd: i32, expected: &[u8]| {
-            if fd < 0 {
-                probe.fail(format!(
-                    "{label}: expected ok, got err={}",
-                    probe.last_errno()
-                ));
-                return;
-            }
-            let mut buf = [0u8; 32];
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            unsafe { libc::close(fd) };
-            if n != expected.len() as isize || &buf[..expected.len()] != expected {
-                probe.fail(format!("{label}: read mismatch n={n}"));
-            }
-        };
-        let expect_err = |probe: &mut Probe, label: &str, fd: i32, expected: i32| {
-            let err = probe.last_errno();
-            if fd >= 0 || err != expected {
-                if fd >= 0 {
-                    unsafe { libc::close(fd) };
+        let expect_ok_content =
+            |probe: &mut Probe, label: &str, res: sys::SysResult, expected: &[u8]| {
+                let fd = match res {
+                    Ok(fd) => fd as i32,
+                    Err(e) => {
+                        probe.fail(format!(
+                            "{label}: expected ok, got err={e:?} ({})",
+                            e as i32
+                        ));
+                        return;
+                    }
+                };
+                let mut buf = [0u8; 32];
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                unsafe { libc::close(fd) };
+                if n != expected.len() as isize || &buf[..expected.len()] != expected {
+                    probe.fail(format!("{label}: read mismatch n={n}"));
                 }
-                probe.fail(format!(
-                    "{label}: expected (-1, {expected}), got ({fd}, {err})"
-                ));
-            }
-        };
+            };
+        let expect_err =
+            |probe: &mut Probe, label: &str, res: sys::SysResult, expected: i32| match res {
+                Ok(fd) => {
+                    unsafe { libc::close(fd as i32) };
+                    probe.fail(format!("{label}: expected (-1, {expected}), got Ok({fd})"));
+                }
+                Err(e) if e as i32 != expected => {
+                    probe.fail(format!(
+                        "{label}: expected (-1, {expected}), got Err({e:?} [{}])",
+                        e as i32
+                    ));
+                }
+                Err(_) => {}
+            };
 
         // 1. RESOLVE_BENEATH
         expect_ok_content(

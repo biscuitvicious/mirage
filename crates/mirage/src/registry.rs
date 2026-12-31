@@ -1,11 +1,20 @@
-mod extra;
 pub mod ffi;
+pub mod sys;
 pub mod types;
 
 pub use types::*;
 
 #[allow(dead_code, unused_imports, non_upper_case_globals, non_snake_case)]
 pub mod generated;
+
+#[allow(
+    dead_code,
+    unused_imports,
+    non_upper_case_globals,
+    non_snake_case,
+    clippy::missing_safety_doc
+)]
+pub mod generated_sys;
 
 use generated::Sysnr;
 use once_cell::sync::Lazy;
@@ -23,11 +32,6 @@ impl Default for Registry {
         for sysnr in generated::SYSNR_MAP.values() {
             if let Some(def) = generated::REGISTRY.get(sysnr) {
                 defs.insert(*sysnr, *def);
-            }
-        }
-        for &(sysnr, def) in extra::EXTRA_REGISTRY {
-            if generated::SYSNR_MAP.values().any(|&s| s == sysnr) {
-                defs.entry(sysnr).or_insert(def);
             }
         }
         Self { defs }

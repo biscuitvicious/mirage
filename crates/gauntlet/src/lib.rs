@@ -34,6 +34,7 @@ pub use async_util::{
     ChildExt, block_on_single_poll, cloexec_pipe, drain_stream_outputs, with_tokio_rt,
 };
 pub use command::{Command, CommandStatus, Execution, GauntletPipeline, init_bench_tracing};
+pub use mirage::registry::sys;
 pub use mount::{
     AutoTmpOverlayLayerSpec, BindSpec, FileBindSpec, IdentitySpec, MountExt, MountSpec,
     OverlayInspector, OverlaySpec, ShadowSpec,

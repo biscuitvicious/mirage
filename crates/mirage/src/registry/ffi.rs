@@ -125,6 +125,17 @@ impl statfs {
     }
 }
 
+/// Linux `struct open_how` ABI for `openat2(2)` (24 bytes on all 64-bit targets).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct open_how {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
+
+const _: () = assert!(mem::size_of::<open_how>() == 24);
+
 /// Fixed 19-byte header of Linux's variable-length `struct linux_dirent64`
 /// (followed immediately by the NUL-terminated `d_name` bytes and padding to
 /// an 8-byte boundary).
