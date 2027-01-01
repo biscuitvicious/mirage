@@ -34,16 +34,34 @@ pub(in crate::tracer::vfs) struct ScratchFilesystem {
     resolved_mode: AccessMode,
     /// Ephemeral host directory backing this mount.
     owned_temp_dir: Option<Arc<TempDir>>,
+    /// Optional `/proc/mounts` fstype override (e.g. `"ramfs"`).
+    fstype_override: Option<&'static str>,
 }
 
 impl ScratchFilesystem {
-    pub(super) fn new(mount_point: PathBuf) -> Self {
+    pub(in crate::tracer::vfs) fn new(mount_point: PathBuf) -> Self {
         Self {
             origin: Mount::Scratch { mount_point },
             resolved_host: AnchoredPath::new(PathBuf::new()),
             resolved_mode: AccessMode::ReadWrite,
             owned_temp_dir: None,
+            fstype_override: None,
         }
+    }
+
+    pub(in crate::tracer::vfs) fn with_fstype_override(mut self, fstype: &'static str) -> Self {
+        self.fstype_override = Some(fstype);
+        self
+    }
+
+    pub(in crate::tracer::vfs) fn set_root_mode(&self, mode: u32) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.host_target(), fs::Permissions::from_mode(mode))?;
+        }
+        let _ = mode;
+        Ok(())
     }
 
     fn host_target(&self) -> &Path {
@@ -54,6 +72,22 @@ impl ScratchFilesystem {
 impl Filesystem for ScratchFilesystem {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        Box::new(Self {
+            origin: Mount::Scratch {
+                mount_point: new_mount_point,
+            },
+            resolved_host: self.resolved_host.clone(),
+            resolved_mode: self.resolved_mode,
+            owned_temp_dir: self.owned_temp_dir.clone(),
+            fstype_override: self.fstype_override,
+        })
+    }
+
+    fn fstype_override(&self) -> Option<&'static str> {
+        self.fstype_override
     }
 
     fn as_any(&self) -> &dyn Any {

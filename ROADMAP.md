@@ -6,8 +6,8 @@ This document outlines the remaining prioritized stages of Mirage's development.
 
 ## Stage 1: VFS & Mount Polish (Active Focus)
 
-*   **Safe Guest Mount Virtualization** (See [GUEST_MOUNT_VIRTUALIZATION.md](plan/GUEST_MOUNT_VIRTUALIZATION.md), Phases 2–4)
-    *   Virtualize guest-initiated `mount` (`MS_BIND`, `proc`, `sysfs`, `tmpfs`) and `umount2` calls instead of suppressing with `EPERM`, while preventing host mount modifications.
+*   **Safe Guest Mount Virtualization** *(Complete — see [done/GUEST_MOUNT_VIRTUALIZATION.md](plan/done/GUEST_MOUNT_VIRTUALIZATION.md))*
+    *   `CAP_SYS_ADMIN`-gated guest `mount(2)` (`MS_BIND`/`MS_REC`, `MS_REMOUNT`, `MS_MOVE`, propagation, `tmpfs`/`ramfs`, `proc` with `--init` `PidMap`, `sysfs`, `devtmpfs`, `overlay`) and `umount2(2)` (cross-process `EBUSY`, `MNT_DETACH`, `UMOUNT_NOFOLLOW`), `ENOSYS` fd-mount fallback for `util-linux` `mount(8)`, and `--init` sealed (`ENODEV`/`EINVAL`) vs. non-`--init` Phase 4 host passthrough.
 *   **Mount Target Validation**
     *   Require the mount target (and its parent directory) to exist in the VFS view prior to mounting (startup panic for CLI mounts; `ENOENT` for dynamic guest `mount`).
 *   **Upper-to-Lower Layer Recycling & Marker Preservation**

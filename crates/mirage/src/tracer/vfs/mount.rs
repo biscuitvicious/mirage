@@ -894,6 +894,80 @@ impl MountStack {
         Some(removed)
     }
 
+    /// Returns `true` if any active (unshadowed, present) mount sits strictly
+    /// beneath `guest_mount_point`.
+    pub fn has_submounts(&self, guest_mount_point: &Path) -> bool {
+        self.active_filesystems().any(|fs| {
+            fs.is_present()
+                && fs.mount_point() != guest_mount_point
+                && fs.mount_point().starts_with(guest_mount_point)
+        })
+    }
+
+    /// Returns `(relative_suffix, cloned_fs)` in stack order for every active,
+    /// present mount strictly beneath `prefix`.
+    pub fn active_submounts(&self, prefix: &Path) -> Vec<(PathBuf, Box<dyn Filesystem>)> {
+        self.active_filesystems()
+            .filter(|fs| fs.is_present() && fs.mount_point() != prefix)
+            .filter_map(|fs| {
+                let rel = fs.mount_point().strip_prefix(prefix).ok()?;
+                Some((rel.to_path_buf(), fs.clone_box()))
+            })
+            .collect()
+    }
+
+    /// Removes the topmost active mount at `guest_mount_point` along with any
+    /// active mounts strictly beneath it (preserving stack order in the
+    /// returned `Vec`). Rebuilds the ancestor cache.
+    pub fn remove_subtree(&mut self, guest_mount_point: &Path) -> Option<Vec<Box<dyn Filesystem>>> {
+        let root_pos = self
+            .filesystems
+            .iter()
+            .rposition(|fs| fs.mount_point() == guest_mount_point)?;
+        if self.is_mount_shadowed(root_pos) {
+            return None;
+        }
+        let mut to_remove: Vec<usize> = self
+            .filesystems
+            .iter()
+            .enumerate()
+            .filter(|(idx, fs)| {
+                !self.is_mount_shadowed(*idx)
+                    && fs.mount_point().starts_with(guest_mount_point)
+                    && (*idx == root_pos || fs.mount_point() != guest_mount_point)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        to_remove.sort_unstable();
+        let remove_set: HashSet<usize> = to_remove.iter().copied().collect();
+        let mut kept = Vec::with_capacity(self.filesystems.len() - remove_set.len());
+        let mut removed = Vec::with_capacity(remove_set.len());
+        for (idx, fs) in self.filesystems.drain(..).enumerate() {
+            if remove_set.contains(&idx) {
+                removed.push(fs);
+            } else {
+                kept.push(fs);
+            }
+        }
+        self.filesystems = kept;
+        self.rebuild_ancestors();
+        Some(removed)
+    }
+
+    /// Returns `true` when `guest_mount_point` is `/` and there is at most one
+    /// mount anchored at `/` (unmounting an overmount on `/` is allowed, while
+    /// unmounting the sole `/` fails with `EBUSY`).
+    pub fn is_sole_root_mount(&self, guest_mount_point: &Path) -> bool {
+        if guest_mount_point != Path::new("/") {
+            return false;
+        }
+        self.filesystems
+            .iter()
+            .filter(|fs| fs.mount_point() == Path::new("/"))
+            .count()
+            <= 1
+    }
+
     /// Returns `true` if the mount at `idx` is completely shadowed by a newer
     /// mount (`j > idx`) mounted at the same path or an ancestor prefix.
     pub fn is_mount_shadowed(&self, idx: usize) -> bool {
@@ -1295,5 +1369,135 @@ impl VFS {
             }
         }
         false
+    }
+
+    /// Pushes an already-prepared `Box<dyn Filesystem>` onto the mount stack
+    /// and clears the resolution cache.
+    pub fn push_prepared_mount(&mut self, fs: Box<dyn Filesystem>) {
+        self.mount_stack.push_last(fs);
+        self.clear_cache();
+    }
+
+    /// Returns the topmost active, present filesystem iff its mount point
+    /// equals `guest_path` exactly.
+    pub fn exact_mount(&self, guest_path: &Path) -> Option<&dyn Filesystem> {
+        self.find_mount(guest_path)
+            .filter(|m| m.mount_point() == guest_path && m.is_present())
+    }
+
+    /// Constructs and prepares a dynamic `tmpfs` or `ramfs` mount backed by a
+    /// fresh ephemeral directory.
+    pub(in crate::tracer) fn make_tmpfs_mount(
+        mount_point: PathBuf,
+        fstype_override: Option<&'static str>,
+        mode_bits: Option<u32>,
+        read_only: bool,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let mut fs = super::filesystem::ScratchFilesystem::new(mount_point);
+        if let Some(ft) = fstype_override {
+            fs = fs.with_fstype_override(ft);
+        }
+        fs.prepare(host_cwd, false)?;
+        if let Some(bits) = mode_bits {
+            fs.set_root_mode(bits)?;
+        }
+        if read_only {
+            fs.set_mode(AccessMode::ReadOnly)?;
+        }
+        Ok(Box::new(fs))
+    }
+
+    /// Constructs a dynamic `ProcFilesystem`, attaching `pid_map` in `--init`
+    /// mode.
+    pub(in crate::tracer) fn make_proc_mount(
+        mount_point: PathBuf,
+        pid_map: Option<crate::tracer::shared::Shared<crate::tracer::pid_map::PidMap>>,
+    ) -> Box<dyn Filesystem> {
+        let mut fs = super::filesystem::ProcFilesystem::new(mount_point);
+        if let Some(pm) = pid_map {
+            fs.set_pid_map(pm);
+        }
+        Box::new(fs)
+    }
+
+    /// Constructs and prepares a dynamic `sysfs` or `devtmpfs` mount backed by
+    /// host `/sys` or `/dev`.
+    pub(in crate::tracer) fn make_special_host_mount(
+        mount_point: PathBuf,
+        canonical_target: &'static str,
+        fstype: &'static str,
+        mode: AccessMode,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let mut fs: Box<dyn Filesystem> = if mount_point == Path::new(canonical_target) {
+            Box::new(super::filesystem::IdentityFilesystem::new(
+                PathBuf::from(canonical_target),
+                Some(mode),
+            ))
+        } else {
+            Box::new(
+                super::filesystem::BindFilesystem::new(
+                    mount_point,
+                    PathBuf::from(canonical_target),
+                    Some(mode),
+                )
+                .with_fstype_override(fstype),
+            )
+        };
+        fs.prepare(host_cwd, false)?;
+        Ok(fs)
+    }
+
+    /// Constructs and prepares a dynamic bind mount targeting an existing host
+    /// path (file or directory) with the given `AccessMode`.
+    pub(in crate::tracer) fn make_host_bind_mount(
+        mount_point: PathBuf,
+        host_path: PathBuf,
+        mode: AccessMode,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let mut fs = super::filesystem::BindFilesystem::new(mount_point, host_path, Some(mode));
+        fs.prepare(host_cwd, false)?;
+        Ok(Box::new(fs))
+    }
+
+    /// Attempts to bind-mount a directory sub-path inside an active
+    /// `OverlayFilesystem` capturing `source_guest`, returning `Ok(None)` if
+    /// `source_guest` is not inside an overlay or is not a directory.
+    pub(in crate::tracer) fn make_overlay_bind_subpath(
+        &self,
+        source_guest: &Path,
+        target_guest: PathBuf,
+        host_cwd: &Path,
+    ) -> io::Result<Option<Box<dyn Filesystem>>> {
+        let Some(fs) = self.find_mount(source_guest) else {
+            return Ok(None);
+        };
+        let Some(overlay) = fs
+            .as_any()
+            .downcast_ref::<super::filesystem::OverlayFilesystem>()
+        else {
+            return Ok(None);
+        };
+        let Ok(sub_path) = source_guest.strip_prefix(fs.mount_point()) else {
+            return Ok(None);
+        };
+        overlay.bind_subpath(sub_path, target_guest, host_cwd)
+    }
+
+    /// Constructs and prepares a dynamic `OverlayFilesystem`.
+    pub(in crate::tracer) fn make_overlay_mount(
+        mount_point: PathBuf,
+        layers: Vec<OverlayLayer>,
+        read_only: bool,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let mut fs = super::filesystem::OverlayFilesystem::new(mount_point, layers);
+        fs.prepare(host_cwd, false)?;
+        if read_only {
+            fs.set_mode(AccessMode::ReadOnly)?;
+        }
+        Ok(Box::new(fs))
     }
 }

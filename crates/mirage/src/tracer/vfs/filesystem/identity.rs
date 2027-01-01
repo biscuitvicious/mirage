@@ -31,7 +31,7 @@ pub(in crate::tracer::vfs) struct IdentityFilesystem {
 }
 
 impl IdentityFilesystem {
-    pub(super) fn new(host: PathBuf, mode: Option<AccessMode>) -> Self {
+    pub(in crate::tracer::vfs) fn new(host: PathBuf, mode: Option<AccessMode>) -> Self {
         Self {
             origin: Mount::Identity {
                 mount_point: host.clone(),
@@ -58,6 +58,23 @@ impl IdentityFilesystem {
 impl Filesystem for IdentityFilesystem {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        if new_mount_point == self.mount_point() {
+            return Box::new(self.clone());
+        }
+        let fstype_override = match self.mount_point().as_os_str().as_encoded_bytes() {
+            b"/sys" => Some("sysfs"),
+            b"/dev" => Some("devtmpfs"),
+            _ => None,
+        };
+        Box::new(super::BindFilesystem::with_resolved(
+            new_mount_point,
+            self.resolved_host.clone(),
+            self.resolved_mode,
+            fstype_override,
+        ))
     }
 
     fn as_any(&self) -> &dyn Any {

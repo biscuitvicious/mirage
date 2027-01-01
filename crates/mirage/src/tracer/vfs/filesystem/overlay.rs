@@ -176,7 +176,7 @@ pub(in crate::tracer::vfs) struct OverlayFilesystem {
 }
 
 impl OverlayFilesystem {
-    pub(super) fn new(mount_point: PathBuf, layers: Vec<OverlayLayer>) -> Self {
+    pub(in crate::tracer::vfs) fn new(mount_point: PathBuf, layers: Vec<OverlayLayer>) -> Self {
         let unresolved: Vec<ResolvedOverlayLayer> = layers
             .iter()
             .map(|spec| {
@@ -202,11 +202,102 @@ impl OverlayFilesystem {
             layers: unresolved,
         }
     }
+    /// Build a dynamic bind mount for a directory sub-path inside this overlay,
+    /// keeping the layer stack intact above any opaque upper directory. Returns
+    /// `Ok(None)` if `sub_path` is not a directory (caller falls back to a host
+    /// file bind mount).
+    pub(in crate::tracer::vfs) fn bind_subpath(
+        &self,
+        sub_path: &Path,
+        new_mount_point: PathBuf,
+        host_cwd: &Path,
+    ) -> io::Result<Option<Box<dyn Filesystem>>> {
+        let mut is_dir = false;
+        let mut top_opaque_idx: Option<usize> = None;
+        for (i, layer) in self.layers.iter().enumerate().rev() {
+            if layer.is_absent() {
+                continue;
+            }
+            let encoded = join_overlay_encoded(layer.path(), sub_path);
+            match encoded.symlink_metadata() {
+                Ok(meta) => {
+                    if i == self.layers.len() - 1 || !is_dir {
+                        if !meta.file_type().is_dir() {
+                            return Ok(None);
+                        }
+                        is_dir = true;
+                    }
+                    if encoded.join(WH_WH_OPQ).symlink_metadata().is_ok() {
+                        top_opaque_idx = Some(i);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if let (Some(parent), Some(name)) = (encoded.parent(), encoded.file_name())
+                        && is_whiteout_present(parent, name)
+                    {
+                        top_opaque_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+        if !is_dir {
+            return Ok(None);
+        }
+        let start = top_opaque_idx.unwrap_or(0);
+        let mut sub_layers = Vec::new();
+        let mut sub_specs = Vec::new();
+        for layer in &self.layers[start..] {
+            if layer.is_absent() {
+                continue;
+            }
+            let p = join_overlay_encoded(layer.path(), sub_path);
+            if !p.is_dir() {
+                continue;
+            }
+            let mut ap = AnchoredPath::new(p.clone());
+            let _ = ap.open_anchor(host_cwd);
+            sub_layers.push(ResolvedOverlayLayer {
+                path: ap,
+                kind: layer.kind,
+            });
+            sub_specs.push(if layer.is_upper() {
+                OverlayLayer::Upper { path: p }
+            } else {
+                OverlayLayer::Lower { path: p }
+            });
+        }
+        if sub_layers.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Self {
+            origin: Mount::Overlay {
+                mount_point: new_mount_point,
+                layers: sub_specs,
+            },
+            layers: sub_layers,
+        })))
+    }
 }
 
 impl Filesystem for OverlayFilesystem {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        let origin = match &self.origin {
+            Mount::Overlay { layers, .. } => Mount::Overlay {
+                mount_point: new_mount_point,
+                layers: layers.clone(),
+            },
+            _ => unreachable!(),
+        };
+        Box::new(Self {
+            origin,
+            layers: self.layers.clone(),
+        })
     }
 
     fn as_any(&self) -> &dyn Any {

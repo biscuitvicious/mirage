@@ -35,6 +35,10 @@ impl Filesystem for EmptyFilesystem {
         Box::new(self.clone())
     }
 
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        Box::new(Self::new(new_mount_point))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -16,7 +16,7 @@ pub mod vfs;
 pub mod work_state;
 
 /// Lifecycle state of a supervised process as seen by the hypervisor.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ThreadAction {
     Resume,
     Signal(Signal),
@@ -36,12 +36,18 @@ pub enum ThreadAction {
         target_pgid: i32,
         options: u32,
     },
+    /// Complete a virtual `umount2(2)` inside the hypervisor where all live
+    /// threads sharing this `VFS` can be checked for `EBUSY` (`cwd` / open FD).
+    CompleteUmount {
+        target: std::path::PathBuf,
+        detach: bool,
+    },
 }
 
 impl ThreadAction {
     /// Returns `true` when this action leaves the thread stopped at its
     /// current syscall entry rather than resuming into the kernel.
-    pub fn holds_thread(self) -> bool {
+    pub fn holds_thread(&self) -> bool {
         matches!(
             self,
             Self::HoldForScratch | Self::HoldForChildInit(_) | Self::HoldForPgidWait { .. }

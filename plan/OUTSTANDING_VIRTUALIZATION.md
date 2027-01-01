@@ -7,8 +7,8 @@ This document outlines the requirements and strategies for virtualizing the rema
 
 *   **`futimens` — ✅ Implemented:**
     *   Intercepted via `utimensat(fd, NULL)`. Looks up the FD in `ProcessEnvironment.fd_paths`, enforces RO mount (`EROFS`) and synthetic FD (`EBUSY`) checks, and triggers lower-FD CoW protection.
-*   **`mount` / `umount` — Suppression implemented; dynamic mounts open:**
-    *   Currently suppressed with `EPERM` to prevent host mount modification. See `plan/GUEST_MOUNT_VIRTUALIZATION.md` (Phases 2–4) for dynamic virtual mount-stack mutations.
+*   **`mount` / `umount` — ✅ Implemented:**
+    *   `CAP_SYS_ADMIN`-gated dynamic virtual mount-stack mutations (`handle/mount.rs`), `ENOSYS` fd-mount fallback, cross-process `EBUSY`/`MNT_DETACH`, and `--init` sealed (`ENODEV`/`EINVAL`) vs. non-`--init` Phase 4 host passthrough. See `plan/done/GUEST_MOUNT_VIRTUALIZATION.md`.
 *   **`sync` / `fsync` / `fdatasync`:**
     *   **Objective:** Passthrough with monitoring.
     *   **Implementation:** Allow these to pass to the host kernel. They should be tracked in `ProgramStats` to measure I/O impact.

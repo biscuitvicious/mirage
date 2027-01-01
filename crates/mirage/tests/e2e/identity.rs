@@ -1230,7 +1230,7 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
             libc::chroot(c"/".as_ptr()) as libc::c_long
         });
         p.expect_sys_err("setns", Errno::EPERM, unsafe { sys::setns(-1i32, 0i32) });
-        p.expect_sys_err("open_tree", Errno::EPERM, unsafe {
+        p.expect_sys_err("open_tree", Errno::ENOSYS, unsafe {
             sys::open_tree(libc::AT_FDCWD, c"/", 0u32)
         });
         p.expect_sys_err("open_by_handle_at", Errno::EPERM, unsafe {

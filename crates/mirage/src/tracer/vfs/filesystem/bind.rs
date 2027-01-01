@@ -28,10 +28,16 @@ pub(in crate::tracer::vfs) struct BindFilesystem {
     resolved_host: AnchoredPath,
     /// Resolved access mode (never `None` after construction).
     resolved_mode: AccessMode,
+    /// Optional `/proc/mounts` fstype override (e.g. `"sysfs"` / `"devtmpfs"`).
+    fstype_override: Option<&'static str>,
 }
 
 impl BindFilesystem {
-    pub(super) fn new(mount_point: PathBuf, host: PathBuf, mode: Option<AccessMode>) -> Self {
+    pub(in crate::tracer::vfs) fn new(
+        mount_point: PathBuf,
+        host: PathBuf,
+        mode: Option<AccessMode>,
+    ) -> Self {
         Self {
             origin: Mount::Bind {
                 mount_point,
@@ -40,6 +46,30 @@ impl BindFilesystem {
             },
             resolved_host: AnchoredPath::new(host),
             resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
+            fstype_override: None,
+        }
+    }
+
+    pub(in crate::tracer::vfs) fn with_fstype_override(mut self, fstype: &'static str) -> Self {
+        self.fstype_override = Some(fstype);
+        self
+    }
+
+    pub(in crate::tracer::vfs) fn with_resolved(
+        mount_point: PathBuf,
+        resolved_host: AnchoredPath,
+        mode: AccessMode,
+        fstype_override: Option<&'static str>,
+    ) -> Self {
+        Self {
+            origin: Mount::Bind {
+                mount_point,
+                host: resolved_host.path.clone(),
+                mode: Some(mode),
+            },
+            resolved_host,
+            resolved_mode: mode,
+            fstype_override,
         }
     }
 
@@ -58,6 +88,19 @@ impl BindFilesystem {
 impl Filesystem for BindFilesystem {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        Box::new(Self::with_resolved(
+            new_mount_point,
+            self.resolved_host.clone(),
+            self.resolved_mode,
+            self.fstype_override,
+        ))
+    }
+
+    fn fstype_override(&self) -> Option<&'static str> {
+        self.fstype_override
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -19,6 +19,8 @@ mod fs_metadata;
 mod fs_paths;
 #[path = "e2e/identity.rs"]
 mod identity;
+#[path = "e2e/mount.rs"]
+mod mount;
 #[path = "e2e/mounts.rs"]
 mod mounts;
 #[path = "e2e/overlay.rs"]

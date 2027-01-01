@@ -1327,6 +1327,52 @@ impl Hypervisor {
                 self.pgid_wait_held_threads
                     .push((pid, status, target_pgid, options));
             }
+            Ok(ThreadAction::CompleteUmount { target, detach }) => {
+                let vfs_id = thread.vfs.id();
+                let is_busy = !detach && {
+                    let has_submounts = thread.vfs.lock().mount_stack.has_submounts(&target);
+                    let thread_busy = |t: &TracedThread| {
+                        t.env.cwd().starts_with(&target)
+                            || t.env
+                                .files
+                                .lock()
+                                .fd_paths
+                                .values()
+                                .any(|p| p.starts_with(&target))
+                    };
+                    has_submounts
+                        || thread_busy(&thread)
+                        || self
+                            .threads
+                            .values()
+                            .any(|other| other.vfs.id() == vfs_id && thread_busy(other))
+                };
+                let result = if is_busy {
+                    Err(nix::errno::Errno::EBUSY)
+                } else {
+                    let mut vfs = thread.vfs.lock();
+                    let removed = if detach {
+                        vfs.mount_stack.remove_subtree(&target).is_some()
+                    } else {
+                        vfs.mount_stack.remove_last(&target).is_some()
+                    };
+                    if removed {
+                        vfs.clear_cache();
+                        Ok(0u64)
+                    } else {
+                        Err(nix::errno::Errno::EINVAL)
+                    }
+                };
+                if let Some(sc) = thread.work.current_syscall.as_mut()
+                    && let Ok(regs) = thread
+                        .tracee
+                        .registers
+                        .load::<crate::tracee::registers::EntryStop>()
+                {
+                    let _ = sc.suppress(result, &regs);
+                }
+                self.resume_or_kill_thread(pid, thread, ThreadAction::Resume);
+            }
             Ok(thread_action @ ThreadAction::Resume)
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
                 self.resume_or_kill_thread(pid, thread, thread_action);

@@ -13,7 +13,7 @@
 | `done/VFS_SIDE_EFFECT_FREE.md` | Decouple path discovery from filesystem mutation | **Complete** | All 5 steps done. 1200+ gauntlet tests green. |
 | `done/VFS_DIET_PLAN.md` | Break `vfs/mod.rs` into submodules | **Complete** | All 5 steps done. `mod.rs` is now ~150 lines. |
 | `done/COLOCATE_SYSCALL_HANDLERS.md` | Break handlers out of `thread.rs` into `handle/` | **Complete** | All 18 steps implemented. `handle/` module tree exists with all planned submodules. Dispatcher uses explicit `match` instead of speculative `try_*` chain. |
-| `GUEST_MOUNT_VIRTUALIZATION.md` | Dynamic runtime mount operations | **Open** | Phase 1 (`MountStack` encapsulation) complete; Phases 2–4 (`mount`/`umount2` virtualization) remain open. |
+| `done/GUEST_MOUNT_VIRTUALIZATION.md` | Dynamic runtime mount operations | **Complete** | Migrated to `done/`. `CAP_SYS_ADMIN`-gated `mount(2)`/`umount2(2)` virtualization, `ENOSYS` fd-mount fallback, cross-process `EBUSY`/`MNT_DETACH`, and `--init` sealed vs. non-`--init` Phase 4 passthrough landed. |
 | `done/VFS_OVERLAY_REDESIGN.md` | VFS MountStack and reverse-lookup redesign | **Complete** | Migrated to `done/`. MountStack (`push_last`/`remove_last` + ancestor set) shipped in `vfs/mount.rs`. |
 | `done/VFS_OPTIMIZATIONS_TODO_2.md` | VFS perf phase 2 | **Complete** | Migrated to `done/`. All optimizations 4–10 landed (including `Gauntlet::with_workdir` and `vfs::resolve_guest_workdir`). |
 | `SYSCALL_KNOWLEDGE_REFACTOR.md` | TracedSyscall refactor | **Deferred / Superseded** | Auto-resolve DSL refactor addressed most goals. Enum-based dispatch remains a future idea. |
@@ -37,8 +37,8 @@
 
 ### Core Tracer
 
-- [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`.
-- [ ] **Mount Target Validation**: Enforce that the target path's parent directory (and the target itself) must exist in the VFS view prior to mounting, both for CLI-configured mounts (panic at startup) and dynamic guest `mount` syscalls (return `ENOENT`).
+- [x] **Mount Virtualization**: Implemented `CAP_SYS_ADMIN`-gated guest `mount(2)` and `umount2(2)` virtualization (`handle/mount.rs`), `ENOSYS` fd-mount fallback, cross-process `EBUSY`/`MNT_DETACH`, and `--init` sealed vs. non-`--init` Phase 4 host passthrough (see `plan/done/GUEST_MOUNT_VIRTUALIZATION.md`).
+- [ ] **Mount Target Validation**: Enforce that the target path's parent directory (and the target itself) must exist in the VFS view prior to mounting for CLI-configured mounts (panic at startup). Dynamic guest `mount` syscalls already return `ENOENT`.
 - [ ] **Upper-to-Lower Layer Recycling & Marker Preservation**: Support taking a host directory that was previously used as an upper layer (containing whiteouts `.wh.<name>`, opaque markers `.wh..wh..opq`, and copy-up files) and "remounting" it as a lower read-only layer with a new "clean" upper layer above it. Add unit and integration tests verifying that all whiteout and opaque markers from the recycled layer are respected when serving reads and directory listings, and that copy-ups propagate correctly from both lower layers into the new upper layer.
 - [ ] **Persistent Mount Ownership Metadata**: Persist virtual ownership data (and related virtual metadata such as `uid`/`gid` and `S_ISUID`/`S_ISGID` mode bits set via `chown`/`chmod`) of mounts between invocations (persistent mount state), building on the in-memory virtual metadata table in `plan/done/KERNEL_FIDELITY.md` Step 21.
 
@@ -80,7 +80,7 @@
 | Syscall | Status | Notes |
 |---------|--------|-------|
 | `futimens` | **Done** | Intercepted via `utimensat` with NULL path. Performs `ProcessEnvironment.fd_paths` lookup, RO mount check, and synthetic FD check (`EBUSY`). |
-| `mount` / `umount2` | **Done** | Suppressed with `EPERM` via hypervisor handler. |
+| `mount` / `umount2` | **Done** | Virtualized in `handle/mount.rs` with `CAP_SYS_ADMIN` gating, `ENOSYS` fd-mount fallback, cross-process `EBUSY`/`MNT_DETACH`, and `--init` sealed vs. non-`--init` Phase 4 passthrough. |
 | `sync` / `fsync` / `fdatasync` / `syncfs` | **Not in BPF filter** | Currently pass through. Could be tracked in `ProgramStats` but not strictly required. |
 | `fchmodat2` | **Done** | Included in seccomp filter and auto-resolve mapping. |
 | `getdents` (legacy) | **Not in BPF filter** | Only `getdents64` is intercepted. Legacy 32-bit `getdents` is ignored. |

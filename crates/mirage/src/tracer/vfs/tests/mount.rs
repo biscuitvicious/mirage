@@ -1723,3 +1723,247 @@ fn test_mount_scratch_parse_display_prepare_and_drop() {
     drop(vfs_clone);
     assert!(!host_dir.exists(), "last drop must delete scratch dir");
 }
+
+#[test]
+fn test_clone_at_all_backends_and_fstype_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("a");
+    let dir_b = tmp.path().join("b");
+    let shadow_dir = tmp.path().join("shadow");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let host_cwd = tmp.path();
+
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/bind"),
+            host: dir_a.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    let cloned_bind = vfs
+        .find_mount(Path::new("/bind"))
+        .unwrap()
+        .clone_at(PathBuf::from("/bind2"));
+    assert_eq!(cloned_bind.mount_point(), Path::new("/bind2"));
+    assert_eq!(cloned_bind.mode(), AccessMode::ReadOnly);
+
+    // Identity at /sys and /dev clones to BindFilesystem with fstype override.
+    let sys_fs = VFS::make_special_host_mount(
+        PathBuf::from("/sys"),
+        "/sys",
+        "sysfs",
+        AccessMode::ReadOnly,
+        host_cwd,
+    )
+    .unwrap();
+    let sys_cloned = sys_fs.clone_at(PathBuf::from("/altsys"));
+    assert_eq!(sys_cloned.mount_point(), Path::new("/altsys"));
+    assert_eq!(sys_cloned.fstype_override(), Some("sysfs"));
+    let sys_same = sys_fs.clone_at(PathBuf::from("/sys"));
+    assert_eq!(sys_same.mount_point(), Path::new("/sys"));
+
+    let dev_fs = VFS::make_special_host_mount(
+        PathBuf::from("/dev"),
+        "/dev",
+        "devtmpfs",
+        AccessMode::ReadWrite,
+        host_cwd,
+    )
+    .unwrap();
+    let dev_cloned = dev_fs.clone_at(PathBuf::from("/altdev"));
+    assert_eq!(dev_cloned.fstype_override(), Some("devtmpfs"));
+
+    // Scratch / ramfs keeps override and shared TempDir backing.
+    let ram_fs = VFS::make_tmpfs_mount(
+        PathBuf::from("/ram"),
+        Some("ramfs"),
+        Some(0o755),
+        false,
+        host_cwd,
+    )
+    .unwrap();
+    let ram_cloned = ram_fs.clone_at(PathBuf::from("/ram2"));
+    assert_eq!(ram_cloned.mount_point(), Path::new("/ram2"));
+    assert_eq!(ram_cloned.fstype_override(), Some("ramfs"));
+
+    // Proc, Overlay, Shadow, Empty, Absent clone_at re-anchor mount_point.
+    let proc_fs = VFS::make_proc_mount(PathBuf::from("/proc"), None);
+    assert_eq!(
+        proc_fs.clone_at(PathBuf::from("/altproc")).mount_point(),
+        Path::new("/altproc")
+    );
+
+    let ovl_fs = VFS::make_overlay_mount(
+        PathBuf::from("/ovl"),
+        vec![
+            OverlayLayer::Lower { path: dir_a },
+            OverlayLayer::Upper { path: dir_b },
+        ],
+        false,
+        host_cwd,
+    )
+    .unwrap();
+    assert_eq!(
+        ovl_fs.clone_at(PathBuf::from("/ovl2")).mount_point(),
+        Path::new("/ovl2")
+    );
+
+    vfs.push_mount(
+        Mount::Shadow {
+            mount_point: PathBuf::from("/sh"),
+            host: shadow_dir,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        vfs.find_mount(Path::new("/sh"))
+            .unwrap()
+            .clone_at(PathBuf::from("/sh2"))
+            .mount_point(),
+        Path::new("/sh2")
+    );
+
+    vfs.push_mount(
+        Mount::Empty {
+            mount_point: PathBuf::from("/emp"),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        vfs.find_mount(Path::new("/emp"))
+            .unwrap()
+            .clone_at(PathBuf::from("/emp2"))
+            .mount_point(),
+        Path::new("/emp2")
+    );
+
+    vfs.push_mount(
+        Mount::Absent {
+            mount_point: PathBuf::from("/abs"),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        vfs.find_mount(Path::new("/abs"))
+            .unwrap()
+            .clone_at(PathBuf::from("/abs2"))
+            .mount_point(),
+        Path::new("/abs2")
+    );
+
+    // Verify ProcFilesystem renders fstype_override entries accurately.
+    vfs.push_prepared_mount(ram_cloned);
+    vfs.push_prepared_mount(sys_cloned);
+    vfs.push_prepared_mount(dev_cloned);
+    vfs.push_prepared_mount(proc_fs);
+    let mounts = String::from_utf8(
+        vfs.resolve_virtual_open_content(
+            Path::new("/proc/self/mounts"),
+            &crate::tracer::vfs::VirtualOpenContext::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(mounts.contains(" /ram2 ramfs "), "{mounts}");
+    assert!(mounts.contains(" /altsys sysfs "), "{mounts}");
+    assert!(mounts.contains(" /altdev devtmpfs "), "{mounts}");
+}
+
+#[test]
+fn test_mount_stack_subtree_helpers_and_sole_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+    let d3 = tmp.path().join("d3");
+    for d in [&d1, &d2, &d3] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let host_cwd = tmp.path();
+
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: d1.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert!(vfs.mount_stack.is_sole_root_mount(Path::new("/")));
+    assert!(!vfs.mount_stack.is_sole_root_mount(Path::new("/mnt")));
+
+    // Overmounting `/` makes it no longer sole root.
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: d2.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert!(!vfs.mount_stack.is_sole_root_mount(Path::new("/")));
+
+    // Submount tracking & remove_subtree.
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/mnt"),
+            host: d1.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/mnt/sub"),
+            host: d2.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert!(vfs.mount_stack.has_submounts(Path::new("/mnt")));
+    assert!(!vfs.mount_stack.has_submounts(Path::new("/mnt/sub")));
+    let subs = vfs.mount_stack.active_submounts(Path::new("/mnt"));
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].0, PathBuf::from("sub"));
+
+    // Shadowed mount cannot be removed by remove_subtree.
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/mnt"),
+            host: d3,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert!(
+        vfs.mount_stack
+            .remove_subtree(Path::new("/mnt/sub"))
+            .is_none()
+    );
+
+    let removed = vfs.mount_stack.remove_subtree(Path::new("/mnt")).unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].mount_point(), Path::new("/mnt"));
+}

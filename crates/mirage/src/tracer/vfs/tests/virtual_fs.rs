@@ -27,6 +27,12 @@ impl Filesystem for MockVirtualFs {
         Box::new(self.clone())
     }
 
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        let mut cloned = self.clone();
+        cloned.mount_point = new_mount_point;
+        Box::new(cloned)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -485,6 +491,12 @@ struct MockPresenceFs {
 impl Filesystem for MockPresenceFs {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        let mut cloned = self.clone();
+        cloned.mount_point = new_mount_point;
+        Box::new(cloned)
     }
 
     fn as_any(&self) -> &dyn Any {

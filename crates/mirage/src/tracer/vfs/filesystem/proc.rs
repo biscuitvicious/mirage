@@ -45,7 +45,7 @@ pub(in crate::tracer::vfs) struct ProcFilesystem {
 }
 
 impl ProcFilesystem {
-    pub(super) fn new(mount_point: impl Into<PathBuf>) -> Self {
+    pub(in crate::tracer::vfs) fn new(mount_point: impl Into<PathBuf>) -> Self {
         Self {
             origin: Mount::Proc {
                 mount_point: mount_point.into(),
@@ -498,65 +498,92 @@ fn describe_fs(fs: &dyn Filesystem) -> Option<MountTableRow> {
     let target = fs.mount_point().to_path_buf();
     let is_rw = fs.has_writable_layer();
     let origin = fs.origin()?;
-    let (source, fstype, opts) = match origin {
-        Mount::Proc { .. } => (
-            "proc".to_string(),
-            "proc",
-            "rw,nosuid,nodev,noexec,relatime",
-        ),
-        Mount::Scratch { .. } => (
-            "scratch".to_string(),
-            "tmpfs",
-            if is_rw {
-                "rw,nosuid,nodev,relatime"
-            } else {
-                "ro,nosuid,nodev,relatime"
-            },
-        ),
-        Mount::Empty { .. } => ("empty".to_string(), "tmpfs", "ro,nosuid,nodev,relatime"),
-        Mount::Overlay { .. } => (
-            "overlay".to_string(),
-            "overlay",
-            if is_rw { "rw,relatime" } else { "ro,relatime" },
-        ),
-        Mount::Identity {
-            mount_point, host, ..
-        } => match mount_point.as_os_str().as_bytes() {
-            b"/proc" => (
-                "proc".to_string(),
-                "proc",
-                "rw,nosuid,nodev,noexec,relatime",
-            ),
-            b"/sys" => (
-                "sysfs".to_string(),
-                "sysfs",
+    let (source, fstype, opts) = if let Some(ft) = fs.fstype_override() {
+        let opts = match ft {
+            "sysfs" => {
                 if is_rw {
                     "rw,nosuid,nodev,noexec,relatime"
                 } else {
                     "ro,nosuid,nodev,noexec,relatime"
-                },
-            ),
-            b"/dev" => (
-                "devtmpfs".to_string(),
-                "devtmpfs",
+                }
+            }
+            "devtmpfs" => {
                 if is_rw {
                     "rw,nosuid,relatime"
                 } else {
                     "ro,nosuid,relatime"
+                }
+            }
+            _ => {
+                if is_rw {
+                    "rw,nosuid,nodev,relatime"
+                } else {
+                    "ro,nosuid,nodev,relatime"
+                }
+            }
+        };
+        (ft.to_string(), ft, opts)
+    } else {
+        match origin {
+            Mount::Proc { .. } => (
+                "proc".to_string(),
+                "proc",
+                "rw,nosuid,nodev,noexec,relatime",
+            ),
+            Mount::Scratch { .. } => (
+                "scratch".to_string(),
+                "tmpfs",
+                if is_rw {
+                    "rw,nosuid,nodev,relatime"
+                } else {
+                    "ro,nosuid,nodev,relatime"
                 },
             ),
-            _ => (
+            Mount::Empty { .. } => ("empty".to_string(), "tmpfs", "ro,nosuid,nodev,relatime"),
+            Mount::Overlay { .. } => (
+                "overlay".to_string(),
+                "overlay",
+                if is_rw { "rw,relatime" } else { "ro,relatime" },
+            ),
+            Mount::Identity {
+                mount_point, host, ..
+            } => match mount_point.as_os_str().as_bytes() {
+                b"/proc" => (
+                    "proc".to_string(),
+                    "proc",
+                    "rw,nosuid,nodev,noexec,relatime",
+                ),
+                b"/sys" => (
+                    "sysfs".to_string(),
+                    "sysfs",
+                    if is_rw {
+                        "rw,nosuid,nodev,noexec,relatime"
+                    } else {
+                        "ro,nosuid,nodev,noexec,relatime"
+                    },
+                ),
+                b"/dev" => (
+                    "devtmpfs".to_string(),
+                    "devtmpfs",
+                    if is_rw {
+                        "rw,nosuid,relatime"
+                    } else {
+                        "ro,nosuid,relatime"
+                    },
+                ),
+                _ => (
+                    host.as_os_str().to_string_lossy().into_owned(),
+                    "bind",
+                    if is_rw { "rw,relatime" } else { "ro,relatime" },
+                ),
+            },
+            Mount::Bind { host, .. } | Mount::Shadow { host, .. } => (
                 host.as_os_str().to_string_lossy().into_owned(),
                 "bind",
                 if is_rw { "rw,relatime" } else { "ro,relatime" },
             ),
-        },
-        Mount::Bind { host, .. } | Mount::Shadow { host, .. } => (
-            host.as_os_str().to_string_lossy().into_owned(),
-            "bind",
-            if is_rw { "rw,relatime" } else { "ro,relatime" },
-        ),
-        Mount::Absent { .. } => return None,
+            Mount::Absent { .. } => return None,
+        }
     };
 
     Some(MountTableRow {
@@ -674,6 +701,16 @@ fn file_type_to_d_type(ft: fs::FileType) -> u8 {
 impl Filesystem for ProcFilesystem {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        Box::new(Self {
+            origin: Mount::Proc {
+                mount_point: new_mount_point,
+            },
+            host_proc: self.host_proc.clone(),
+            pid_map: self.pid_map.clone(),
+        })
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

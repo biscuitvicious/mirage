@@ -56,6 +56,18 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// Returns a heap-allocated clone of this filesystem.
     fn clone_box(&self) -> Box<dyn Filesystem>;
 
+    /// Returns a heap-allocated clone of this filesystem re-anchored at
+    /// `new_mount_point` (preserving resolved host paths, anchors, mode, and
+    /// backend state for `MS_BIND` / `MS_MOVE`).
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem>;
+
+    /// Optional `/proc/mounts` and `/proc/*/mountinfo` filesystem type override
+    /// (used for dynamically mounted `ramfs`, `sysfs`, and `devtmpfs` at custom
+    /// mount points).
+    fn fstype_override(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Downcast support: lets callers `match` on the concrete filesystem type
     /// (e.g. `fs.as_any_mut().downcast_mut::<OverlayFilesystem>()`) to reach
     /// per-layer state such as `OverlayFilesystem::layers`.

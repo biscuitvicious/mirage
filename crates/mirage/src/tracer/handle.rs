@@ -10,6 +10,7 @@ mod getcwd;
 mod identity;
 mod link;
 mod mknod;
+mod mount;
 mod open;
 mod path;
 mod pgid;
@@ -61,6 +62,12 @@ pub fn syscall_entry_stop(
                 return Ok(ThreadAction::HoldForPgidWait {
                     target_pgid: hold.target_pgid,
                     options: hold.options,
+                });
+            }
+            if let Some(um) = e.downcast_ref::<mount::UmountPending>() {
+                return Ok(ThreadAction::CompleteUmount {
+                    target: um.target.clone(),
+                    detach: um.detach,
                 });
             }
             Err(e)
@@ -183,6 +190,8 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         mknod | mknodat if mknod::device_guard(thread, syscall)?.is_break() => {
             return Ok(());
         }
+        mount => return mount::mount_entry(thread, syscall),
+        umount2 => return mount::umount2_entry(thread, syscall),
         bind | connect | sendto if socket::af_unix_entry(thread, syscall)?.is_break() => {
             return Ok(());
         }
@@ -222,7 +231,8 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         if syscall.result.is_ok() {
             let should_clear = match syscall.nr {
                 mkdir | mkdirat | rmdir | unlink | unlinkat | rename | renameat | renameat2
-                | link | linkat | symlink | symlinkat | mknod | mknodat | creat | bind => true,
+                | link | linkat | symlink | symlinkat | mknod | mknodat | creat | bind | mount
+                | umount2 => true,
                 open | openat | openat2 => syscall.tracked.is_write,
                 _ => false,
             };
@@ -276,6 +286,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         ioctl if is_init_ioctl => pgid::ioctl_exit(thread, &syscall)?,
         unshare => identity::unshare_exit(thread, &syscall),
         pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
+        mount | umount2 if syscall.result.is_ok() => thread.vfs_view().clear_cache(),
         chmod | fchmod | fchmodat | fchmodat2 => {
             stat::chmod_record_exit(thread, &syscall);
         }

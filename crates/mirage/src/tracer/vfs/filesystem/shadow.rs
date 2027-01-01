@@ -66,6 +66,23 @@ impl Filesystem for ShadowFilesystem {
         Box::new(self.clone())
     }
 
+    fn clone_at(&self, new_mount_point: PathBuf) -> Box<dyn Filesystem> {
+        let origin = match &self.origin {
+            Mount::Shadow { host, mode, .. } => Mount::Shadow {
+                mount_point: new_mount_point,
+                host: host.clone(),
+                mode: *mode,
+            },
+            _ => unreachable!(),
+        };
+        Box::new(Self {
+            origin,
+            resolved_host: self.resolved_host.clone(),
+            parent_anchor: self.parent_anchor.clone(),
+            resolved_mode: self.resolved_mode,
+        })
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

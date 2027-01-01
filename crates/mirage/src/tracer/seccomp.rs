@@ -10,8 +10,9 @@
 // - No BPF-sourced flags. All six syscall arguments are already available from
 //   PTRACE_GET_SYSCALL_INFO at the seccomp stop.
 // - BPF-side early rejections fail closed for non-native ABIs (non-native AUDIT_ARCH and x86_64 x32
-//   -> ENOSYS), VFS-bypassing async/LSM interfaces (io_uring_setup, landlock_* -> ENOSYS), and host
-//   mount/namespace/handle escapes (mount/umount2/open_tree/.../chroot/setns -> EPERM).
+//   -> ENOSYS), VFS-bypassing async/LSM interfaces (io_uring_setup, landlock_* -> ENOSYS), modern
+//   fd-mount syscalls (open_tree/fsopen/.../listmount -> ENOSYS so util-linux mount(8) falls back
+//   to mount(2)), and host namespace/handle escapes (chroot/pivot_root/setns/open_by_handle_at -> EPERM).
 
 use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter};
 
@@ -116,14 +117,8 @@ pub const SECCOMP_ENOSYS_SYSCALLS: &[Sysnr] = &[
     Sysnr::landlock_create_ruleset,
     Sysnr::landlock_add_rule,
     Sysnr::landlock_restrict_self,
-];
-
-/// Syscalls rejected with `EPERM` (in BPF when seccomp is enabled, and in
-/// `handle.rs` when seccomp is disabled) to prevent host mount, namespace,
-/// or file-handle escapes outside the virtual filesystem.
-pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] = &[
-    Sysnr::mount,
-    Sysnr::umount2,
+    // Modern fd-based mount API: returning ENOSYS makes util-linux mount(8)
+    // fall back cleanly to mount(2), which Mirage virtualizes.
     Sysnr::open_tree,
     Sysnr::open_tree_attr,
     Sysnr::move_mount,
@@ -134,6 +129,12 @@ pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] = &[
     Sysnr::mount_setattr,
     Sysnr::statmount,
     Sysnr::listmount,
+];
+
+/// Syscalls rejected with `EPERM` (in BPF when seccomp is enabled, and in
+/// `handle.rs` when seccomp is disabled) to prevent host namespace or
+/// file-handle escapes outside the virtual filesystem.
+pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] = &[
     Sysnr::chroot,
     Sysnr::pivot_root,
     Sysnr::setns,
@@ -249,6 +250,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::lchown,            // file ownership change without following symlinks
     Sysnr::mkdir,             // directory creation
     Sysnr::mkdirat,           // directory creation (dirfd variant)
+    Sysnr::mount,             // virtual mount / host passthrough
+    Sysnr::umount2,           // virtual unmount / host passthrough
     Sysnr::newfstatat,        // stat (dirfd variant)
     Sysnr::open,              // file open (path rewrite)
     Sysnr::openat,            // file open (dirfd variant, path rewrite)
@@ -365,6 +368,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::setresuid,         // user identity modification (virtualization)
     Sysnr::setresgid,         // group identity modification (virtualization)
     Sysnr::mkdirat,           // directory creation (dirfd variant)
+    Sysnr::mount,             // virtual mount / host passthrough
+    Sysnr::umount2,           // virtual unmount / host passthrough
     Sysnr::openat,            // file open (path rewrite)
     Sysnr::openat2,           // file open with resolve flags (path rewrite)
     Sysnr::readlinkat,        // read symlink target (dirfd variant)
@@ -802,9 +807,9 @@ mod tests {
         // so the BPF program routes them to TRACE, not ERRNO.
         assert_eq!(simulate(setuid.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(setgid.id() as u32), SECCOMP_RET_TRACE);
-        // mount/umount2 are rejected at BPF level with EPERM.
-        assert_eq!(simulate(mount.id() as u32), SECCOMP_RET_ERRNO | EPERM);
-        assert_eq!(simulate(umount2.id() as u32), SECCOMP_RET_ERRNO | EPERM);
+        // mount/umount2 are handled via ptrace (virtual mount stack / host passthrough).
+        assert_eq!(simulate(mount.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(umount2.id() as u32), SECCOMP_RET_TRACE);
     }
 
     #[test]
@@ -883,9 +888,9 @@ mod tests {
         use crate::registry::generated::Sysnr::*;
         const ENOSYS_VAL: u32 = 38;
 
-        // 1. mount/umount2 must not be duplicated in SECCOMP_TRACE_SYSCALLS.
-        assert!(!SECCOMP_TRACE_SYSCALLS.contains(&mount));
-        assert!(!SECCOMP_TRACE_SYSCALLS.contains(&umount2));
+        // 1. mount/umount2 are traced, not blocked in BPF.
+        assert!(SECCOMP_TRACE_SYSCALLS.contains(&mount));
+        assert!(SECCOMP_TRACE_SYSCALLS.contains(&umount2));
 
         // 2. Non-native AUDIT_ARCH must fail closed with ENOSYS (not ALLOW).
         assert_eq!(
@@ -901,22 +906,12 @@ mod tests {
             "x32 ABI syscall must return SECCOMP_RET_ERRNO | ENOSYS"
         );
 
-        // 3. Bypass syscalls blocked in BPF.
+        // 3. Bypass / fd-mount syscalls blocked in BPF.
         for nr in [
             io_uring_setup,
             landlock_create_ruleset,
             landlock_add_rule,
             landlock_restrict_self,
-        ] {
-            assert_eq!(
-                simulate(nr.id() as u32),
-                SECCOMP_RET_ERRNO | ENOSYS_VAL,
-                "expected {nr} to return ENOSYS"
-            );
-        }
-        for nr in [
-            mount,
-            umount2,
             open_tree,
             open_tree_attr,
             move_mount,
@@ -927,11 +922,14 @@ mod tests {
             mount_setattr,
             statmount,
             listmount,
-            chroot,
-            pivot_root,
-            setns,
-            open_by_handle_at,
         ] {
+            assert_eq!(
+                simulate(nr.id() as u32),
+                SECCOMP_RET_ERRNO | ENOSYS_VAL,
+                "expected {nr} to return ENOSYS"
+            );
+        }
+        for nr in [chroot, pivot_root, setns, open_by_handle_at] {
             assert_eq!(
                 simulate(nr.id() as u32),
                 SECCOMP_RET_ERRNO | EPERM,
