@@ -136,8 +136,13 @@ pub struct Args {
     #[arg(short, long = "env", value_name = "KEY[=VALUE]")]
     env_vars: Vec<OsString>,
 
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "console")]
     quiet: bool,
+
+    /// Allocate a virtual console PTY, bind-mount it onto `/dev/console` and
+    /// `/dev/tty1`, and bridge host stdin/stdout/`SIGWINCH` in raw terminal mode.
+    #[arg(long, conflicts_with = "quiet")]
+    console: bool,
 
     /// Disable seccomp-bpf syscall filtering (intercept all syscalls via ptrace
     /// stops)
@@ -239,8 +244,30 @@ where
     } else {
         app_args.init || app_args.rootfs.is_some()
     };
-    let exit_status = Bootstrap::run(BootstrapOptions {
-        mounts: app_args.mount,
+    let mut mounts = app_args.mount;
+    let (console_pty, console_relay, stdin_fd, stdout_fd, stderr_fd) = if app_args.console {
+        use std::os::fd::IntoRawFd;
+        let pty = crate::tracer::console::ConsolePty::open()
+            .context("failed to open virtual console PTY")?;
+        mounts.extend(pty.mounts());
+        let slave_fd = pty
+            .dup_slave_fd()
+            .context("failed to duplicate console PTY slave fd")?
+            .into_raw_fd();
+        let relay = crate::tracer::console::ConsoleRelay::start(&pty)
+            .context("failed to start virtual console relay")?;
+        (
+            Some(pty),
+            Some(relay),
+            Some(slave_fd),
+            Some(slave_fd),
+            Some(slave_fd),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
+    let exit_status = Bootstrap::start(BootstrapOptions {
+        mounts,
         rootfs: app_args.rootfs,
         work_dir: app_args.work_dir,
         mkdir: app_args.mkdir,
@@ -253,10 +280,20 @@ where
         stderr,
         seccomp: !app_args.no_seccomp,
         init_mode,
+        console_ctty: app_args.console,
         identity,
+        stdin_fd,
+        stdout_fd,
+        stderr_fd,
         ..BootstrapOptions::default()
     })
-    .context("error running command tracer")?;
+    .context("error running command tracer")?
+    .wait()
+    .context("error waiting for command tracer")?;
+    if let Some(relay) = console_relay {
+        relay.stop();
+    }
+    drop(console_pty);
 
     // Reduce the guest's exit status to a u8 for our own termination. Normal
     // exit → its code; signal death → shell convention `128 + signal`.

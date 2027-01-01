@@ -67,6 +67,7 @@ impl Filesystem for IdentityFilesystem {
         let fstype_override = match self.mount_point().as_os_str().as_encoded_bytes() {
             b"/sys" => Some("sysfs"),
             b"/dev" => Some("devtmpfs"),
+            b"/dev/pts" => Some("devpts"),
             _ => None,
         };
         Box::new(super::BindFilesystem::with_resolved(

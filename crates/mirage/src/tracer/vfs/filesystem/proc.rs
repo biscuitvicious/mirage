@@ -514,6 +514,13 @@ fn describe_fs(fs: &dyn Filesystem) -> Option<MountTableRow> {
                     "ro,nosuid,relatime"
                 }
             }
+            "devpts" => {
+                if is_rw {
+                    "rw,nosuid,noexec,relatime"
+                } else {
+                    "ro,nosuid,noexec,relatime"
+                }
+            }
             _ => {
                 if is_rw {
                     "rw,nosuid,nodev,relatime"
@@ -569,6 +576,15 @@ fn describe_fs(fs: &dyn Filesystem) -> Option<MountTableRow> {
                         "rw,nosuid,relatime"
                     } else {
                         "ro,nosuid,relatime"
+                    },
+                ),
+                b"/dev/pts" => (
+                    "devpts".to_string(),
+                    "devpts",
+                    if is_rw {
+                        "rw,nosuid,noexec,relatime"
+                    } else {
+                        "ro,nosuid,noexec,relatime"
                     },
                 ),
                 _ => (

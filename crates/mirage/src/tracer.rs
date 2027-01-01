@@ -1,6 +1,7 @@
 use linux::signal::Signal;
 
 pub mod bootstrap;
+pub mod console;
 pub mod guest;
 pub mod handle;
 pub mod hypervisor;

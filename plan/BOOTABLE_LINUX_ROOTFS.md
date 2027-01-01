@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Action)** — [Virtual Console / PTY Bridge, `devpts` Mount & Library PTY API](#step-1-action--virtual-console--pty-bridge-devpts-mount--library-pty-api)
+- [x] **Step 1 (Action)** — [Virtual Console / PTY Bridge, `devpts` Mount & Library PTY API](#step-1-action--virtual-console--pty-bridge-devpts-mount--library-pty-api)
 - [ ] **Step 2 (Action)** — [`reboot(2)` Interception, Clean Shutdown & PID 1 Signal Immunity](#step-2-action--reboot2-interception-clean-shutdown--pid-1-signal-immunity)
 - [ ] **Step 3 (Action)** — [`statfs`/`fstatfs` `f_type` Synthesis & Minimal Container `/dev` Layout](#step-3-action--statfsfstatfs-f_type-synthesis--minimal-container-dev-layout)
 - [ ] **Step 4 (Experiment)** — [Boot Real Alpine Linux (OpenRC + BusyBox `/sbin/init`) into Root Login Shell](#step-4-experiment--boot-real-alpine-linux-openrc--busybox-sbininit-into-root-login-shell)

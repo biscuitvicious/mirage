@@ -1778,6 +1778,17 @@ fn test_clone_at_all_backends_and_fstype_override() {
     let dev_cloned = dev_fs.clone_at(PathBuf::from("/altdev"));
     assert_eq!(dev_cloned.fstype_override(), Some("devtmpfs"));
 
+    let pts_fs = VFS::make_special_host_mount(
+        PathBuf::from("/dev/pts"),
+        "/dev/pts",
+        "devpts",
+        AccessMode::ReadWrite,
+        host_cwd,
+    )
+    .unwrap();
+    let pts_cloned = pts_fs.clone_at(PathBuf::from("/altpts"));
+    assert_eq!(pts_cloned.fstype_override(), Some("devpts"));
+
     // Scratch / ramfs keeps override and shared TempDir backing.
     let ram_fs = VFS::make_tmpfs_mount(
         PathBuf::from("/ram"),
@@ -1867,6 +1878,8 @@ fn test_clone_at_all_backends_and_fstype_override() {
     vfs.push_prepared_mount(ram_cloned);
     vfs.push_prepared_mount(sys_cloned);
     vfs.push_prepared_mount(dev_cloned);
+    vfs.push_prepared_mount(pts_fs);
+    vfs.push_prepared_mount(pts_cloned);
     vfs.push_prepared_mount(proc_fs);
     let mounts = String::from_utf8(
         vfs.resolve_virtual_open_content(
@@ -1879,6 +1892,8 @@ fn test_clone_at_all_backends_and_fstype_override() {
     assert!(mounts.contains(" /ram2 ramfs "), "{mounts}");
     assert!(mounts.contains(" /altsys sysfs "), "{mounts}");
     assert!(mounts.contains(" /altdev devtmpfs "), "{mounts}");
+    assert!(mounts.contains(" /dev/pts devpts "), "{mounts}");
+    assert!(mounts.contains(" /altpts devpts "), "{mounts}");
 }
 
 #[test]

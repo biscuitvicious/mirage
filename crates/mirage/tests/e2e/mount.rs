@@ -462,6 +462,7 @@ fn test_mount_proc_sysfs_devtmpfs_and_overlay(#[case] gauntlet: Gauntlet) -> Res
     let altproc = base.join("altproc");
     let altsys = base.join("altsys");
     let altdev = base.join("altdev");
+    let altpts = base.join("altpts");
     let lo_top = base.join("lo_top");
     let lo_bot = base.join("lo_bot");
     let up = base.join("up");
@@ -470,7 +471,7 @@ fn test_mount_proc_sysfs_devtmpfs_and_overlay(#[case] gauntlet: Gauntlet) -> Res
     let ovl_ro = base.join("ovl_ro");
     let ro_up = base.join("ro_up");
     for d in [
-        &altproc, &altsys, &altdev, &lo_top, &lo_bot, &up, &wk, &ovl, &ovl_ro, &ro_up,
+        &altproc, &altsys, &altdev, &altpts, &lo_top, &lo_bot, &up, &wk, &ovl, &ovl_ro, &ro_up,
     ] {
         std::fs::create_dir_all(d)?;
     }
@@ -491,6 +492,7 @@ fn test_mount_proc_sysfs_devtmpfs_and_overlay(#[case] gauntlet: Gauntlet) -> Res
         let altproc = format!("{base}/altproc");
         let altsys = format!("{base}/altsys");
         let altdev = format!("{base}/altdev");
+        let altpts = format!("{base}/altpts");
         let lo_top = format!("{base}/lo_top");
         let lo_bot = format!("{base}/lo_bot");
         let up = format!("{base}/up");
@@ -526,6 +528,11 @@ fn test_mount_proc_sysfs_devtmpfs_and_overlay(#[case] gauntlet: Gauntlet) -> Res
             raw_mount(Some("devtmpfs"), &altdev, Some("devtmpfs"), 0, None),
             Ok(()),
         );
+        p.expect_eq(
+            "mount devpts",
+            raw_mount(Some("devpts"), &altpts, Some("devpts"), 0, None),
+            Ok(()),
+        );
         p.check(
             "altdev/null exists",
             Path::new(&format!("{altdev}/null")).exists(),
@@ -533,10 +540,11 @@ fn test_mount_proc_sysfs_devtmpfs_and_overlay(#[case] gauntlet: Gauntlet) -> Res
         );
         let mounts_txt = std::fs::read_to_string(format!("{altproc}/mounts")).unwrap();
         p.check(
-            "altproc/mounts lists altproc, altsys, altdev",
+            "altproc/mounts lists altproc, altsys, altdev, altpts",
             mounts_txt.contains(&format!(" {altproc} proc "))
                 && mounts_txt.contains(&format!(" {altsys} sysfs "))
-                && mounts_txt.contains(&format!(" {altdev} devtmpfs ")),
+                && mounts_txt.contains(&format!(" {altdev} devtmpfs "))
+                && mounts_txt.contains(&format!(" {altpts} devpts ")),
             mounts_txt,
         );
 

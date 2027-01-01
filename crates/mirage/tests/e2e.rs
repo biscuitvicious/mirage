@@ -11,6 +11,8 @@ define_alpine_test_template!();
 mod bench;
 #[path = "e2e/bootstrap.rs"]
 mod bootstrap;
+#[path = "e2e/console.rs"]
+mod console;
 #[path = "e2e/fds_and_ipc.rs"]
 mod fds_and_ipc;
 #[path = "e2e/fs_metadata.rs"]

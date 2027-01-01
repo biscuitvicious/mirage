@@ -138,6 +138,10 @@ pub struct BootstrapInit {
     pub stderr: Stdio,
     pub seccomp: bool,
     pub init_mode: bool,
+    /// When `true`, detach from any host controlling terminal (`setsid`) and
+    /// bind fd 0 as the guest session's controlling TTY (`TIOCSCTTY`) before
+    /// installing seccomp and exec'ing the guest.
+    pub console_ctty: bool,
     pub identity: IdentityConfig,
     /// Optional FD overrides applied in the child via posix_spawn file actions.
     pub stdin_fd: Option<RawFd>,
@@ -162,6 +166,7 @@ pub struct BootstrapForkChild {
     pub envp: Vec<CString>,
     pub seccomp: bool,
     pub init_mode: bool,
+    pub console_ctty: bool,
 }
 
 #[derive(Debug)]
@@ -231,6 +236,10 @@ pub struct BootstrapOptions {
     pub stderr: Stdio,
     pub seccomp: bool,
     pub init_mode: bool,
+    /// When `true`, the trampoline calls `setsid()` and
+    /// `ioctl(STDIN_FILENO, TIOCSCTTY, 0)` before seccomp/execve so `/dev/tty`
+    /// and job control bind to the guest console PTY instead of the host TTY.
+    pub console_ctty: bool,
     pub identity: IdentityConfig,
     pub host_env: HashMap<OsString, OsString>,
     /// Override stdio FDs in the spawned child (via posix_spawn file actions).
@@ -265,6 +274,7 @@ impl Default for BootstrapOptions {
             stderr: Stdio::Inherit,
             seccomp: true,
             init_mode: false,
+            console_ctty: false,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
             stdout_fd: None,
@@ -319,6 +329,7 @@ pub struct Mirage {
     stdin_fd: Option<RawFd>,
     stdout_fd: Option<RawFd>,
     stderr_fd: Option<RawFd>,
+    console_slave: Option<Arc<OwnedFd>>,
 }
 
 impl Mirage {
@@ -340,6 +351,7 @@ impl Mirage {
             stdin_fd: None,
             stdout_fd: None,
             stderr_fd: None,
+            console_slave: None,
             inherit_fds: Vec::new(),
         }
     }
@@ -473,6 +485,19 @@ impl Mirage {
     pub fn stderr_fd(mut self, fd: RawFd) -> Self {
         self.stderr_fd = Some(fd);
         self
+    }
+
+    /// Attach a [`ConsolePty`](crate::ConsolePty) to the guest: bind-mounts the
+    /// PTY slave onto `/dev/console` and `/dev/tty1` and wires unset
+    /// `stdin`/`stdout`/`stderr` streams to a duplicated copy of the slave FD
+    /// when launched (safe to clone or drop without leaking FDs).
+    pub fn console_pty(mut self, pty: &super::console::ConsolePty) -> Result<Self> {
+        self.mounts.extend(pty.mounts());
+        self.console_slave = Some(Arc::new(
+            pty.dup_slave_fd()
+                .context("failed to duplicate console PTY slave fd")?,
+        ));
+        Ok(self)
     }
 
     /// Pass an already-open fd into the guest's inherited fd table for this
@@ -725,6 +750,24 @@ impl Mirage {
     fn into_options(self, cmd: OsString, args: Vec<OsString>) -> BootstrapOptions {
         let clear_env = self.clear_env.unwrap_or(self.rootfs.is_some());
         let init_mode = self.init_mode.unwrap_or(self.rootfs.is_some());
+        let (mut stdin_fd, mut stdout_fd, mut stderr_fd) =
+            (self.stdin_fd, self.stdout_fd, self.stderr_fd);
+        if let Some(slave) = &self.console_slave
+            && (stdin_fd.is_none() || stdout_fd.is_none() || stderr_fd.is_none())
+        {
+            let dup = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup >= 0 {
+                if stdin_fd.is_none() {
+                    stdin_fd = Some(dup);
+                }
+                if stdout_fd.is_none() {
+                    stdout_fd = Some(dup);
+                }
+                if stderr_fd.is_none() {
+                    stderr_fd = Some(dup);
+                }
+            }
+        }
         BootstrapOptions {
             mounts: self.mounts,
             rootfs: self.rootfs,
@@ -739,10 +782,11 @@ impl Mirage {
             stderr: self.stderr,
             seccomp: self.seccomp,
             init_mode,
+            console_ctty: self.console_slave.is_some(),
             identity: self.identity,
-            stdin_fd: self.stdin_fd,
-            stdout_fd: self.stdout_fd,
-            stderr_fd: self.stderr_fd,
+            stdin_fd,
+            stdout_fd,
+            stderr_fd,
             inherit_fds: self.inherit_fds,
             ..BootstrapOptions::default()
         }
@@ -1350,6 +1394,7 @@ impl Bootstrap {
             stderr,
             seccomp,
             init_mode,
+            console_ctty,
             identity,
             stdin_fd,
             stdout_fd,
@@ -1405,6 +1450,7 @@ impl Bootstrap {
             identity,
             seccomp,
             init_mode,
+            console_ctty,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -1625,6 +1671,7 @@ fn serialize_trampoline_payload(
     sync_pipe_read: libc::c_int,
     seccomp: bool,
     init_mode: bool,
+    console_ctty: bool,
     host_workdir: &Path,
     host_cmd: &OsStr,
     argv: &[OsString],
@@ -1635,6 +1682,7 @@ fn serialize_trampoline_payload(
     buf.extend_from_slice(&sync_pipe_read.to_le_bytes());
     buf.push(seccomp as u8);
     buf.push(init_mode as u8);
+    buf.push(console_ctty as u8);
 
     let workdir_bytes = host_workdir.as_os_str().as_bytes();
     buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
@@ -1682,6 +1730,7 @@ struct TrampolinePayload {
     envp: Vec<CString>,
     seccomp: bool,
     init_mode: bool,
+    console_ctty: bool,
 }
 
 impl TrampolinePayload {
@@ -1733,6 +1782,7 @@ impl TrampolinePayload {
         let sync_pipe_read = read_i32(&mut cursor)?;
         let seccomp = read_u8(&mut cursor)? != 0;
         let init_mode = read_u8(&mut cursor)? != 0;
+        let console_ctty = read_u8(&mut cursor)? != 0;
 
         let workdir_len = read_u32(&mut cursor)? as usize;
         if cursor + workdir_len > data.len() {
@@ -1781,6 +1831,7 @@ impl TrampolinePayload {
             envp,
             seccomp,
             init_mode,
+            console_ctty,
         })
     }
 }
@@ -1820,6 +1871,7 @@ pub fn check_trampoline() -> bool {
                 envp: payload.envp,
                 seccomp: payload.seccomp,
                 init_mode: payload.init_mode,
+                console_ctty: payload.console_ctty,
             };
             let _ = fork_child.dispatch();
         }
@@ -2103,6 +2155,7 @@ impl BootstrapInit {
 
         let seccomp = self.seccomp;
         let init_mode = self.init_mode;
+        let console_ctty = self.console_ctty;
         info!(
             "Seccomp: {}, Init mode: {}",
             if seccomp { "enabled" } else { "disabled" },
@@ -2129,6 +2182,7 @@ impl BootstrapInit {
                 sync_pipe_read.as_raw_fd(),
                 seccomp,
                 init_mode,
+                console_ctty,
                 &self.host_workdir,
                 &self.host_cmd,
                 &self.argv,
@@ -2476,6 +2530,7 @@ impl Bootstrap {
             identity,
             seccomp,
             init_mode,
+            console_ctty: false,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -2514,6 +2569,10 @@ impl BootstrapForkChild {
 
             if self.init_mode {
                 enable_child_subreaper();
+            }
+
+            if self.console_ctty {
+                attach_console_ctty();
             }
 
             if self.seccomp {
@@ -2561,6 +2620,18 @@ pub(crate) fn enable_child_subreaper() {
             errno = ?Errno::last(),
             "PR_SET_CHILD_SUBREAPER failed; orphan reparenting may be unavailable"
         );
+    }
+}
+
+/// Detaches the guest from any host controlling terminal and binds the console
+/// PTY slave on fd 0 as the guest session's controlling TTY so `/dev/tty` and
+/// job control target the virtual console instead of the host terminal.
+pub(crate) fn attach_console_ctty() {
+    // SAFETY: `setsid` and `ioctl(STDIN_FILENO, TIOCSCTTY, 0)` only affect the
+    // newly spawned child session before seccomp/execve.
+    unsafe {
+        let _ = libc::setsid();
+        let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0 as libc::c_int);
     }
 }
 

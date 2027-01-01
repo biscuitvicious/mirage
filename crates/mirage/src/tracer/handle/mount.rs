@@ -499,7 +499,7 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             debug!(target = ?target_guest, "Mounted virtual proc");
             super::suppress(thread, syscall, Ok(0))
         }
-        b"sysfs" | b"devtmpfs" => {
+        b"sysfs" | b"devtmpfs" | b"devpts" => {
             let opts = match parse_tmpfs_options(data) {
                 Ok(o) => o,
                 Err(e) => return super::suppress(thread, syscall, Err(e)),
@@ -509,10 +509,11 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             } else {
                 AccessMode::ReadWrite
             };
-            let (canonical, fstype_name) = if fstype_bytes.as_slice() == b"sysfs" {
-                ("/sys", "sysfs")
-            } else {
-                ("/dev", "devtmpfs")
+            let (canonical, fstype_name) = match fstype_bytes.as_slice() {
+                b"sysfs" => ("/sys", "sysfs"),
+                b"devtmpfs" => ("/dev", "devtmpfs"),
+                b"devpts" => ("/dev/pts", "devpts"),
+                _ => unreachable!(),
             };
             let fs = match VFS::make_special_host_mount(
                 target_guest.clone(),
