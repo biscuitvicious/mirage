@@ -7,7 +7,7 @@
 - [x] **Step 3 (Action)** — [`statfs`/`fstatfs` `f_type` Synthesis & Minimal Container `/dev` Layout](#step-3-action--statfsfstatfs-f_type-synthesis--minimal-container-dev-layout)
 - [x] **Step 4 (Experiment)** — [Boot Real Alpine Linux (OpenRC + BusyBox `/sbin/init`) into Root Login Shell](#step-4-experiment--boot-real-alpine-linux-openrc--busybox-sbininit-into-root-login-shell)
 - [x] **Step 5 (Action)** — [Alpine/OpenRC Boot Hardening & Automated PTY Boot E2E Suite](#step-5-action--alpineopenrc-boot-hardening--automated-pty-boot-e2e-suite)
-- [ ] **Step 6 (Experiment)** — [Empirical `systemd` Boot Probe Across Ubuntu/Debian, Fedora & Arch Rootfs](#step-6-experiment--empirical-systemd-boot-probe-across-ubuntudebian-fedora--arch-rootfs)
+- [x] **Step 6 (Experiment)** — [Empirical `systemd` Boot Probe Across Ubuntu/Debian, Fedora & Arch Rootfs](#step-6-experiment--empirical-systemd-boot-probe-across-ubuntudebian-fedora--arch-rootfs)
 - [ ] **Step 7 (Action)** — [`systemd` & glibc-Distro Primitives (`cgroup2` VFS, `chroot(2)`, `SCM_CREDENTIALS`, PAM/Audit)](#step-7-action--systemd--glibc-distro-primitives-cgroup2-vfs-chroot2-scm_credentials-pamaudit)
 - [ ] **Step 8 (Action)** — [Multi-Distro Boot Verification, Docs & Plan Archive](#step-8-action--multi-distro-boot-verification-docs--plan-archive)
 
@@ -128,18 +128,42 @@ Scoped strictly from Step 4's empirical findings:
   - Variant C: One representative rootfs each from Debian/Ubuntu, Fedora, and Arch (plus a minimal `runit` or `s6` rootfs as a control).
 - **Probe:** Run each rootfs inside a scratch probe script (gated/local, never committed as heavy fixtures) using `--console` + `--rootfs` + `--uid 0`; catalog every fatal/blocking syscall, errno, and log message per distro, and rewrite Step 7 to promote only the empirically required primitives (deferring or dropping speculative ones).
 
-## Step 7 (Action) — `systemd` & glibc-Distro Primitives (`cgroup2` VFS, `chroot(2)`, `SCM_CREDENTIALS`, PAM/Audit)
+### Step 6 Empirical Findings (Ubuntu Noble, Fedora 43, Arch Linux & Void Control)
 
-*(Exact scope confirmed/pruned by Step 6's empirical results before editing production code.)*
+All images were pulled sequentially from `images.linuxcontainers.org` (`amd64;default`, deleted immediately after summarizing to stay within the ~4 GiB free disk budget) and booted with `target/debug/mirage` (built at `6fa3237`) using `--rootfs <dir> --uid 0 --hostname <distro> --console -e container=lxc -- /sbin/init --log-level=debug --log-target=console systemd.unit=multi-user.target` (both seccomp-on and `--no-seccomp`).
 
-Likely deliverables:
-- **Pure virtual `cgroup2` filesystem** (`Mount::Cgroup2`, `handle/mount.rs`, `vfs/filesystem/cgroup2.rs`, `proc.rs`):
-  - Synthesize `/sys/fs/cgroup` hierarchy (`cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`, `cgroup.events`, `cgroup.type`, `CGROUP2_SUPER_MAGIC`) and matching `/proc/<pid>/cgroup` lines so `systemd` tracks unit membership cleanly without touching host cgroups.
-- **Virtual `chroot(2)`** (`seccomp.rs`, `process_env.rs`, `vfs/resolve.rs`, `handle/chdir.rs`):
-  - Replace `EPERM` with a `CAP_SYS_ADMIN`-gated `FsState.root: PathBuf` (leaving `cwd` unchanged per POSIX/Linux), updating path resolution and `/proc/<pid>/root` readlinks — unlocks OpenSSH privsep (`chroot("/var/empty")`), `dpkg`/`rpm` scriptlets, and `systemd` `RootDirectory=`.
-- **`SCM_CREDENTIALS` translation** (`handle/socket.rs`):
-  - Translate `ucred.{pid, uid, gid}` on `sendmsg`/`recvmsg`/`recvmmsg` ancillary data (`SOL_SOCKET`, `SCM_CREDENTIALS`) via `PidMap` and virtual identity (mapping out-of-tree sender PIDs to `0`), complementing existing `SO_PEERCRED`.
-- **PAM / `login` / `systemd-journald` blockers** surfaced by Step 6 (e.g., `NETLINK_AUDIT` / `CAP_AUDIT_WRITE`, `kmsg` or `/dev/log`, `epoll`/`timerfd`/`signalfd` edge cases).
+| Distro | Init / `machine-id` | Seccomp On | Seccomp Off | First Fatal Blocker(s) |
+|--------|---------------------|------------|-------------|------------------------|
+| **Ubuntu Noble** | `../lib/systemd/systemd` (`uninitialized`) | `rc=255` (`0.58s`) | `rc=255` (`0.66s`) | `mount(devtmpfs\|tmpfs, /dev\|/dev/shm\|/run\|/run/lock) -> ENOTDIR` (`4x`), `mount(cgroup, /sys/fs/cgroup/systemd) -> ENOENT` |
+| **Fedora 43** | `../lib/systemd/systemd` (`uninitialized`) | `rc=255` (`0.53s`) | `rc=255` (`0.57s`) | `mount(devtmpfs\|tmpfs, /dev\|/dev/shm\|/run) -> ENOTDIR` (`3x`) |
+| **Arch Linux** | `../lib/systemd/systemd` (`uninitialized`) | `rc=255` (`0.14s`) | `rc=255` (`0.09s`) | `Failed to determine whether /proc is a mount point: Protocol driver not attached` (`EUNATCH`), plus `mount(devtmpfs\|tmpfs, /dev\|/dev/shm\|/run) -> ENOTDIR` (`3x`) |
+| **Void Linux** *(control)* | `runit-init` (missing) | **`login:` + root shell** (`11.78s`) | *(not needed)* | **Booted cleanly!** `runit`, `runsvdir`, `agetty-console`, `cronie`, `socklog`, `udevd`, `login`, `-sh` all ran; `poweroff` hit `EACCES` creating `/run/runit/stopit` |
+
+**Exact blockers & observations cataloged:**
+1. **Blocker #1 (ALL 3 `systemd` distros — immediate fatal stop in `handle/mount.rs`):**
+   `resolved_exists_and_is_dir` in `crates/mirage/src/tracer/handle/mount.rs` calls `hp.symlink_metadata().map(|m| m.is_dir())`. `systemd` opens an `O_PATH` dirfd and passes `"/proc/self/fd/N"` to `mount(2)` to avoid TOCTOU races; because `/proc/self/fd/N` is a terminal magic link in `VFS::resolve`, `symlink_metadata()` sees a symlink (not a directory) and returns **`ENOTDIR`** on `/dev`, `/dev/shm`, `/run`, and `/run/lock`, aborting PID 1 with `[!!!!!!] Failed to mount API filesystems.` before reaching `journald`, `chroot`, or services.
+2. **Blocker #2 (Arch Linux newer `systemd`):**
+   `Failed to determine whether /proc is a mount point: Protocol driver not attached` (`EUNATCH`) when probing virtual `/proc` (via `name_to_handle_at()` / `statx` mount-ID checks).
+3. **Blocker #3 (Ubuntu Noble `systemd`):**
+   `mount("cgroup", "/sys/fs/cgroup/systemd", ...)` returned `ENOENT` (needs virtual `cgroup2` / `/sys/fs/cgroup` hierarchy).
+4. **Confirmed working / non-fatal:**
+   - All 3 `systemd` distros called `fsopen -> ENOSYS` (`1x–2x` in seccomp-off) and fell back cleanly to `mount(2)` as designed.
+   - `statfs("/sys/fs/selinux")` and `statfs("/selinux")` → `ENOENT` (harmless).
+   - `Void Linux` (`runit` + glibc) booted directly to `login:` and root shell with zero code changes! Non-fatal `mount(securityfs|efivarfs|cgroup2) -> ENODEV`; `dhclient` `RTNETLINK`/`LPF` `EPERM` expected without host net caps. One minor Void issue: `poweroff` hit `EACCES` on `/run/runit/stopit`.
+5. **Not yet reached on `systemd` (defer until Blockers #1–#3 are fixed and re-probed!):**
+   `chroot(2)`, `SCM_CREDENTIALS`, `NETLINK_AUDIT` / PAM, and `systemd-journald` were never executed because `systemd` aborted during API filesystem mounting.
+
+## Step 7 (Action) — `systemd` & glibc-Distro Primitives (Empirically Prioritized)
+
+Strictly ordered from Step 6's findings (re-probe Ubuntu Noble, Fedora 43, and Arch Linux right after items 1–3 before implementing speculative follow-ups):
+1. **Fix `mount(2)` `/proc/<me>/fd/<n>` magic-link targets** (`crates/mirage/src/tracer/handle/mount.rs`):
+   - Expand `/proc/<me>/fd/<n>` target paths via `FdTable::fd_paths` in `mount_entry` (and follow symlink targets safely in `resolved_exists_and_is_dir` when inspecting magic links), eliminating the `ENOTDIR` abort on `/dev`, `/dev/shm`, `/run`, and `/run/lock` across Ubuntu, Fedora, and Arch.
+2. **Fix virtual `/proc` mount-point detection for newer `systemd`** (`crates/mirage/src/tracer/handle/path.rs`, `handle/stat.rs`):
+   - Inspect why Arch Linux reported `EUNATCH` ("Protocol driver not attached") on `/proc` (`name_to_handle_at` / `statx` on `Mount::Proc`); return `EOPNOTSUPP` (matching Linux virtual filesystems) or synthesize accurate virtual mount-point identity so `path_is_mount_point("/proc")` succeeds cleanly.
+3. **Pure virtual `cgroup2` filesystem** (`Mount::Cgroup2`, `handle/mount.rs`, `vfs/filesystem/cgroup2.rs`, `proc.rs`):
+   - Synthesize `/sys/fs/cgroup` hierarchy (`cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`, `cgroup.events`, `cgroup.type`, `CGROUP2_SUPER_MAGIC`) and matching `/proc/<pid>/cgroup` lines so `systemd` (and OpenRC `cgroups`) mount `/sys/fs/cgroup` cleanly without touching host cgroups.
+4. **Re-probe Ubuntu Noble, Fedora 43, Arch Linux (and Void `runit` `stopit` `EACCES`)**:
+   - Promote only the **second-wave** blockers empirically revealed after `systemd` passes API filesystem mounting (likely `chroot(2)`, `SCM_CREDENTIALS`, `/dev/kmsg`, `mqueue`, or PAM/`NETLINK_AUDIT`).
 
 ## Step 8 (Action) — Multi-Distro Boot Verification, Docs & Plan Archive
 
