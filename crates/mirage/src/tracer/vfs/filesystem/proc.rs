@@ -87,16 +87,29 @@ enum ProcNode<'a> {
         pid: &'a [u8],
         tid: Option<&'a [u8]>,
     },
+    LoginUidFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
     CmdlineFile {
         pid: &'a [u8],
         tid: Option<&'a [u8]>,
+    },
+    CgroupFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
+    FdInfoFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+        fd: &'a [u8],
     },
     TaskDir {
         pid: &'a [u8],
     },
     UtsHostname,
     UtsDomainname,
-    ProcFdPassthrough,
+    WritableHostPassthrough,
     HostPassthrough,
 }
 
@@ -140,6 +153,17 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
         [b"self", b"mountinfo"] | [b"thread-self", b"mountinfo"] => {
             ProcNode::MountInfoFile { pid: b"self" }
         }
+        [b"self", b"cgroup"] | [b"thread-self", b"cgroup"] => ProcNode::CgroupFile {
+            pid: b"self",
+            tid: None,
+        },
+        [pid, b"cgroup"] if is_ascii_digits(pid) => ProcNode::CgroupFile { pid, tid: None },
+        [pid, b"task", tid, b"cgroup"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::CgroupFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
         [pid, b"mounts"] if is_ascii_digits(pid) => ProcNode::MountsFile { pid },
         [pid, b"task", tid, b"mounts"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
             ProcNode::MountsFile { pid }
@@ -169,6 +193,13 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
                 tid: Some(tid),
             }
         }
+        [pid, b"loginuid"] if is_ascii_digits(pid) => ProcNode::LoginUidFile { pid, tid: None },
+        [pid, b"task", tid, b"loginuid"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::LoginUidFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
         [pid, b"cmdline"] if is_ascii_digits(pid) => ProcNode::CmdlineFile { pid, tid: None },
         [pid, b"task", tid, b"cmdline"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
             ProcNode::CmdlineFile {
@@ -178,12 +209,28 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
         }
         [pid, b"task"] if is_ascii_digits(pid) => ProcNode::TaskDir { pid },
         [pid, b"fd", fd] if is_ascii_digits(pid) && is_ascii_digits(fd) => {
-            ProcNode::ProcFdPassthrough
+            ProcNode::WritableHostPassthrough
         }
+        [pid, b"oom_score_adj"] if is_ascii_digits(pid) => ProcNode::WritableHostPassthrough,
         [pid, b"task", tid, b"fd", fd]
             if is_ascii_digits(pid) && is_ascii_digits(tid) && is_ascii_digits(fd) =>
         {
-            ProcNode::ProcFdPassthrough
+            ProcNode::WritableHostPassthrough
+        }
+        [pid, b"fdinfo", fd] if is_ascii_digits(pid) && is_ascii_digits(fd) => {
+            ProcNode::FdInfoFile { pid, tid: None, fd }
+        }
+        [pid, b"task", tid, b"fdinfo", fd]
+            if is_ascii_digits(pid) && is_ascii_digits(tid) && is_ascii_digits(fd) =>
+        {
+            ProcNode::FdInfoFile {
+                pid,
+                tid: Some(tid),
+                fd,
+            }
+        }
+        [pid, b"task", tid, b"oom_score_adj"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::WritableHostPassthrough
         }
         _ => ProcNode::HostPassthrough,
     }
@@ -215,23 +262,26 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
         | ProcNode::MountInfoFile { .. }
         | ProcNode::StatusFile { .. }
         | ProcNode::StatFile { .. }
-        | ProcNode::CmdlineFile { .. } => Some(VirtualEntry {
+        | ProcNode::CmdlineFile { .. }
+        | ProcNode::CgroupFile { .. }
+        | ProcNode::FdInfoFile { .. } => Some(VirtualEntry {
             kind: VirtualKind::File,
             mode: 0o100444,
             writable: false,
             size: Some(0),
             ino: None,
         }),
-        ProcNode::CommFile { .. } | ProcNode::UtsHostname | ProcNode::UtsDomainname => {
-            Some(VirtualEntry {
-                kind: VirtualKind::File,
-                mode: 0o100644,
-                writable: false,
-                size: Some(0),
-                ino: None,
-            })
-        }
-        ProcNode::ProcFdPassthrough | ProcNode::HostPassthrough => None,
+        ProcNode::CommFile { .. }
+        | ProcNode::LoginUidFile { .. }
+        | ProcNode::UtsHostname
+        | ProcNode::UtsDomainname => Some(VirtualEntry {
+            kind: VirtualKind::File,
+            mode: 0o100644,
+            writable: false,
+            size: Some(0),
+            ino: None,
+        }),
+        ProcNode::WritableHostPassthrough | ProcNode::HostPassthrough => None,
     }
 }
 
@@ -266,6 +316,31 @@ fn rewrite_proc_status(raw: &str, entry: PidEntry, pid_map: &PidMap) -> String {
             out.push_str(&format!("NSpgid:\t{}{nl}", entry.guest_pgid));
         } else if line.starts_with("NSsid:") {
             out.push_str(&format!("NSsid:\t{}{nl}", entry.guest_sid));
+        } else if line.starts_with("Uid:") {
+            let c = entry.creds;
+            out.push_str(&format!(
+                "Uid:\t{}\t{}\t{}\t{}{nl}",
+                c.ruid, c.euid, c.suid, c.fsuid
+            ));
+        } else if line.starts_with("Gid:") {
+            let c = entry.creds;
+            out.push_str(&format!(
+                "Gid:\t{}\t{}\t{}\t{}{nl}",
+                c.rgid, c.egid, c.sgid, c.fsgid
+            ));
+        } else if line.starts_with("CapInh:") {
+            out.push_str(&format!(
+                "CapInh:\t{:016x}{nl}",
+                entry.creds.caps.inheritable
+            ));
+        } else if line.starts_with("CapPrm:") {
+            out.push_str(&format!("CapPrm:\t{:016x}{nl}", entry.creds.caps.permitted));
+        } else if line.starts_with("CapEff:") {
+            out.push_str(&format!("CapEff:\t{:016x}{nl}", entry.creds.caps.effective));
+        } else if line.starts_with("CapBnd:") {
+            out.push_str(&format!("CapBnd:\t{:016x}{nl}", entry.creds.caps.bounding));
+        } else if line.starts_with("CapAmb:") {
+            out.push_str(&format!("CapAmb:\t{:016x}{nl}", entry.creds.caps.ambient));
         } else {
             out.push_str(chunk);
         }
@@ -326,6 +401,39 @@ fn rewrite_proc_stat(raw: &str, entry: PidEntry, pid_map: &PidMap) -> String {
     out
 }
 
+fn rewrite_proc_fdinfo(raw: &str, pid_map: &PidMap) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for chunk in raw.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        if let Some(rest) = line.strip_prefix("Pid:")
+            && let Ok(raw_pid) = rest.trim().parse::<i32>()
+        {
+            let guest_pid = if raw_pid <= 0 {
+                raw_pid
+            } else {
+                pid_map.host_to_guest_tgid(raw_pid).unwrap_or(0)
+            };
+            out.push_str(&format!("Pid:\t{guest_pid}{nl}"));
+        } else if let Some(rest) = line.strip_prefix("NSpid:")
+            && let Some(first) = rest.split_whitespace().next()
+            && let Ok(raw_pid) = first.parse::<i32>()
+        {
+            let guest_pid = if raw_pid <= 0 {
+                raw_pid
+            } else {
+                pid_map.host_to_guest_tgid(raw_pid).unwrap_or(0)
+            };
+            out.push_str(&format!("NSpid:\t{guest_pid}{nl}"));
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
 fn rewrite_proc_loadavg(raw: &str, last_guest_pid: i32) -> String {
     let fields: Vec<&str> = raw.split_whitespace().collect();
     if fields.len() < 5 {
@@ -360,17 +468,19 @@ fn resolve_init_numeric_proc(
     };
 
     match &parts[1..] {
-        [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] | [b"cmdline"] => read_only_file(
-            op,
-            VirtualEntry {
-                kind: VirtualKind::File,
-                mode: 0o100444,
-                writable: false,
-                size: Some(0),
-                ino: None,
-            },
-        ),
-        [b"comm"] => read_only_file(
+        [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] | [b"cmdline"] | [b"cgroup"] => {
+            read_only_file(
+                op,
+                VirtualEntry {
+                    kind: VirtualKind::File,
+                    mode: 0o100444,
+                    writable: false,
+                    size: Some(0),
+                    ino: None,
+                },
+            )
+        }
+        [b"comm"] | [b"loginuid"] => read_only_file(
             op,
             VirtualEntry {
                 kind: VirtualKind::File,
@@ -406,7 +516,42 @@ fn resolve_init_numeric_proc(
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             };
             match rest {
-                [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] | [b"cmdline"] => {
+                [b"mounts"]
+                | [b"mountinfo"]
+                | [b"status"]
+                | [b"stat"]
+                | [b"cmdline"]
+                | [b"cgroup"] => read_only_file(
+                    op,
+                    VirtualEntry {
+                        kind: VirtualKind::File,
+                        mode: 0o100444,
+                        writable: false,
+                        size: Some(0),
+                        ino: None,
+                    },
+                ),
+                [b"comm"] | [b"loginuid"] => read_only_file(
+                    op,
+                    VirtualEntry {
+                        kind: VirtualKind::File,
+                        mode: 0o100644,
+                        writable: false,
+                        size: Some(0),
+                        ino: None,
+                    },
+                ),
+                [b"fdinfo", fd_bytes] if is_ascii_digits(fd_bytes) => {
+                    let host_file = fs
+                        .host_proc
+                        .join(task_entry.host_tgid.to_string())
+                        .join("task")
+                        .join(task_entry.host_tid.to_string())
+                        .join("fdinfo")
+                        .join(std::ffi::OsStr::from_bytes(fd_bytes));
+                    if host_file.symlink_metadata().is_err() {
+                        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                    }
                     read_only_file(
                         op,
                         VirtualEntry {
@@ -418,18 +563,11 @@ fn resolve_init_numeric_proc(
                         },
                     )
                 }
-                [b"comm"] => read_only_file(
-                    op,
-                    VirtualEntry {
-                        kind: VirtualKind::File,
-                        mode: 0o100644,
-                        writable: false,
-                        size: Some(0),
-                        ino: None,
-                    },
-                ),
                 other => {
-                    let writable = matches!(other, [b"fd", fd_bytes] if is_ascii_digits(fd_bytes));
+                    let writable = matches!(
+                        other,
+                        [b"fd", fd_bytes] if is_ascii_digits(fd_bytes)
+                    ) || matches!(other, [b"oom_score_adj"]);
                     let host_root = fs
                         .host_proc
                         .join(task_entry.host_tgid.to_string())
@@ -444,8 +582,31 @@ fn resolve_init_numeric_proc(
                 }
             }
         }
+        [b"fdinfo", fd_bytes] if is_ascii_digits(fd_bytes) => {
+            let host_file = fs
+                .host_proc
+                .join(proc_entry.host_tid.to_string())
+                .join("fdinfo")
+                .join(std::ffi::OsStr::from_bytes(fd_bytes));
+            if host_file.symlink_metadata().is_err() {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            read_only_file(
+                op,
+                VirtualEntry {
+                    kind: VirtualKind::File,
+                    mode: 0o100444,
+                    writable: false,
+                    size: Some(0),
+                    ino: None,
+                },
+            )
+        }
         other => {
-            let writable = matches!(other, [b"fd", fd_bytes] if is_ascii_digits(fd_bytes));
+            let writable = matches!(
+                other,
+                [b"fd", fd_bytes] if is_ascii_digits(fd_bytes)
+            ) || matches!(other, [b"oom_score_adj"]);
             let host_root = fs.host_proc.join(proc_entry.host_tid.to_string());
             let guest_root = fs.mount_point().join(guest_pid.to_string());
             resolve_simple(vfs, &host_root, &guest_root, guest_path, op, writable, ctx)
@@ -536,6 +697,15 @@ fn describe_fs(fs: &dyn Filesystem) -> Option<MountTableRow> {
                 "proc".to_string(),
                 "proc",
                 "rw,nosuid,nodev,noexec,relatime",
+            ),
+            Mount::Cgroup2 { .. } => (
+                "cgroup2".to_string(),
+                "cgroup2",
+                if is_rw {
+                    "rw,nosuid,nodev,noexec,relatime"
+                } else {
+                    "ro,nosuid,nodev,noexec,relatime"
+                },
             ),
             Mount::Scratch { .. } => (
                 "scratch".to_string(),
@@ -822,9 +992,25 @@ impl Filesystem for ProcFilesystem {
                 )),
                 _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
             },
-            ProcNode::MountsFile { pid } | ProcNode::MountInfoFile { pid } => {
+            ProcNode::MountsFile { pid }
+            | ProcNode::MountInfoFile { pid }
+            | ProcNode::CgroupFile { pid, .. } => {
                 if !pid_exists_in_host_proc(&self.host_proc, pid) {
                     return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                if matches!(node, ProcNode::CgroupFile { .. })
+                    && self.pid_map.is_none()
+                    && !vfs.has_cgroup2_mount()
+                {
+                    return resolve_simple(
+                        vfs,
+                        &self.host_proc,
+                        self.mount_point(),
+                        guest_path,
+                        op,
+                        false,
+                        ctx,
+                    );
                 }
                 match op {
                     Intent::Read => Ok(virtual_result(
@@ -843,7 +1029,7 @@ impl Filesystem for ProcFilesystem {
                 // intercepted by `handle::identity::try_proc_uts_open_entry`.
                 _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
             },
-            ProcNode::ProcFdPassthrough => resolve_simple(
+            ProcNode::WritableHostPassthrough => resolve_simple(
                 vfs,
                 &self.host_proc,
                 self.mount_point(),
@@ -856,7 +1042,9 @@ impl Filesystem for ProcFilesystem {
             | ProcNode::StatusFile { .. }
             | ProcNode::StatFile { .. }
             | ProcNode::CommFile { .. }
+            | ProcNode::LoginUidFile { .. }
             | ProcNode::CmdlineFile { .. }
+            | ProcNode::FdInfoFile { .. }
             | ProcNode::TaskDir { .. }
             | ProcNode::HostPassthrough => resolve_simple(
                 vfs,
@@ -936,11 +1124,14 @@ impl Filesystem for ProcFilesystem {
             | ProcNode::MountInfoFile { .. }
             | ProcNode::StatusFile { .. }
             | ProcNode::StatFile { .. }
-            | ProcNode::CmdlineFile { .. } => (0o100444, 1, 0),
-            ProcNode::CommFile { .. } | ProcNode::UtsHostname | ProcNode::UtsDomainname => {
-                (0o100644, 1, 0)
-            }
-            ProcNode::ProcFdPassthrough | ProcNode::HostPassthrough => {
+            | ProcNode::CmdlineFile { .. }
+            | ProcNode::CgroupFile { .. }
+            | ProcNode::FdInfoFile { .. } => (0o100444, 1, 0),
+            ProcNode::CommFile { .. }
+            | ProcNode::LoginUidFile { .. }
+            | ProcNode::UtsHostname
+            | ProcNode::UtsDomainname => (0o100644, 1, 0),
+            ProcNode::WritableHostPassthrough | ProcNode::HostPassthrough => {
                 return Some(VirtualStat {
                     ino,
                     mode: entry.mode,
@@ -1099,8 +1290,57 @@ impl Filesystem for ProcFilesystem {
         ctx: &VirtualOpenContext,
     ) -> Option<Vec<u8>> {
         match classify_proc_subpath(sub_path) {
+            ProcNode::FdInfoFile { pid, tid, fd } => {
+                let pid_map = self.pid_map.as_ref()?;
+                let guest_pid = parse_strict_positive_pid(pid)?;
+                let fd_os = std::ffi::OsStr::from_bytes(fd);
+                let host_file = {
+                    let pm = pid_map.lock();
+                    if let Some(tid_bytes) = tid {
+                        let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                        let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
+                        self.host_proc
+                            .join(e.host_tgid.to_string())
+                            .join("task")
+                            .join(e.host_tid.to_string())
+                            .join("fdinfo")
+                            .join(fd_os)
+                    } else {
+                        let e = pm.lookup_proc_entry(guest_pid)?;
+                        self.host_proc
+                            .join(e.host_tid.to_string())
+                            .join("fdinfo")
+                            .join(fd_os)
+                    }
+                };
+                let raw = fs::read_to_string(host_file).ok()?;
+                Some(rewrite_proc_fdinfo(&raw, &pid_map.lock()).into_bytes())
+            }
             ProcNode::MountsFile { .. } => Some(format_proc_mounts(vfs)),
             ProcNode::MountInfoFile { .. } => Some(format_proc_mountinfo(vfs)),
+            ProcNode::CgroupFile { pid, tid } => {
+                if let Some(pid_map) = &self.pid_map {
+                    let mut pm = pid_map.lock();
+                    pm.flush_pending_cgroup_writes();
+                    let host_tgid = if pid == b"self" {
+                        // Resolved through `proc_fd::rewrite_proc_self_prefix` before open.
+                        pm.lookup_proc_entry(1).map(|e| e.host_tgid)
+                    } else {
+                        let guest_pid = parse_strict_positive_pid(pid)?;
+                        if let Some(tid_bytes) = tid {
+                            let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                            pm.lookup_proc_task_entry(guest_pid, guest_tid)
+                                .map(|e| e.host_tgid)
+                        } else {
+                            pm.lookup_proc_entry(guest_pid).map(|e| e.host_tgid)
+                        }
+                    }?;
+                    let rel = pm.cgroup_path_of_host_tgid(host_tgid);
+                    Some(format!("0::{}\n", rel.display()).into_bytes())
+                } else {
+                    Some(b"0::/\n".to_vec())
+                }
+            }
             ProcNode::LoadAvg => {
                 let pid_map = self.pid_map.as_ref()?;
                 let raw = fs::read_to_string(self.host_proc.join("loadavg")).ok()?;
@@ -1190,6 +1430,19 @@ impl Filesystem for ProcFilesystem {
                 } else {
                     fs::read(host_file).ok()
                 }
+            }
+            ProcNode::LoginUidFile { pid, tid } => {
+                let pid_map = self.pid_map.as_ref()?;
+                let guest_pid = parse_strict_positive_pid(pid)?;
+                let mut pm = pid_map.lock();
+                pm.flush_pending_loginuid_writes();
+                let entry = if let Some(tid_bytes) = tid {
+                    let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                    pm.lookup_proc_task_entry(guest_pid, guest_tid)?
+                } else {
+                    pm.lookup_proc_entry(guest_pid)?
+                };
+                Some(entry.loginuid.to_string().into_bytes())
             }
             ProcNode::CmdlineFile { pid, tid } => {
                 let pid_map = self.pid_map.as_ref()?;
@@ -1333,5 +1586,84 @@ State:\tS (sleeping)
             "0.10 0.20 0.30 1/200 7"
         );
         assert_eq!(rewrite_proc_loadavg("short", 7), "short");
+    }
+
+    #[test]
+    fn test_rewrite_proc_fdinfo() {
+        let mut map = PidMap::new(500);
+        let child = map.register_clone(500, 600, false);
+
+        // Active pidfd translates Pid and NSpid and preserves unrelated fields.
+        let raw = "pos:\t0\nflags:\t02004002\nmnt_id:\t15\nPid:\t600\nNSpid:\t600\t12\n";
+        assert_eq!(
+            rewrite_proc_fdinfo(raw, &map),
+            format!(
+                "pos:\t0\nflags:\t02004002\nmnt_id:\t15\nPid:\t{}\nNSpid:\t{}\n",
+                child.guest_tgid, child.guest_tgid
+            )
+        );
+
+        // Reaped pidfd (-1) preserved verbatim.
+        assert_eq!(
+            rewrite_proc_fdinfo("Pid:\t-1\nNSpid:\t-1\n", &map),
+            "Pid:\t-1\nNSpid:\t-1\n"
+        );
+
+        // Out-of-tree host PID zeroed.
+        assert_eq!(
+            rewrite_proc_fdinfo("Pid:\t99999\nNSpid:\t99999", &map),
+            "Pid:\t0\nNSpid:\t0"
+        );
+
+        // Non-pidfd fdinfo passed through untouched.
+        let plain = "pos:\t0\nflags:\t02100000\nmnt_id:\t23\nino:\t42\n";
+        assert_eq!(rewrite_proc_fdinfo(plain, &map), plain);
+    }
+
+    #[test]
+    fn test_rewrite_proc_status_creds_and_caps() {
+        use crate::tracer::process_env::{PidCreds, VirtualCapabilities};
+
+        let mut map = PidMap::new_with_creds(500, 0, 0);
+        let child = map.register_clone(500, 600, false);
+        let creds = PidCreds {
+            ruid: 1000,
+            euid: 1001,
+            suid: 1002,
+            fsuid: 1003,
+            rgid: 2000,
+            egid: 2001,
+            sgid: 2002,
+            fsgid: 2003,
+            caps: VirtualCapabilities {
+                effective: 0x0010,
+                permitted: 0x0030,
+                inheritable: 0x0040,
+                bounding: 0x01ff_ffff_ffdf_ffff,
+                ambient: 0x0004,
+                securebits: 0,
+            },
+        };
+        map.update_creds_full(child.host_tgid, creds);
+        let updated = map.get_by_host(600).unwrap();
+
+        let raw = "\
+Name:\ttest
+Uid:\t999\t999\t999\t999
+Gid:\t888\t888\t888\t888
+CapInh:\t0000000000000000
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+CapBnd:\t000001ffffffffff
+CapAmb:\t0000000000000000
+";
+        let out = rewrite_proc_status(raw, updated, &map);
+        assert!(out.contains("Uid:\t1000\t1001\t1002\t1003\n"), "{out}");
+        assert!(out.contains("Gid:\t2000\t2001\t2002\t2003\n"), "{out}");
+        assert!(out.contains("CapInh:\t0000000000000040\n"), "{out}");
+        assert!(out.contains("CapPrm:\t0000000000000030\n"), "{out}");
+        assert!(out.contains("CapEff:\t0000000000000010\n"), "{out}");
+        assert!(out.contains("CapBnd:\t01ffffffffdfffff\n"), "{out}");
+        assert!(out.contains("CapAmb:\t0000000000000004\n"), "{out}");
     }
 }

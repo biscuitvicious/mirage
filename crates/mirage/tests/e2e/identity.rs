@@ -1485,3 +1485,358 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
     })?;
     Ok(())
 }
+
+/// Verifies virtualized capability `prctl(2)` operations (`PR_CAPBSET_READ`,
+/// `PR_CAPBSET_DROP`, `PR_GET_KEEPCAPS`, `PR_SET_KEEPCAPS`,
+/// `PR_GET_SECUREBITS`, `PR_SET_SECUREBITS`, `PR_CAP_AMBIENT`), their
+/// interaction with `capset`, `setresuid`, and `execve`.
+#[apply(gauntlet_lib_test)]
+fn test_prctl_capabilities_bounding_ambient_securebits_and_exec(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    const PR_GET_KEEPCAPS: i32 = 7;
+    const PR_SET_KEEPCAPS: i32 = 8;
+    const PR_CAPBSET_READ: i32 = 23;
+    const PR_CAPBSET_DROP: i32 = 24;
+    const PR_GET_SECUREBITS: i32 = 27;
+    const PR_SET_SECUREBITS: i32 = 28;
+    const PR_CAP_AMBIENT: i32 = 47;
+    const PR_CAP_AMBIENT_IS_SET: usize = 1;
+    const PR_CAP_AMBIENT_RAISE: usize = 2;
+    const PR_CAP_AMBIENT_LOWER: usize = 3;
+    const PR_CAP_AMBIENT_CLEAR_ALL: usize = 4;
+
+    const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+    const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+
+    const CAP_CHOWN: usize = 0;
+    const CAP_SETPCAP: usize = 8;
+    const CAP_NET_BIND_SERVICE: usize = 10;
+    const CAP_SYS_ADMIN: usize = 21;
+    const LINUX_CAP_V3: u32 = 0x2008_0522;
+
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    let root_vfs = gauntlet.with_uid(0).with_gid(0);
+    gauntlet_probe!(&root_vfs, |p| {
+        let prctl_res = |opt: i32, a2: usize, a3: usize, a4: usize, a5: usize| {
+            let rc = unsafe { libc::prctl(opt, a2, a3, a4, a5) };
+            if rc < 0 { Err(Errno::last()) } else { Ok(rc) }
+        };
+
+        // 1. PR_CAPBSET_READ / PR_CAPBSET_DROP.
+        p.expect_eq(
+            "PR_CAPBSET_READ(CAP_SYS_ADMIN) initially 1",
+            prctl_res(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0),
+            Ok(1),
+        );
+        p.expect_eq(
+            "PR_CAPBSET_READ(99) == EINVAL",
+            prctl_res(PR_CAPBSET_READ, 99, 0, 0, 0),
+            Err(Errno::EINVAL),
+        );
+        p.expect_eq(
+            "PR_CAPBSET_DROP(CAP_SYS_ADMIN)",
+            prctl_res(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAPBSET_READ(CAP_SYS_ADMIN) after drop",
+            prctl_res(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAPBSET_READ(CAP_CHOWN) still 1",
+            prctl_res(PR_CAPBSET_READ, CAP_CHOWN, 0, 0, 0),
+            Ok(1),
+        );
+
+        // 2. PR_GET_KEEPCAPS / PR_SET_KEEPCAPS / PR_GET_SECUREBITS / PR_SET_SECUREBITS.
+        p.expect_eq(
+            "PR_GET_KEEPCAPS initially 0",
+            prctl_res(PR_GET_KEEPCAPS, 0, 0, 0, 0),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_SET_KEEPCAPS(2) == EINVAL",
+            prctl_res(PR_SET_KEEPCAPS, 2, 0, 0, 0),
+            Err(Errno::EINVAL),
+        );
+        p.expect_eq(
+            "PR_SET_KEEPCAPS(1)",
+            prctl_res(PR_SET_KEEPCAPS, 1, 0, 0, 0),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_GET_KEEPCAPS after set",
+            prctl_res(PR_GET_KEEPCAPS, 0, 0, 0, 0),
+            Ok(1),
+        );
+        p.expect_eq(
+            "PR_GET_SECUREBITS includes SECBIT_KEEP_CAPS",
+            prctl_res(PR_GET_SECUREBITS, 0, 0, 0, 0),
+            Ok(SECBIT_KEEP_CAPS as i32),
+        );
+        p.expect_eq(
+            "PR_SET_SECUREBITS unknown bit == EPERM",
+            prctl_res(PR_SET_SECUREBITS, 0x100, 0, 0, 0),
+            Err(Errno::EPERM),
+        );
+
+        // 3. PR_CAP_AMBIENT lifecycle + capset clearing inheritable.
+        p.expect_eq(
+            "PR_CAP_AMBIENT IS_SET initially 0",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_IS_SET,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT RAISE without inheritable == EPERM",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_RAISE,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT non-zero arg4 == EINVAL",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_IS_SET,
+                CAP_NET_BIND_SERVICE,
+                1,
+                0,
+            ),
+            Err(Errno::EINVAL),
+        );
+
+        let mut hdr = CapHeader {
+            version: LINUX_CAP_V3,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        p.expect_sys_ok("capget before ambient", unsafe {
+            sys::capget(&mut hdr as *mut CapHeader, data.as_mut_ptr())
+        });
+        data[0].inheritable |= 1u32 << CAP_NET_BIND_SERVICE;
+        p.expect_sys_ok("capset set inheritable", unsafe {
+            sys::capset(&mut hdr as *mut CapHeader, data.as_ptr())
+        });
+        p.expect_eq(
+            "PR_CAP_AMBIENT RAISE with inheritable",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_RAISE,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT IS_SET after raise",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_IS_SET,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(1),
+        );
+
+        // Clearing inheritable via capset must auto-clear ambient.
+        data[0].inheritable &= !(1u32 << CAP_NET_BIND_SERVICE);
+        p.expect_sys_ok("capset clear inheritable", unsafe {
+            sys::capset(&mut hdr as *mut CapHeader, data.as_ptr())
+        });
+        p.expect_eq(
+            "PR_CAP_AMBIENT IS_SET after clearing inheritable",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_IS_SET,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+
+        // Re-raise, LOWER, re-raise, CLEAR_ALL.
+        data[0].inheritable |= 1u32 << CAP_NET_BIND_SERVICE;
+        p.expect_sys_ok("capset restore inheritable", unsafe {
+            sys::capset(&mut hdr as *mut CapHeader, data.as_ptr())
+        });
+        p.expect_eq(
+            "PR_CAP_AMBIENT RAISE again",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_RAISE,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT LOWER",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_LOWER,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT IS_SET after lower",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_IS_SET,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT RAISE for clear_all",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_RAISE,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT CLEAR_ALL",
+            prctl_res(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_CAP_AMBIENT IS_SET after clear_all",
+            prctl_res(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_IS_SET,
+                CAP_NET_BIND_SERVICE,
+                0,
+                0,
+            ),
+            Ok(0),
+        );
+
+        // 4. Lock SECBIT_KEEP_CAPS and verify unlock/toggle fail with EPERM.
+        let locked = (SECBIT_KEEP_CAPS | SECBIT_KEEP_CAPS_LOCKED) as usize;
+        p.expect_eq(
+            "PR_SET_SECUREBITS lock KEEP_CAPS",
+            prctl_res(PR_SET_SECUREBITS, locked, 0, 0, 0),
+            Ok(0),
+        );
+        p.expect_eq(
+            "PR_SET_KEEPCAPS(0) while locked == EPERM",
+            prctl_res(PR_SET_KEEPCAPS, 0, 0, 0, 0),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "PR_SET_SECUREBITS unlock == EPERM",
+            prctl_res(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS as usize, 0, 0, 0),
+            Err(Errno::EPERM),
+        );
+
+        // 5. SECBIT_KEEP_CAPS preserves permitted across setresuid(1000,1000,1000)
+        //    while clearing effective.
+        p.expect_eq(
+            "setresuid(1000,1000,1000) with KEEP_CAPS",
+            unsafe { libc::setresuid(1000, 1000, 1000) },
+            0,
+        );
+        let mut after_uid = [CapData::default(); 2];
+        p.expect_sys_ok("capget after setresuid", unsafe {
+            sys::capget(&mut hdr as *mut CapHeader, after_uid.as_mut_ptr())
+        });
+        p.expect_eq(
+            "KEEP_CAPS preserves permitted and clears effective",
+            (after_uid[0].effective, after_uid[0].permitted),
+            (0, u32::MAX),
+        );
+    })?;
+
+    // 6. Dropping CAP_SETPCAP blocks PR_CAPBSET_DROP; dropping bounding bit
+    //    persists across execve (checked via /proc/self/status in --init mode).
+    let root_init = gauntlet
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_uid(0)
+        .with_gid(0);
+    gauntlet_probe!(&root_init, |p| {
+        let prctl_res = |opt: i32, a2: usize, a3: usize, a4: usize, a5: usize| {
+            let rc = unsafe { libc::prctl(opt, a2, a3, a4, a5) };
+            if rc < 0 { Err(Errno::last()) } else { Ok(rc) }
+        };
+        p.expect_eq(
+            "PR_CAPBSET_DROP(CAP_SYS_ADMIN) before exec",
+            prctl_res(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0),
+            Ok(0),
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "grep -E '^(CapEff|CapPrm|CapBnd):' /proc/self/status"])
+            .output()
+            .map_err(|e| format!("spawn sh: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let expected_low_cap = format!("{:016x}", ((1u64 << 41) - 1) & !(1u64 << CAP_SYS_ADMIN));
+        for key in ["CapEff", "CapPrm", "CapBnd"] {
+            let val = text
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}:\t")))
+                .unwrap_or("");
+            p.expect_eq(
+                &format!("after exec /proc/self/status {key}"),
+                val,
+                expected_low_cap.as_str(),
+            );
+        }
+
+        // Dropping CAP_SETPCAP makes subsequent PR_CAPBSET_DROP return EPERM.
+        let mut hdr = CapHeader {
+            version: LINUX_CAP_V3,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        p.expect_sys_ok("capget before dropping CAP_SETPCAP", unsafe {
+            sys::capget(&mut hdr as *mut CapHeader, data.as_mut_ptr())
+        });
+        data[0].effective &= !(1u32 << CAP_SETPCAP);
+        p.expect_sys_ok("capset drop CAP_SETPCAP from effective", unsafe {
+            sys::capset(&mut hdr as *mut CapHeader, data.as_ptr())
+        });
+        p.expect_eq(
+            "PR_CAPBSET_DROP without CAP_SETPCAP == EPERM",
+            prctl_res(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0),
+            Err(Errno::EPERM),
+        );
+    })?;
+
+    Ok(())
+}

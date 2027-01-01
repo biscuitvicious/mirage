@@ -102,7 +102,10 @@ pub(super) fn try_redirect_lower_fd_metadata(
     syscall: &mut CurrentSyscall,
     fd: u64,
 ) -> Result<ControlFlow<()>> {
-    if thread.env.files.lock().opath_fds.contains(&fd) {
+    // Linux 6.6+ supports `fchmodat2(opath_fd, "", mode, AT_EMPTY_PATH)` on
+    // `O_PATH` FDs (used by `systemd-journald` on sockets); keep rejecting
+    // `O_PATH` FDs with `EBADF` for `fchmod`/`fsetxattr`/`fremovexattr`/`utimensat`.
+    if syscall.nr != fchmodat2 && thread.env.files.lock().opath_fds.contains(&fd) {
         super::suppress(thread, syscall, Err(Errno::EBADF))?;
         return Ok(ControlFlow::Break(()));
     }
@@ -422,6 +425,15 @@ pub(super) fn enforce_fd_write_policy(
     if intent.is_write()
         && let Some(ref path) = guest_path
     {
+        if syscall.nr == ftruncate
+            && thread
+                .env
+                .pid_map
+                .as_ref()
+                .is_some_and(|pm| pm.lock().is_pending_loginuid_fd(thread.tgid, fd))
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
         let cwd = thread.env.cwd();
         match thread.vfs_view().is_read_only(path, &cwd) {
             Ok(true) => {

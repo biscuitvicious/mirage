@@ -3274,3 +3274,636 @@ fn test_init_mode_prctl_and_proc_comm_updates(#[case] gauntlet: Gauntlet) -> Res
 
     Ok(())
 }
+
+/// Verifies `ioctl(pidfd, PIDFD_GET_INFO, ...)` (both VER0 64-byte and
+/// extended 88-byte request codes) and `/proc/<pid>/status` `Uid:`/`Gid:`/
+/// `CapBnd:` translation in `--init` mode.
+#[apply(gauntlet_lib_test)]
+fn test_pidfd_get_info_and_proc_status_creds_in_init_mode(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    const PIDFD_GET_INFO_VER0: libc::c_ulong = 0xC040_FF0B;
+    const PIDFD_GET_INFO_EXT: libc::c_ulong = 0xC058_FF0B;
+    const PIDFD_INFO_PID: u64 = 1 << 0;
+    const PIDFD_INFO_CREDS: u64 = 1 << 1;
+    const PR_CAPBSET_DROP: i32 = 24;
+    const CAP_SYS_ADMIN: usize = 21;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PidfdInfo88 {
+        mask: u64,
+        cgroupid: u64,
+        pid: u32,
+        tgid: u32,
+        ppid: u32,
+        ruid: u32,
+        rgid: u32,
+        euid: u32,
+        egid: u32,
+        suid: u32,
+        sgid: u32,
+        fsuid: u32,
+        fsgid: u32,
+        exit_code: i32,
+        extra: [u8; 24],
+    }
+
+    let g = gauntlet
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_uid(0)
+        .with_gid(0);
+    gauntlet_probe!(&g, |p| {
+        let mut ready_fds = [0i32; 2];
+        let mut stage2_fds = [0i32; 2];
+        let mut done_fds = [0i32; 2];
+        if unsafe { libc::pipe(ready_fds.as_mut_ptr()) } != 0
+            || unsafe { libc::pipe(stage2_fds.as_mut_ptr()) } != 0
+            || unsafe { libc::pipe(done_fds.as_mut_ptr()) } != 0
+        {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+
+        let parent_pid = unsafe { libc::getpid() };
+        let child_pid = unsafe { libc::fork() };
+        if child_pid < 0 {
+            return Err(format!("fork failed: {}", io::Error::last_os_error()));
+        }
+        if child_pid == 0 {
+            unsafe {
+                libc::close(ready_fds[0]);
+                libc::close(stage2_fds[1]);
+                libc::close(done_fds[1]);
+                let b = 1u8;
+                libc::write(ready_fds[1], &b as *const u8 as *const libc::c_void, 1);
+
+                let mut wait_b = 0u8;
+                libc::read(
+                    stage2_fds[0],
+                    &mut wait_b as *mut u8 as *mut libc::c_void,
+                    1,
+                );
+                libc::prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0);
+                libc::setresgid(5678, 5678, 5678);
+                libc::setresuid(1234, 1234, 1234);
+                libc::write(ready_fds[1], &b as *const u8 as *const libc::c_void, 1);
+
+                libc::read(done_fds[0], &mut wait_b as *mut u8 as *mut libc::c_void, 1);
+                libc::_exit(0);
+            }
+        }
+
+        unsafe {
+            libc::close(ready_fds[1]);
+            libc::close(stage2_fds[0]);
+            libc::close(done_fds[0]);
+        }
+
+        let mut b = 0u8;
+        unsafe { libc::read(ready_fds[0], &mut b as *mut u8 as *mut libc::c_void, 1) };
+
+        let pidfd = unsafe { sys::pidfd_open(child_pid, 0u32) };
+        let pidfd = match pidfd {
+            Ok(fd) => fd as i32,
+            Err(e) => {
+                return Err(format!("pidfd_open failed: {e}"));
+            }
+        };
+
+        // Stage 1: virtual root child before credential change.
+        let mut info = unsafe { std::mem::zeroed::<PidfdInfo88>() };
+        info.mask = PIDFD_INFO_PID | PIDFD_INFO_CREDS;
+        let rc = unsafe { libc::ioctl(pidfd, PIDFD_GET_INFO_VER0 as _, &mut info) };
+        let host_supports_pidfd_info = if rc < 0 {
+            let err = Errno::last();
+            err != Errno::ENOTTY && err != Errno::EINVAL
+        } else {
+            true
+        };
+        if host_supports_pidfd_info {
+            p.expect_eq("PIDFD_GET_INFO VER0 rc", rc, 0);
+            p.expect_eq(
+                "PIDFD_GET_INFO VER0 pid/tgid/ppid",
+                (info.pid, info.tgid, info.ppid),
+                (child_pid as u32, child_pid as u32, parent_pid as u32),
+            );
+            p.expect_eq(
+                "PIDFD_GET_INFO VER0 uids/gids",
+                (
+                    info.ruid, info.euid, info.suid, info.fsuid, info.rgid, info.egid, info.sgid,
+                    info.fsgid,
+                ),
+                (0, 0, 0, 0, 0, 0, 0, 0),
+            );
+
+            // Extended 88-byte struct size (Linux 6.16+ systemd 263 ABI).
+            let mut info_ext = unsafe { std::mem::zeroed::<PidfdInfo88>() };
+            info_ext.mask = PIDFD_INFO_PID | PIDFD_INFO_CREDS;
+            let rc_ext = unsafe { libc::ioctl(pidfd, PIDFD_GET_INFO_EXT as _, &mut info_ext) };
+            p.expect_eq("PIDFD_GET_INFO EXT rc", rc_ext, 0);
+            p.expect_eq(
+                "PIDFD_GET_INFO EXT pid/tgid/ppid",
+                (info_ext.pid, info_ext.tgid, info_ext.ppid),
+                (child_pid as u32, child_pid as u32, parent_pid as u32),
+            );
+        }
+
+        // Stage 2: child drops CAP_SYS_ADMIN bounding bit and sets uid=1234, gid=5678.
+        let go = 1u8;
+        unsafe {
+            libc::write(stage2_fds[1], &go as *const u8 as *const libc::c_void, 1);
+            libc::read(ready_fds[0], &mut b as *mut u8 as *mut libc::c_void, 1);
+        }
+
+        let status = std::fs::read_to_string(format!("/proc/{child_pid}/status"))
+            .map_err(|e| format!("read /proc/{child_pid}/status: {e}"))?;
+        let line_of = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}:\t")))
+                .unwrap_or("")
+        };
+        p.expect_eq(
+            "child /proc status Uid",
+            line_of("Uid"),
+            "1234\t1234\t1234\t1234",
+        );
+        p.expect_eq(
+            "child /proc status Gid",
+            line_of("Gid"),
+            "5678\t5678\t5678\t5678",
+        );
+        let expected_bnd = format!("{:016x}", ((1u64 << 41) - 1) & !(1u64 << CAP_SYS_ADMIN));
+        p.expect_eq(
+            "child /proc status CapBnd",
+            line_of("CapBnd"),
+            expected_bnd.as_str(),
+        );
+
+        if host_supports_pidfd_info {
+            let mut info2 = unsafe { std::mem::zeroed::<PidfdInfo88>() };
+            info2.mask = PIDFD_INFO_PID | PIDFD_INFO_CREDS;
+            let rc2 = unsafe { libc::ioctl(pidfd, PIDFD_GET_INFO_VER0 as _, &mut info2) };
+            p.expect_eq("PIDFD_GET_INFO stage2 rc", rc2, 0);
+            p.expect_eq(
+                "PIDFD_GET_INFO stage2 creds",
+                (info2.ruid, info2.euid, info2.rgid, info2.egid),
+                (1234, 1234, 5678, 5678),
+            );
+        }
+
+        // Verify capget/capset accept virtual guest PIDs in --init mode.
+        #[repr(C)]
+        struct CapHeader {
+            version: u32,
+            pid: i32,
+        }
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct CapData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+        const LINUX_CAP_V3: u32 = 0x2008_0522;
+        let mut self_hdr = CapHeader {
+            version: LINUX_CAP_V3,
+            pid: parent_pid,
+        };
+        let mut self_caps = [CapData::default(); 2];
+        p.expect_sys_ok("capget(guest self pid)", unsafe {
+            sys::capget(&mut self_hdr as *mut CapHeader, self_caps.as_mut_ptr())
+        });
+        p.expect_eq(
+            "capget(guest self pid) root caps",
+            self_caps[0].effective,
+            u32::MAX,
+        );
+        p.expect_sys_ok("capset(guest self pid)", unsafe {
+            sys::capset(&mut self_hdr as *mut CapHeader, self_caps.as_ptr())
+        });
+        let mut child_hdr = CapHeader {
+            version: LINUX_CAP_V3,
+            pid: child_pid,
+        };
+        let mut child_caps = [CapData::default(); 2];
+        p.expect_sys_ok("capget(guest child pid)", unsafe {
+            sys::capget(&mut child_hdr as *mut CapHeader, child_caps.as_mut_ptr())
+        });
+        p.expect_eq(
+            "capget(guest child pid) after setresuid(1234)",
+            (child_caps[0].effective, child_caps[0].permitted),
+            (0, 0),
+        );
+        let mut missing_hdr = CapHeader {
+            version: LINUX_CAP_V3,
+            pid: 999_999,
+        };
+        p.expect_sys_err("capget(missing guest pid)", Errno::ESRCH, unsafe {
+            sys::capget(&mut missing_hdr as *mut CapHeader, child_caps.as_mut_ptr())
+        });
+
+        unsafe {
+            libc::write(done_fds[1], &go as *const u8 as *const libc::c_void, 1);
+            libc::close(pidfd);
+            libc::close(ready_fds[0]);
+            libc::close(stage2_fds[1]);
+            libc::close(done_fds[1]);
+            let mut st = 0i32;
+            let _ = sys::wait4(child_pid, &mut st, 0, sys::NULL);
+        }
+    })?;
+
+    Ok(())
+}
+
+/// Verifies `SOL_SOCKET` / `SCM_CREDENTIALS` ancillary control message
+/// translation on `recvmsg`, `recvmmsg`, and `sendmsg` in `--init` mode
+/// (the mechanism `systemd` uses for `Type=notify` `sd_notify("READY=1")`).
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_scm_credentials_recvmsg_and_sendmsg(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let g = gauntlet.with_init(true).with_uid(0).with_gid(0);
+    gauntlet_probe!(&g, |p| {
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Ucred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+
+        let mut sv = [0i32; 2];
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return Err(format!("socketpair: {}", io::Error::last_os_error()));
+        }
+        let passcred: libc::c_int = 1;
+        if unsafe {
+            libc::setsockopt(
+                sv[0],
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                &passcred as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "setsockopt SO_PASSCRED: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        let send_with_cred =
+            |fd: i32, payload: &[u8], cred: Option<Ucred>| -> std::result::Result<isize, Errno> {
+                let mut iov = libc::iovec {
+                    iov_base: payload.as_ptr() as *mut libc::c_void,
+                    iov_len: payload.len(),
+                };
+                let mut cmsg_buf = [0u8; 64];
+                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                hdr.msg_iov = &mut iov;
+                hdr.msg_iovlen = 1;
+                if let Some(c) = cred {
+                    let cmsg_space =
+                        unsafe { libc::CMSG_SPACE(std::mem::size_of::<Ucred>() as u32) } as usize;
+                    let cmsg_len =
+                        unsafe { libc::CMSG_LEN(std::mem::size_of::<Ucred>() as u32) } as usize;
+                    hdr.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+                    hdr.msg_controllen = cmsg_space as _;
+                    unsafe {
+                        let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                        (*cmsg).cmsg_type = libc::SCM_CREDENTIALS;
+                        (*cmsg).cmsg_len = cmsg_len as _;
+                        std::ptr::copy_nonoverlapping(
+                            &c as *const Ucred as *const u8,
+                            libc::CMSG_DATA(cmsg),
+                            std::mem::size_of::<Ucred>(),
+                        );
+                    }
+                }
+                let n = unsafe { libc::sendmsg(fd, &hdr, 0) };
+                if n < 0 { Err(Errno::last()) } else { Ok(n) }
+            };
+
+        let recv_cred =
+            |fd: i32, use_recvmmsg: bool| -> std::result::Result<(Vec<u8>, Option<Ucred>), Errno> {
+                let mut data = [0u8; 64];
+                let mut iov = libc::iovec {
+                    iov_base: data.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: data.len(),
+                };
+                let mut cmsg_buf = [0u8; 128];
+                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                hdr.msg_iov = &mut iov;
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+                hdr.msg_controllen = cmsg_buf.len() as _;
+
+                let n = if use_recvmmsg {
+                    #[repr(C)]
+                    struct Mmsghdr {
+                        msg_hdr: libc::msghdr,
+                        msg_len: libc::c_uint,
+                    }
+                    let mut mmsg = Mmsghdr {
+                        msg_hdr: hdr,
+                        msg_len: 0,
+                    };
+                    let r = unsafe {
+                        libc::syscall(
+                            mirage::registry::generated::Sysnr::recvmmsg.id() as libc::c_long,
+                            fd,
+                            &mut mmsg as *mut Mmsghdr,
+                            1u32,
+                            0u32,
+                            std::ptr::null::<libc::timespec>(),
+                        )
+                    };
+                    if r < 0 {
+                        return Err(Errno::last());
+                    }
+                    hdr = mmsg.msg_hdr;
+                    mmsg.msg_len as isize
+                } else {
+                    let r = unsafe { libc::recvmsg(fd, &mut hdr, 0) };
+                    if r < 0 {
+                        return Err(Errno::last());
+                    }
+                    r
+                };
+
+                let mut got_cred = None;
+                unsafe {
+                    let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                    while !cmsg.is_null() {
+                        if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                            && (*cmsg).cmsg_type == libc::SCM_CREDENTIALS
+                        {
+                            let mut c = std::mem::zeroed::<Ucred>();
+                            std::ptr::copy_nonoverlapping(
+                                libc::CMSG_DATA(cmsg),
+                                &mut c as *mut Ucred as *mut u8,
+                                std::mem::size_of::<Ucred>(),
+                            );
+                            got_cred = Some(c);
+                        }
+                        cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+                    }
+                }
+                Ok((data[..n as usize].to_vec(), got_cred))
+            };
+
+        let mut res_pipe = [0i32; 2];
+        let mut go_pipe = [0i32; 2];
+        if unsafe { libc::pipe(res_pipe.as_mut_ptr()) } != 0
+            || unsafe { libc::pipe(go_pipe.as_mut_ptr()) } != 0
+        {
+            return Err("pipe failed".to_string());
+        }
+        let child_pid = unsafe { libc::fork() };
+        if child_pid < 0 {
+            return Err("fork failed".to_string());
+        }
+        if child_pid == 0 {
+            unsafe {
+                libc::close(sv[0]);
+                libc::close(res_pipe[0]);
+                libc::close(go_pipe[1]);
+            }
+            let me = unsafe { libc::getpid() };
+            // 1. Implicit kernel-attached credentials.
+            let r1 = send_with_cred(sv[1], b"READY=1", None);
+            // 2. Explicit virtual self credentials (for recvmmsg).
+            let r2 = send_with_cred(
+                sv[1],
+                b"STATUS=ok",
+                Some(Ucred {
+                    pid: me,
+                    uid: 0,
+                    gid: 0,
+                }),
+            );
+            // Wait for parent to receive msgs 1 & 2 before dropping credentials.
+            let mut sync_b = 0u8;
+            unsafe {
+                libc::read(go_pipe[0], &mut sync_b as *mut u8 as *mut libc::c_void, 1);
+            }
+            // 3. Drop to uid=1234, gid=5678 and send implicit credentials.
+            let r3 = unsafe {
+                libc::setresgid(5678, 5678, 5678) == 0 && libc::setresuid(1234, 1234, 1234) == 0
+            };
+            let r4 = send_with_cred(sv[1], b"DROPPED", None);
+            // 4. Spoofing uid=0 after dropping must fail EPERM.
+            let r5 = send_with_cred(
+                sv[1],
+                b"SPOOF",
+                Some(Ucred {
+                    pid: me,
+                    uid: 0,
+                    gid: 5678,
+                }),
+            );
+            let flags = [
+                u8::from(r1.is_ok()),
+                u8::from(r2.is_ok()),
+                u8::from(r3),
+                u8::from(r4.is_ok()),
+                u8::from(r5 == Err(Errno::EPERM)),
+            ];
+            unsafe {
+                libc::write(res_pipe[1], flags.as_ptr() as *const libc::c_void, 5);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(sv[1]);
+            libc::close(res_pipe[1]);
+            libc::close(go_pipe[0]);
+        }
+
+        let (msg1, cred1) = recv_cred(sv[0], false).map_err(|e| format!("recv1: {e}"))?;
+        let (msg2, cred2) = recv_cred(sv[0], true).map_err(|e| format!("recv2: {e}"))?;
+        let go_b = 1u8;
+        unsafe {
+            libc::write(go_pipe[1], &go_b as *const u8 as *const libc::c_void, 1);
+            libc::close(go_pipe[1]);
+        }
+        let (msg3, cred3) = recv_cred(sv[0], false).map_err(|e| format!("recv3: {e}"))?;
+        let mut flags = [0u8; 5];
+        unsafe {
+            libc::read(res_pipe[0], flags.as_mut_ptr() as *mut libc::c_void, 5);
+            libc::close(sv[0]);
+            libc::close(res_pipe[0]);
+            let mut st = 0i32;
+            let _ = sys::wait4(child_pid, &mut st, 0, sys::NULL);
+        }
+
+        p.expect_eq("child send flags", flags, [1, 1, 1, 1, 1]);
+        p.expect_eq("recvmsg payload 1", msg1.as_slice(), b"READY=1");
+        p.expect_eq(
+            "recvmsg SCM_CREDENTIALS implicit root",
+            cred1,
+            Some(Ucred {
+                pid: child_pid,
+                uid: 0,
+                gid: 0,
+            }),
+        );
+        p.expect_eq("recvmmsg payload 2", msg2.as_slice(), b"STATUS=ok");
+        p.expect_eq(
+            "recvmmsg SCM_CREDENTIALS explicit root",
+            cred2,
+            Some(Ucred {
+                pid: child_pid,
+                uid: 0,
+                gid: 0,
+            }),
+        );
+        p.expect_eq("recvmsg payload 3", msg3.as_slice(), b"DROPPED");
+        p.expect_eq(
+            "recvmsg SCM_CREDENTIALS after drop",
+            cred3,
+            Some(Ucred {
+                pid: child_pid,
+                uid: 1234,
+                gid: 5678,
+            }),
+        );
+    })?;
+
+    Ok(())
+}
+
+/// Verifies virtual `/proc/*/loginuid` in `--init` mode (required by
+/// `pam_loginuid.so` on Ubuntu Noble and Fedora 43 during `login: root`).
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_proc_loginuid_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let g = gauntlet
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_uid(0)
+        .with_gid(0);
+
+    gauntlet_probe!(&g, |p| {
+        let initial = std::fs::read_to_string("/proc/self/loginuid")
+            .map_err(|e| format!("read initial loginuid: {e}"))?;
+        p.expect_eq("initial loginuid unset", initial.as_str(), "4294967295");
+
+        let fd = unsafe {
+            libc::open(
+                c"/proc/self/loginuid".as_ptr(),
+                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        p.check(
+            "open /proc/self/loginuid O_WRONLY|O_NOFOLLOW",
+            fd >= 0,
+            format!("fd={fd}"),
+        );
+        if fd >= 0 {
+            p.expect_eq(
+                "ftruncate /proc/self/loginuid",
+                unsafe { libc::ftruncate(fd, 0) },
+                0,
+            );
+            let w = unsafe { libc::write(fd, b"0".as_ptr() as *const libc::c_void, 1) };
+            p.expect_eq("write loginuid '0'", w, 1);
+            unsafe { libc::close(fd) };
+        }
+        p.expect_eq(
+            "/proc/self/loginuid after write",
+            std::fs::read_to_string("/proc/self/loginuid")
+                .map_err(|e| format!("read loginuid: {e}"))?
+                .as_str(),
+            "0",
+        );
+        p.expect_eq(
+            "/proc/1/loginuid after write",
+            std::fs::read_to_string("/proc/1/loginuid")
+                .map_err(|e| format!("read /proc/1/loginuid: {e}"))?
+                .as_str(),
+            "0",
+        );
+
+        let mut res_pipe = [0i32; 2];
+        if unsafe { libc::pipe(res_pipe.as_mut_ptr()) } != 0 {
+            return Err("pipe failed".to_string());
+        }
+        let child_pid = unsafe { libc::fork() };
+        if child_pid < 0 {
+            return Err("fork failed".to_string());
+        }
+        if child_pid == 0 {
+            unsafe { libc::close(res_pipe[0]) };
+            let inherited = std::fs::read_to_string("/proc/self/loginuid")
+                .map(|s| s == "0")
+                .unwrap_or(false);
+            let dropped = unsafe {
+                libc::setresgid(1000, 1000, 1000) == 0 && libc::setresuid(1000, 1000, 1000) == 0
+            };
+            let self_err = {
+                let r = unsafe {
+                    libc::open(
+                        c"/proc/self/loginuid".as_ptr(),
+                        libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if r >= 0 {
+                    unsafe { libc::close(r) };
+                    0
+                } else {
+                    Errno::last() as i32
+                }
+            };
+            let cross_err = {
+                let r = unsafe {
+                    libc::open(
+                        c"/proc/1/loginuid".as_ptr(),
+                        libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if r >= 0 {
+                    unsafe { libc::close(r) };
+                    0
+                } else {
+                    Errno::last() as i32
+                }
+            };
+            let out = [
+                u8::from(inherited),
+                u8::from(dropped),
+                self_err as u8,
+                cross_err as u8,
+            ];
+            unsafe {
+                libc::write(res_pipe[1], out.as_ptr() as *const libc::c_void, 4);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(res_pipe[1]) };
+        let mut out = [0u8; 4];
+        unsafe {
+            libc::read(res_pipe[0], out.as_mut_ptr() as *mut libc::c_void, 4);
+            libc::close(res_pipe[0]);
+            let mut st = 0i32;
+            let _ = sys::wait4(child_pid, &mut st, 0, sys::NULL);
+        }
+        p.expect_eq(
+            "child inherited loginuid, dropped, self & cross write EPERM",
+            out,
+            [1, 1, Errno::EPERM as u8, Errno::EPERM as u8],
+        );
+    })?;
+
+    Ok(())
+}

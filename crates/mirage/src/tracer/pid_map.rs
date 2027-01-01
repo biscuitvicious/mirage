@@ -11,12 +11,22 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, VecDeque},
     ffi::OsString,
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
     os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
 };
 
 use nix::errno::Errno;
+
+use super::process_env::{PidCreds, VirtualIdentity};
+
+fn write_file_if_changed(path: &Path, content: &[u8]) {
+    if fs::read(path).ok().as_deref() == Some(content) {
+        return;
+    }
+    let _ = fs::write(path, content);
+}
 
 /// Linux `TASK_COMM_LEN` (15 characters plus trailing NUL byte).
 pub const TASK_COMM_LEN: usize = 16;
@@ -60,12 +70,63 @@ pub fn encode_cmdline(argv: &[OsString]) -> Vec<u8> {
     out
 }
 
+/// Parses bytes written to `/proc/<pid>/loginuid`: stops at the first NUL byte,
+/// trims ASCII whitespace, accepts `"-1"` as `u32::MAX`, or decimal `u32`.
+pub fn parse_proc_loginuid_write(raw: &[u8]) -> Option<u32> {
+    let nul_trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
+    let s = std::str::from_utf8(nul_trimmed).ok()?.trim();
+    if s == "-1" {
+        return Some(u32::MAX);
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Open writable backing file for `/proc/{self,thread-self,<pid>}[/task/<tid>]/loginuid`.
+#[derive(Debug)]
+struct PendingLoginUidWrite {
+    target_host_tgid: i32,
+    fds: Vec<(i32, u64)>,
+    file: File,
+    initial_bytes: Vec<u8>,
+}
+
 /// Open writable backing file for `/proc/{self,thread-self,<pid>}[/task/<tid>]/comm`.
 #[derive(Debug)]
 struct PendingCommWrite {
     target_host_tid: i32,
     fds: Vec<(i32, u64)>,
     file: File,
+    initial_bytes: Vec<u8>,
+}
+
+/// Destination descriptor for a writable `cgroup.{procs,threads}` staging file.
+#[derive(Debug)]
+pub struct CgroupWriteTarget {
+    /// Host root of the `Cgroup2Filesystem` mount.
+    pub host_root: PathBuf,
+    /// Canonical relative cgroup path (always leading `/`, e.g. `/` or `/init.scope`).
+    pub rel_path: PathBuf,
+    /// Caller's `host_tgid` (used when guest writes `"0"`).
+    pub caller_host_tgid: i32,
+}
+
+/// Open writable backing file for `<cgroup2>/<path>/cgroup.{procs,threads}`.
+#[derive(Debug)]
+struct PendingCgroupWrite {
+    /// Host root of the `Cgroup2Filesystem` mount.
+    host_cgroup_root: PathBuf,
+    /// Canonical relative cgroup path (always leading `/`, e.g. `/` or `/init.scope`).
+    cgroup_rel_path: PathBuf,
+    /// Caller's `host_tgid` (used when guest writes `"0"`).
+    caller_host_tgid: i32,
+    /// `(owner_tgid, fd)` pairs referencing this open file description.
+    fds: Vec<(i32, u64)>,
+    /// Unlinked staging backing file.
+    file: File,
+    /// Previously flushed bytes (avoids redundant re-renders).
     initial_bytes: Vec<u8>,
 }
 
@@ -104,6 +165,11 @@ pub struct PidEntry {
     /// Virtual effective GID synchronized with `VirtualIdentity` (used by
     /// `SO_PEERCRED` in `--init` mode).
     pub virtual_egid: u32,
+    /// Full virtual credential snapshot (UIDs, GIDs, capabilities) synchronized
+    /// with `VirtualIdentity` for `/proc/<pid>/status` and `PIDFD_GET_INFO`.
+    pub creds: PidCreds,
+    /// Virtual audit login UID reported by `/proc/<pid>/loginuid` (`u32::MAX` when unset).
+    pub loginuid: u32,
     /// Virtual `task->comm` name (truncated to 15 bytes, NUL-terminated; all
     /// zeros means fall back to host `/proc/<host_tid>/comm`).
     pub comm: [u8; TASK_COMM_LEN],
@@ -147,8 +213,14 @@ pub struct PidMap {
     by_guest: HashMap<i32, i32>,
     /// Virtual `/proc/<pid>/cmdline` bytes keyed by `host_tgid`.
     cmdlines: HashMap<i32, Vec<u8>>,
+    /// Virtual cgroup2 relative path (leading `/`, default `"/"`) keyed by `host_tgid`.
+    cgroup_paths: HashMap<i32, PathBuf>,
     /// Active writable `/proc/*/comm` backing files awaiting eager flush.
     pending_comm_writes: Vec<PendingCommWrite>,
+    /// Active writable `/proc/*/loginuid` backing files awaiting eager flush.
+    pending_loginuid_writes: Vec<PendingLoginUidWrite>,
+    /// Active writable `cgroup.{procs,threads}` backing files awaiting eager flush.
+    pending_cgroup_writes: Vec<PendingCgroupWrite>,
     /// Virtual foreground process group ID per controlling TTY device `(st_dev, st_rdev)`.
     tty_fg_pgids: HashMap<(u64, u64), i32>,
     /// FIFO queue of original guest sender TGIDs for tracer-dispatched
@@ -180,6 +252,8 @@ impl PidMap {
             guest_sid: 1,
             virtual_euid: euid,
             virtual_egid: egid,
+            creds: PidCreds::from_euid_egid(euid, egid),
+            loginuid: u32::MAX,
             comm: [0u8; TASK_COMM_LEN],
             has_execed: false,
             state: ThreadState::Alive,
@@ -193,7 +267,10 @@ impl PidMap {
             by_host,
             by_guest,
             cmdlines: HashMap::new(),
+            cgroup_paths: HashMap::new(),
             pending_comm_writes: Vec::new(),
+            pending_loginuid_writes: Vec::new(),
+            pending_cgroup_writes: Vec::new(),
             tty_fg_pgids: HashMap::new(),
             pending_fanout_senders: HashMap::new(),
         }
@@ -356,6 +433,7 @@ impl PidMap {
             self.by_guest.remove(&stale.guest_tid);
             if stale.host_tid == stale.host_tgid {
                 self.cmdlines.remove(&child_host_tid);
+                self.cgroup_paths.remove(&child_host_tid);
             }
         }
 
@@ -382,6 +460,8 @@ impl PidMap {
                 guest_sid: parent.guest_sid,
                 virtual_euid: parent.virtual_euid,
                 virtual_egid: parent.virtual_egid,
+                creds: parent.creds,
+                loginuid: parent.loginuid,
                 comm: parent.comm,
                 has_execed: parent.has_execed,
                 state: ThreadState::Alive,
@@ -389,6 +469,9 @@ impl PidMap {
         } else {
             if let Some(cl) = self.cmdlines.get(&parent.host_tgid).cloned() {
                 self.cmdlines.insert(child_host_tid, cl);
+            }
+            if let Some(cg) = self.cgroup_paths.get(&parent.host_tgid).cloned() {
+                self.cgroup_paths.insert(child_host_tid, cg);
             }
             PidEntry {
                 host_tid: child_host_tid,
@@ -400,6 +483,8 @@ impl PidMap {
                 guest_sid: parent.guest_sid,
                 virtual_euid: parent.virtual_euid,
                 virtual_egid: parent.virtual_egid,
+                creds: parent.creds,
+                loginuid: parent.loginuid,
                 comm: parent.comm,
                 has_execed: false,
                 state: ThreadState::Alive,
@@ -633,12 +718,24 @@ impl PidMap {
     /// Updates cached virtual effective `(euid, egid)` for every thread in
     /// `host_tgid` so `SO_PEERCRED` reflects `setuid`/`setgid` mutations.
     pub fn update_creds(&mut self, host_tgid: i32, euid: u32, egid: u32) {
+        self.update_creds_full(host_tgid, PidCreds::from_euid_egid(euid, egid));
+    }
+
+    /// Updates cached full virtual credentials (`creds`, `virtual_euid`,
+    /// `virtual_egid`) for every thread in `host_tgid`.
+    pub fn update_creds_full(&mut self, host_tgid: i32, creds: PidCreds) {
         for entry in self.by_host.values_mut() {
             if entry.host_tgid == host_tgid {
-                entry.virtual_euid = euid;
-                entry.virtual_egid = egid;
+                entry.virtual_euid = creds.euid;
+                entry.virtual_egid = creds.egid;
+                entry.creds = creds;
             }
         }
+    }
+
+    /// Synchronizes cached `PidMap` credentials from `id` for `host_tgid`.
+    pub fn update_identity(&mut self, host_tgid: i32, id: &VirtualIdentity) {
+        self.update_creds_full(host_tgid, PidCreds::from_identity(id));
     }
 
     /// Returns `(guest_tgid, virtual_euid, virtual_egid)` for `host_tgid` (used
@@ -715,12 +812,15 @@ impl PidMap {
         None
     }
 
-    /// Returns deduplicated, sorted `guest_tgid`s of all processes that have at
-    /// least one [`ThreadState::Alive`] thread (for `/proc` readdir filtering).
+    /// Returns deduplicated, sorted `guest_tgid`s of all processes visible in
+    /// `/proc`: alive processes plus unreaped zombie leaders (matching Linux).
     pub fn live_guest_tgids(&self) -> Vec<i32> {
         self.by_host
             .values()
-            .filter(|e| e.state == ThreadState::Alive)
+            .filter(|e| {
+                e.state == ThreadState::Alive
+                    || (e.host_tid == e.host_tgid && e.state == ThreadState::Zombie)
+            })
             .map(|e| e.guest_tgid)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -746,18 +846,20 @@ impl PidMap {
     }
 
     /// Resolves a `/proc/<guest_pid>` entry iff the entry itself is
-    /// [`ThreadState::Alive`], or it is a thread-group leader whose process
-    /// still has at least one alive sibling thread.
+    /// [`ThreadState::Alive`], or it is a thread-group leader that is an
+    /// unreaped [`ThreadState::Zombie`] (matching Linux `/proc/<pid>`
+    /// visibility until `wait()` reaps it) or still has an alive sibling.
     pub fn lookup_proc_entry(&self, guest_pid: i32) -> Option<PidEntry> {
         let entry = self.get_by_guest(guest_pid)?;
         if entry.state == ThreadState::Alive {
             return Some(entry);
         }
         (entry.host_tid == entry.host_tgid
-            && self
-                .by_host
-                .values()
-                .any(|e| e.guest_tgid == entry.guest_tgid && e.state == ThreadState::Alive))
+            && (entry.state == ThreadState::Zombie
+                || self
+                    .by_host
+                    .values()
+                    .any(|e| e.guest_tgid == entry.guest_tgid && e.state == ThreadState::Alive)))
         .then_some(entry)
     }
 
@@ -905,6 +1007,314 @@ impl PidMap {
             pending.fds.retain(|&(t, _)| t != owner_tgid);
         }
         self.pending_comm_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    /// Registers a writable `/proc/*/loginuid` backing file for eager flushing.
+    pub fn register_pending_loginuid_write(
+        &mut self,
+        target_host_tgid: i32,
+        owner_tgid: i32,
+        fd: u64,
+        file: File,
+        initial_bytes: Vec<u8>,
+    ) {
+        self.pending_loginuid_writes.push(PendingLoginUidWrite {
+            target_host_tgid,
+            fds: vec![(owner_tgid, fd)],
+            file,
+            initial_bytes,
+        });
+    }
+
+    /// Flushes any modified writable `/proc/*/loginuid` backing files into `PidEntry::loginuid`.
+    pub fn flush_pending_loginuid_writes(&mut self) {
+        for pending in &mut self.pending_loginuid_writes {
+            let mut buf = Vec::new();
+            if pending.file.seek(SeekFrom::Start(0)).is_ok()
+                && pending.file.read_to_end(&mut buf).is_ok()
+                && buf != pending.initial_bytes
+            {
+                if let Some(uid) = parse_proc_loginuid_write(&buf) {
+                    for entry in self.by_host.values_mut() {
+                        if entry.host_tgid == pending.target_host_tgid {
+                            entry.loginuid = uid;
+                        }
+                    }
+                }
+                pending.initial_bytes = buf;
+            }
+        }
+    }
+
+    pub fn dup_pending_loginuid_fd(&mut self, owner_tgid: i32, old_fd: u64, new_fd: u64) {
+        for pending in &mut self.pending_loginuid_writes {
+            if pending.fds.contains(&(owner_tgid, old_fd))
+                && !pending.fds.contains(&(owner_tgid, new_fd))
+            {
+                pending.fds.push((owner_tgid, new_fd));
+            }
+        }
+    }
+
+    pub fn fork_pending_loginuid_fds(&mut self, parent_tgid: i32, child_tgid: i32) {
+        for pending in &mut self.pending_loginuid_writes {
+            let inherited: Vec<(i32, u64)> = pending
+                .fds
+                .iter()
+                .filter_map(|&(t, fd)| (t == parent_tgid).then_some((child_tgid, fd)))
+                .collect();
+            for pair in inherited {
+                if !pending.fds.contains(&pair) {
+                    pending.fds.push(pair);
+                }
+            }
+        }
+    }
+
+    pub fn close_pending_loginuid_fd(&mut self, owner_tgid: i32, fd: u64) {
+        if self.pending_loginuid_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_loginuid_writes();
+        for pending in &mut self.pending_loginuid_writes {
+            pending.fds.retain(|&pair| pair != (owner_tgid, fd));
+        }
+        self.pending_loginuid_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    pub fn close_pending_loginuid_range(&mut self, owner_tgid: i32, first: u64, last: u64) {
+        if self.pending_loginuid_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_loginuid_writes();
+        for pending in &mut self.pending_loginuid_writes {
+            pending
+                .fds
+                .retain(|&(t, fd)| !(t == owner_tgid && fd >= first && fd <= last));
+        }
+        self.pending_loginuid_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    pub fn close_pending_loginuid_tgid(&mut self, owner_tgid: i32) {
+        if self.pending_loginuid_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_loginuid_writes();
+        for pending in &mut self.pending_loginuid_writes {
+            pending.fds.retain(|&(t, _)| t != owner_tgid);
+        }
+        self.pending_loginuid_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    pub fn is_pending_loginuid_fd(&self, owner_tgid: i32, fd: u64) -> bool {
+        self.pending_loginuid_writes
+            .iter()
+            .any(|p| p.fds.contains(&(owner_tgid, fd)))
+    }
+
+    /// Sets `host_tgid`'s virtual cgroup2 relative path directly (used by
+    /// `clone3(CLONE_INTO_CGROUP)`).
+    pub fn set_cgroup_path(&mut self, host_tgid: i32, rel_path: PathBuf) {
+        self.cgroup_paths.insert(host_tgid, rel_path);
+    }
+
+    /// Returns the virtual cgroup2 path (leading `/`, defaulting to `"/"`) for
+    /// `host_tgid`, flushing pending `cgroup.{procs,threads}` writes first.
+    pub fn cgroup_path_of_host_tgid(&mut self, host_tgid: i32) -> PathBuf {
+        self.flush_pending_cgroup_writes();
+        self.cgroup_paths
+            .get(&host_tgid)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// Returns `true` if any alive process currently belongs to `rel_path`
+    /// (canonical leading `/`) or a descendant cgroup under `rel_path`.
+    pub fn is_cgroup_populated(&self, rel_path: &Path) -> bool {
+        let is_root = rel_path == Path::new("/");
+        self.by_host.values().any(|e| {
+            if e.state != ThreadState::Alive {
+                return false;
+            }
+            let cg = self
+                .cgroup_paths
+                .get(&e.host_tgid)
+                .map(PathBuf::as_path)
+                .unwrap_or_else(|| Path::new("/"));
+            is_root || cg == rel_path || cg.starts_with(rel_path)
+        })
+    }
+
+    /// Returns sorted unique live guest TGIDs placed directly in `rel_path`.
+    pub fn live_guest_tgids_in_cgroup(&self, rel_path: &Path) -> Vec<i32> {
+        self.by_host
+            .values()
+            .filter(|e| {
+                if e.state != ThreadState::Alive {
+                    return false;
+                }
+                let cg = self
+                    .cgroup_paths
+                    .get(&e.host_tgid)
+                    .map(PathBuf::as_path)
+                    .unwrap_or_else(|| Path::new("/"));
+                cg == rel_path
+            })
+            .map(|e| e.guest_tgid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Re-renders `cgroup.procs` and `cgroup.events` on disk for `rel_path` and
+    /// its ancestor directories inside `host_cgroup_root`, skipping writes when
+    /// the contents are unchanged so `inotify(IN_MODIFY)` watchers (e.g.
+    /// `systemd`) never enter a self-triggering read->write->event loop.
+    pub fn sync_cgroup_dir_files(&self, host_cgroup_root: &Path, rel_path: &Path) {
+        let mut cur = rel_path.to_path_buf();
+        loop {
+            let sub = cur.strip_prefix("/").unwrap_or(cur.as_path());
+            let host_dir = if sub.as_os_str().is_empty() {
+                host_cgroup_root.to_path_buf()
+            } else {
+                host_cgroup_root.join(sub)
+            };
+            if host_dir.is_dir() {
+                let tgids = self.live_guest_tgids_in_cgroup(&cur);
+                let mut procs = String::new();
+                for pid in &tgids {
+                    use std::fmt::Write;
+                    let _ = writeln!(procs, "{pid}");
+                }
+                write_file_if_changed(&host_dir.join("cgroup.procs"), procs.as_bytes());
+                let populated = if self.is_cgroup_populated(&cur) { 1 } else { 0 };
+                let events = format!("populated {populated}\nfrozen 0\n");
+                write_file_if_changed(&host_dir.join("cgroup.events"), events.as_bytes());
+            }
+            if cur == Path::new("/") || !cur.pop() {
+                break;
+            }
+            if cur.as_os_str().is_empty() {
+                cur = PathBuf::from("/");
+            }
+        }
+    }
+
+    /// Registers a writable `cgroup.{procs,threads}` staging file for eager
+    /// flushing.
+    pub fn register_pending_cgroup_write(
+        &mut self,
+        target: CgroupWriteTarget,
+        owner_tgid: i32,
+        fd: u64,
+        file: File,
+        initial_bytes: Vec<u8>,
+    ) {
+        self.pending_cgroup_writes.push(PendingCgroupWrite {
+            host_cgroup_root: target.host_root,
+            cgroup_rel_path: target.rel_path,
+            caller_host_tgid: target.caller_host_tgid,
+            fds: vec![(owner_tgid, fd)],
+            file,
+            initial_bytes,
+        });
+    }
+
+    /// Flushes any modified writable `cgroup.{procs,threads}` backing files
+    /// into `self.cgroup_paths` and updates `cgroup.procs`/`cgroup.events`.
+    pub fn flush_pending_cgroup_writes(&mut self) {
+        let mut raw_writes: Vec<(PathBuf, PathBuf, i32, String)> = Vec::new();
+        for pending in &mut self.pending_cgroup_writes {
+            let mut buf = Vec::new();
+            if pending.file.seek(SeekFrom::Start(0)).is_ok()
+                && pending.file.read_to_end(&mut buf).is_ok()
+                && buf != pending.initial_bytes
+            {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                raw_writes.push((
+                    pending.host_cgroup_root.clone(),
+                    pending.cgroup_rel_path.clone(),
+                    pending.caller_host_tgid,
+                    text,
+                ));
+                pending.initial_bytes = buf;
+            }
+        }
+        let mut updates: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+        for (root, new_cg, caller_host_tgid, text) in raw_writes {
+            let trimmed = text.trim();
+            let target_host_tgid = if trimmed == "0" {
+                Some(caller_host_tgid)
+            } else if let Ok(gpid) = trimmed.parse::<i32>()
+                && gpid > 0
+            {
+                self.alive_host_tgid_for_guest(gpid)
+            } else {
+                None
+            };
+            if let Some(htgid) = target_host_tgid {
+                let prev = self
+                    .cgroup_paths
+                    .insert(htgid, new_cg.clone())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                updates.push((root, prev, new_cg));
+            }
+        }
+        for (root, old_cg, new_cg) in updates {
+            self.sync_cgroup_dir_files(&root, &old_cg);
+            if new_cg != old_cg {
+                self.sync_cgroup_dir_files(&root, &new_cg);
+            }
+        }
+    }
+
+    /// Tracks `new_fd` as sharing any pending `cgroup.{procs,threads}` open held by `old_fd`.
+    pub fn dup_pending_cgroup_fd(&mut self, owner_tgid: i32, old_fd: u64, new_fd: u64) {
+        for pending in &mut self.pending_cgroup_writes {
+            if pending.fds.contains(&(owner_tgid, old_fd))
+                && !pending.fds.contains(&(owner_tgid, new_fd))
+            {
+                pending.fds.push((owner_tgid, new_fd));
+            }
+        }
+    }
+
+    /// Flushes pending `cgroup.{procs,threads}` writes and drops `(owner_tgid, fd)`.
+    pub fn close_pending_cgroup_fd(&mut self, owner_tgid: i32, fd: u64) {
+        if self.pending_cgroup_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_cgroup_writes();
+        for pending in &mut self.pending_cgroup_writes {
+            pending.fds.retain(|&pair| pair != (owner_tgid, fd));
+        }
+        self.pending_cgroup_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    /// Flushes pending `cgroup.{procs,threads}` writes and drops FDs in `first..=last`.
+    pub fn close_pending_cgroup_range(&mut self, owner_tgid: i32, first: u64, last: u64) {
+        if self.pending_cgroup_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_cgroup_writes();
+        for pending in &mut self.pending_cgroup_writes {
+            pending
+                .fds
+                .retain(|&(t, fd)| t != owner_tgid || fd < first || fd > last);
+        }
+        self.pending_cgroup_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    /// Flushes pending `cgroup.{procs,threads}` writes and drops all FDs owned by `owner_tgid`.
+    pub fn close_pending_cgroup_tgid(&mut self, owner_tgid: i32) {
+        if self.pending_cgroup_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_cgroup_writes();
+        for pending in &mut self.pending_cgroup_writes {
+            pending.fds.retain(|&(t, _)| t != owner_tgid);
+        }
+        self.pending_cgroup_writes.retain(|p| !p.fds.is_empty());
     }
 
     /// Marks `host_tid` as [`ThreadState::Zombie`] (unless already
@@ -1167,14 +1577,22 @@ mod tests {
         // Cross-process task lookup rejected.
         assert_eq!(map.lookup_proc_task_entry(1, child_worker.guest_tid), None);
 
-        // Once final thread exits, process disappears from /proc queries.
+        // Once final thread exits, the unreaped zombie leader remains visible
+        // in /proc (with no alive tasks) until reaped via wait().
         map.mark_exited(201);
-        assert_eq!(map.lookup_proc_entry(child.guest_tid), None);
-        assert_eq!(map.live_guest_tgids(), vec![1]);
+        assert_eq!(
+            map.lookup_proc_entry(child.guest_tid).map(|e| e.host_tgid),
+            Some(200)
+        );
+        assert_eq!(map.live_guest_tgids(), vec![1, child.guest_tgid]);
         assert_eq!(
             map.live_guest_tids_in_tgid(child.guest_tgid),
             Vec::<i32>::new()
         );
+        // Once reaped, the process disappears from /proc queries.
+        map.mark_reaped(200);
+        assert_eq!(map.lookup_proc_entry(child.guest_tid), None);
+        assert_eq!(map.live_guest_tgids(), vec![1]);
     }
 
     #[test]
@@ -1393,5 +1811,176 @@ mod tests {
             map.comm_of_host(100).as_ref().map(|c| &c[..8]),
             Some(&b"on_exit\0"[..])
         );
+    }
+
+    #[test]
+    fn test_pid_map_cgroup_tracking_inheritance_and_pending_writes() {
+        use std::io::Write;
+        let cg_root = tempfile::tempdir().unwrap();
+        let scope_dir = cg_root.path().join("init.scope");
+        fs::create_dir_all(&scope_dir).unwrap();
+
+        let mut map = PidMap::new(100);
+        assert_eq!(map.cgroup_path_of_host_tgid(100), PathBuf::from("/"));
+        assert!(map.is_cgroup_populated(Path::new("/")));
+        assert!(!map.is_cgroup_populated(Path::new("/init.scope")));
+        assert_eq!(map.live_guest_tgids_in_cgroup(Path::new("/")), vec![1]);
+
+        let mut f = tempfile::tempfile().unwrap();
+        let mut f_dup = f.try_clone().unwrap();
+        map.register_pending_cgroup_write(
+            CgroupWriteTarget {
+                host_root: cg_root.path().to_path_buf(),
+                rel_path: PathBuf::from("/init.scope"),
+                caller_host_tgid: 100,
+            },
+            100,
+            5,
+            f.try_clone().unwrap(),
+            Vec::new(),
+        );
+        map.dup_pending_cgroup_fd(100, 5, 6);
+        f.write_all(b"0\n").unwrap();
+        assert_eq!(
+            map.cgroup_path_of_host_tgid(100),
+            PathBuf::from("/init.scope")
+        );
+        assert!(map.is_cgroup_populated(Path::new("/init.scope")));
+        assert_eq!(
+            map.live_guest_tgids_in_cgroup(Path::new("/init.scope")),
+            vec![1]
+        );
+        assert_eq!(
+            fs::read_to_string(scope_dir.join("cgroup.procs")).unwrap(),
+            "1\n"
+        );
+        assert!(
+            fs::read_to_string(scope_dir.join("cgroup.events"))
+                .unwrap()
+                .contains("populated 1")
+        );
+
+        // Fork inherits parent's cgroup path.
+        let child = map.register_clone(100, 200, false);
+        assert_eq!(
+            map.cgroup_path_of_host_tgid(child.host_tgid),
+            PathBuf::from("/init.scope")
+        );
+
+        // Close original fd; dup'd fd remains active and flushes on close_range.
+        map.close_pending_cgroup_fd(100, 5);
+        f_dup.set_len(0).unwrap();
+        f_dup.seek(SeekFrom::Start(0)).unwrap();
+        f_dup
+            .write_all(format!("{}\n", child.guest_tgid).as_bytes())
+            .unwrap();
+        map.close_pending_cgroup_range(100, 6, 8);
+
+        // Move root back to "/" on tgid close.
+        let mut f2 = tempfile::tempfile().unwrap();
+        map.register_pending_cgroup_write(
+            CgroupWriteTarget {
+                host_root: cg_root.path().to_path_buf(),
+                rel_path: PathBuf::from("/"),
+                caller_host_tgid: 100,
+            },
+            100,
+            9,
+            f2.try_clone().unwrap(),
+            Vec::new(),
+        );
+        f2.write_all(b"0\n").unwrap();
+        map.close_pending_cgroup_tgid(100);
+        assert_eq!(map.cgroup_path_of_host_tgid(100), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn test_sync_cgroup_dir_files_no_spurious_inotify_modify() {
+        let cg_root = tempfile::tempdir().unwrap();
+        let scope_dir = cg_root.path().join("test.scope");
+        fs::create_dir_all(&scope_dir).unwrap();
+        let events_path = scope_dir.join("cgroup.events");
+        fs::write(&events_path, "populated 0\nfrozen 0\n").unwrap();
+        fs::write(scope_dir.join("cgroup.procs"), "").unwrap();
+
+        let ino_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(ino_fd >= 0);
+        let c_path = std::ffi::CString::new(events_path.to_str().unwrap()).unwrap();
+        let wd = unsafe { libc::inotify_add_watch(ino_fd, c_path.as_ptr(), libc::IN_MODIFY) };
+        assert!(wd >= 0);
+
+        let read_event = || -> isize {
+            let mut buf = [0u8; 256];
+            unsafe { libc::read(ino_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
+        };
+
+        let mut map = PidMap::new(100);
+        // Unchanged content must not emit IN_MODIFY.
+        map.sync_cgroup_dir_files(cg_root.path(), Path::new("/test.scope"));
+        assert!(read_event() < 0);
+        assert_eq!(Errno::last(), Errno::EAGAIN);
+
+        // Transition populated 0 -> 1 must emit IN_MODIFY.
+        let child = map.register_clone(100, 200, false);
+        map.set_cgroup_path(child.host_tgid, PathBuf::from("/test.scope"));
+        map.sync_cgroup_dir_files(cg_root.path(), Path::new("/test.scope"));
+        assert!(read_event() > 0);
+        // Drain any remaining events and verify repeated sync emits none.
+        while read_event() > 0 {}
+        map.sync_cgroup_dir_files(cg_root.path(), Path::new("/test.scope"));
+        assert!(read_event() < 0);
+        assert_eq!(Errno::last(), Errno::EAGAIN);
+
+        // Transition populated 1 -> 0 on exit must emit IN_MODIFY.
+        map.mark_exited(child.host_tid);
+        map.sync_cgroup_dir_files(cg_root.path(), Path::new("/test.scope"));
+        assert!(read_event() > 0);
+
+        unsafe {
+            libc::close(ino_fd);
+        }
+    }
+
+    #[test]
+    fn test_pid_map_loginuid_inheritance_and_pending_writes() {
+        use std::io::Write;
+
+        let mut map = PidMap::new(100);
+        assert_eq!(map.get_by_host(100).unwrap().loginuid, u32::MAX);
+
+        let mut f = tempfile::tempfile().unwrap();
+        map.register_pending_loginuid_write(100, 100, 5, f.try_clone().unwrap(), Vec::new());
+        map.dup_pending_loginuid_fd(100, 5, 6);
+        f.write_all(b"1000\n").unwrap();
+        map.flush_pending_loginuid_writes();
+        assert_eq!(map.get_by_host(100).unwrap().loginuid, 1000);
+
+        // Child inherits parent's loginuid.
+        let child = map.register_clone(100, 200, false);
+        assert_eq!(map.get_by_host(child.host_tid).unwrap().loginuid, 1000);
+
+        // Closing original fd keeps dup'd fd active; invalid write is ignored.
+        map.close_pending_loginuid_fd(100, 5);
+        f.set_len(0).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"not-a-uid").unwrap();
+        map.close_pending_loginuid_range(100, 6, 8);
+        assert_eq!(map.get_by_host(100).unwrap().loginuid, 1000);
+
+        // "-1" resets to u32::MAX on tgid close.
+        let mut f2 = tempfile::tempfile().unwrap();
+        map.register_pending_loginuid_write(100, 100, 9, f2.try_clone().unwrap(), Vec::new());
+        f2.write_all(b"-1").unwrap();
+        map.close_pending_loginuid_tgid(100);
+        assert_eq!(map.get_by_host(100).unwrap().loginuid, u32::MAX);
+
+        // Fork inherits pending fd tracking.
+        let mut f3 = tempfile::tempfile().unwrap();
+        map.register_pending_loginuid_write(100, 100, 10, f3.try_clone().unwrap(), Vec::new());
+        map.fork_pending_loginuid_fds(100, 200);
+        map.close_pending_loginuid_fd(100, 10);
+        f3.write_all(b"0").unwrap();
+        map.close_pending_loginuid_fd(200, 10);
+        assert_eq!(map.get_by_host(100).unwrap().loginuid, 0);
     }
 }

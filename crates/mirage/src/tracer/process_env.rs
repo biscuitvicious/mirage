@@ -629,13 +629,32 @@ impl ProcessEnvironment {
     }
 }
 
+/// Highest valid Linux capability number (`CAP_CHECKPOINT_RESTORE`).
+pub const CAP_LAST_CAP: u32 = 40;
+
+/// Capability required to drop bounding bits and modify securebits.
+pub const CAP_SETPCAP: u32 = 8;
+
 /// Full Linux capability bitmask through `CAP_LAST_CAP` (40,
 /// `CAP_CHECKPOINT_RESTORE`).
-pub const FULL_LINUX_CAPS: u64 = (1u64 << 41) - 1;
+pub const FULL_LINUX_CAPS: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 
-/// Virtual Linux capability sets (`effective`, `permitted`, `inheritable`)
-/// for a tracee process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+// Linux `linux/securebits.h` constants.
+pub const SECBIT_NOROOT: u32 = 1 << 0;
+pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
+pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
+pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
+pub const SECURE_ALL_BITS: u32 =
+    SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE;
+pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
+
+/// Virtual Linux capability sets (`effective`, `permitted`, `inheritable`,
+/// `bounding`, `ambient`) and `securebits` for a tracee process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualCapabilities {
     /// Bitmask of currently effective capabilities (`CAP_*`).
     pub effective: u64,
@@ -643,6 +662,25 @@ pub struct VirtualCapabilities {
     pub permitted: u64,
     /// Bitmask of capabilities preserved across `execve` (when eligible).
     pub inheritable: u64,
+    /// Bounding set limiting capabilities gained across `execve`.
+    pub bounding: u64,
+    /// Ambient set preserved across `execve` for eligible unprivileged binaries.
+    pub ambient: u64,
+    /// `SECBIT_*` capability transition flags (`prctl(PR_{GET,SET}_SECUREBITS)`).
+    pub securebits: u32,
+}
+
+impl Default for VirtualCapabilities {
+    fn default() -> Self {
+        Self {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+            bounding: FULL_LINUX_CAPS,
+            ambient: 0,
+            securebits: 0,
+        }
+    }
 }
 
 impl VirtualCapabilities {
@@ -652,9 +690,69 @@ impl VirtualCapabilities {
                 effective: FULL_LINUX_CAPS,
                 permitted: FULL_LINUX_CAPS,
                 inheritable: 0,
+                bounding: FULL_LINUX_CAPS,
+                ambient: 0,
+                securebits: 0,
             }
         } else {
             Self::default()
+        }
+    }
+}
+
+/// Virtual credential snapshot cached per thread in `PidMap` so
+/// `/proc/<pid>/status`, `SO_PEERCRED`, and `PIDFD_GET_INFO` report coherent
+/// guest UIDs, GIDs, and capabilities across processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidCreds {
+    /// Real user ID.
+    pub ruid: u32,
+    /// Effective user ID.
+    pub euid: u32,
+    /// Saved set-user-ID.
+    pub suid: u32,
+    /// Filesystem user ID.
+    pub fsuid: u32,
+    /// Real group ID.
+    pub rgid: u32,
+    /// Effective group ID.
+    pub egid: u32,
+    /// Saved set-group-ID.
+    pub sgid: u32,
+    /// Filesystem group ID.
+    pub fsgid: u32,
+    /// Virtual Linux capability sets and `securebits`.
+    pub caps: VirtualCapabilities,
+}
+
+impl PidCreds {
+    /// Captures a snapshot from a process's [`VirtualIdentity`].
+    pub fn from_identity(id: &VirtualIdentity) -> Self {
+        Self {
+            ruid: id.ruid,
+            euid: id.euid,
+            suid: id.suid,
+            fsuid: id.fsuid,
+            rgid: id.rgid,
+            egid: id.egid,
+            sgid: id.sgid,
+            fsgid: id.fsgid,
+            caps: id.caps,
+        }
+    }
+
+    /// Initializes uniform credentials from effective `(euid, egid)`.
+    pub fn from_euid_egid(euid: u32, egid: u32) -> Self {
+        Self {
+            ruid: euid,
+            euid,
+            suid: euid,
+            fsuid: euid,
+            rgid: egid,
+            egid,
+            sgid: egid,
+            fsgid: egid,
+            caps: VirtualCapabilities::for_euid(euid),
         }
     }
 }

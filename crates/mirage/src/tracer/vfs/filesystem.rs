@@ -8,6 +8,7 @@
 
 mod absent;
 mod bind;
+mod cgroup2;
 mod empty;
 mod identity;
 mod overlay;
@@ -17,6 +18,11 @@ mod shadow;
 
 pub(super) use absent::AbsentFilesystem;
 pub(super) use bind::BindFilesystem;
+pub(super) use cgroup2::Cgroup2Filesystem;
+pub(crate) use cgroup2::{
+    canonical_cgroup_rel_path, collect_cgroup_control_files_for_rmdir, remove_cgroup_control_files,
+    seed_cgroup_dir,
+};
 pub(super) use empty::EmptyFilesystem;
 pub(super) use identity::IdentityFilesystem;
 pub(super) use overlay::OverlayFilesystem;
@@ -101,6 +107,7 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
         }
         match self.origin()? {
             Mount::Proc { .. } => Some(PROC_SUPER_MAGIC),
+            Mount::Cgroup2 { .. } => Some(CGROUP2_SUPER_MAGIC),
             Mount::Scratch { .. } | Mount::Empty { .. } => Some(TMPFS_MAGIC),
             Mount::Overlay { .. } => Some(OVERLAYFS_SUPER_MAGIC),
             Mount::Identity { mount_point, .. } => {
@@ -433,6 +440,7 @@ impl Mount {
             Mount::Empty { mount_point } => Box::new(EmptyFilesystem::new(mount_point)),
             Mount::Absent { mount_point } => Box::new(AbsentFilesystem::new(mount_point)),
             Mount::Proc { mount_point } => Box::new(ProcFilesystem::new(mount_point)),
+            Mount::Cgroup2 { mount_point } => Box::new(Cgroup2Filesystem::new(mount_point)),
         }
     }
 }

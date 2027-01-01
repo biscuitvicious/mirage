@@ -446,6 +446,27 @@ fn handle_empty_path_at(
                 }
             }
         }
+        name_to_handle_at if (syscall.args[4] & at_empty) != 0 => {
+            let raw_fd = syscall.args[0] as i32;
+            if raw_fd >= 0 {
+                let fd = raw_fd as u64;
+                let (is_synthetic, tracked_path) = {
+                    let files = thread.env.files.lock();
+                    (
+                        files.synthetic_fds.contains(&fd),
+                        files.fd_paths.get(&fd).cloned(),
+                    )
+                };
+                let cwd = thread.env.cwd();
+                let is_virtualized_fd = is_synthetic
+                    || tracked_path
+                        .as_deref()
+                        .is_some_and(|p| thread.vfs_view().mount_id_for(p, &cwd).is_some());
+                if is_virtualized_fd {
+                    super::suppress(thread, syscall, Err(Errno::EOPNOTSUPP))?;
+                }
+            }
+        }
         readlinkat => {
             let fd = syscall.args[0];
             if thread.env.files.lock().synthetic_fds.contains(&fd) {
@@ -669,6 +690,9 @@ fn auto_resolve_path_arg(
             .is_break()
             || super::pid::try_proc_comm_open_entry(thread, syscall, &candidate, path_idx, def)?
                 .is_break()
+            || super::pid::try_proc_loginuid_open_entry(thread, syscall, &candidate, path_idx, def)?
+                .is_break()
+            || try_cgroup_control_open_entry(thread, syscall, &candidate, path_idx, def)?.is_break()
     } {
         return Ok(());
     }
@@ -1066,7 +1090,7 @@ fn auto_resolve_path_arg(
                     return Ok(());
                 }
                 setxattr | lsetxattr | removexattr | lremovexattr | inotify_add_watch
-                | fanotify_mark => {
+                | fanotify_mark | name_to_handle_at => {
                     syscall.suppress(Err(Errno::EOPNOTSUPP), &regs)?;
                     return Ok(());
                 }
@@ -1153,6 +1177,11 @@ fn auto_resolve_path_arg(
             }
         };
         let is_virtualized = virtual_open_backing || resolved.is_mount_transformed;
+        if syscall.nr == crate::registry::generated::Sysnr::name_to_handle_at && is_virtualized {
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            syscall.suppress(Err(Errno::EOPNOTSUPP), &regs)?;
+            return Ok(());
+        }
         let path_rewritten = is_virtualized || effective_host_path != original_path;
 
         if path_rewritten {
@@ -1310,6 +1339,46 @@ fn auto_resolve_path_arg(
             };
             syscall.tracked.open_is_writable_mount = is_writable_mount;
             syscall.tracked.open_is_lower_overlay = is_lower_overlay;
+            if def.is_open()
+                && !virtual_open_backing
+                && !is_virtual_file_open
+                && !open_info.is_opath()
+                && is_writable_mount
+                && !is_lower_overlay
+            {
+                const CAP_DAC_OVERRIDE_BIT: u32 = 1;
+                let has_dac_override = (thread.env.identity.lock().caps.effective
+                    & (1u64 << CAP_DAC_OVERRIDE_BIT))
+                    != 0;
+                if has_dac_override && let Some(flags) = open_info.flags {
+                    let needed_owner_bits: u32 = match (flags as i32) & libc::O_ACCMODE {
+                        libc::O_RDONLY => 0o400,
+                        libc::O_WRONLY => 0o200,
+                        libc::O_RDWR => 0o600,
+                        _ => 0,
+                    };
+                    if needed_owner_bits != 0
+                        && let Ok(meta) = effective_host_path.symlink_metadata()
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        // SAFETY: side-effect-free host effective UID query.
+                        let host_euid = unsafe { libc::geteuid() };
+                        let orig_mode = meta.mode() & 0o7777;
+                        if meta.is_file()
+                            && meta.uid() == host_euid
+                            && (orig_mode & needed_owner_bits) != needed_owner_bits
+                            && fs::set_permissions(
+                                effective_host_path,
+                                fs::Permissions::from_mode(orig_mode | needed_owner_bits),
+                            )
+                            .is_ok()
+                        {
+                            syscall.tracked.temp_chmod_restore =
+                                Some((effective_host_path.to_path_buf(), orig_mode));
+                        }
+                    }
+                }
+            }
             if open_info.is_tmpfile() {
                 syscall.tracked.open_is_tmpfile = true;
             } else {
@@ -1433,21 +1502,138 @@ fn synthesize_stat_data(
         let id = thread.env.identity.lock();
         (id.base_uid, id.base_gid)
     };
-    let vstat = {
+    let (vstat, mount_id, is_mount_root) = {
         let vfs = thread.vfs_view();
         let entry = resolved_path
             .virtual_entry()
             .cloned()
             .unwrap_or_else(|| vfs::VirtualEntry::dir(vfs.has_writable_mount_below(guest_path)));
-        vfs.resolve_virtual_stat(guest_path, &entry, &cwd, base_uid, base_gid)
+        (
+            vfs.resolve_virtual_stat(guest_path, &entry, &cwd, base_uid, base_gid),
+            vfs.mount_id_for(guest_path, &cwd),
+            vfs.is_path_mount_point(guest_path) || guest_path == Path::new("/"),
+        )
     };
 
     debug!(
         stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
         ?vstat,
+        ?mount_id,
+        is_mount_root,
         "Injected synthesized stat for virtual entry"
     );
-    super::stat::write_virtual_stat(thread, syscall, stat_buf_ptr, is_statx, &vstat)
+    super::stat::write_virtual_stat(
+        thread,
+        syscall,
+        stat_buf_ptr,
+        is_statx,
+        &vstat,
+        mount_id,
+        is_mount_root,
+    )
+}
+
+/// Intercepts `open*` calls on `cgroup.{procs,threads,events}` inside a
+/// `Cgroup2Filesystem`: flushes pending writes and syncs `cgroup.procs`/
+/// `cgroup.events` before reads, and redirects writable `cgroup.{procs,threads}`
+/// opens to an unlinked staging file tracked by `PidMap::pending_cgroup_writes`.
+fn try_cgroup_control_open_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    guest_path: &Path,
+    path_idx: usize,
+    def: &SyscallDef,
+) -> anyhow::Result<std::ops::ControlFlow<()>> {
+    use std::io::Write;
+    let Some(pid_map) = thread.env.pid_map.clone() else {
+        return Ok(std::ops::ControlFlow::Continue(()));
+    };
+    let Some((_mp, host_root, rel)) = thread.vfs_view().cgroup2_info_for(guest_path) else {
+        return Ok(std::ops::ControlFlow::Continue(()));
+    };
+    let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return Ok(std::ops::ControlFlow::Continue(()));
+    };
+    if !matches!(
+        file_name,
+        "cgroup.procs" | "cgroup.threads" | "cgroup.events"
+    ) {
+        return Ok(std::ops::ControlFlow::Continue(()));
+    }
+    let rel_dir = rel.parent().unwrap_or(Path::new(""));
+    let cg_rel_path = vfs::canonical_cgroup_rel_path(rel_dir);
+
+    let flags = if syscall.nr == crate::registry::generated::Sysnr::creat {
+        (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64
+    } else if let Some((idx, _)) = def.flags_arg_find("open_flags") {
+        syscall.args[idx]
+    } else if let Some((idx, _)) = def.struct_arg_find("open_how") {
+        let how_ptr = syscall.args[idx];
+        let Some(f) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(how_ptr))? else {
+            return Ok(std::ops::ControlFlow::Break(()));
+        };
+        f
+    } else {
+        0
+    };
+
+    let is_opath = (flags & libc::O_PATH as u64) != 0;
+    let accmode = (flags as i32) & libc::O_ACCMODE;
+    let is_trunc = (flags & libc::O_TRUNC as u64) != 0;
+    let is_write = !is_opath && (accmode == libc::O_WRONLY || accmode == libc::O_RDWR || is_trunc);
+
+    if !is_write {
+        let mut pm = pid_map.lock();
+        pm.flush_pending_cgroup_writes();
+        pm.sync_cgroup_dir_files(&host_root, &cg_rel_path);
+        return Ok(std::ops::ControlFlow::Continue(()));
+    }
+
+    if file_name == "cgroup.events" {
+        return Ok(std::ops::ControlFlow::Continue(()));
+    }
+
+    // Read-only cgroup2 mount rejects writes with EROFS.
+    let cwd = thread.env.cwd();
+    if thread
+        .vfs_view()
+        .is_read_only(guest_path, &cwd)
+        .unwrap_or(false)
+    {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(Errno::EROFS), &regs)?;
+        return Ok(std::ops::ControlFlow::Break(()));
+    }
+
+    // Ensure the parent cgroup directory exists before staging the write.
+    let host_file = host_root.join(&rel);
+    if host_file.symlink_metadata().is_err() {
+        return Ok(std::ops::ControlFlow::Continue(()));
+    }
+
+    let mut temp_file = tempfile::NamedTempFile::new()?;
+    temp_file.write_all(b"")?;
+    temp_file.flush()?;
+    let temp_path = temp_file.path().to_path_buf();
+    let crope = temp_path.try_to_crope().nix()?;
+    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+    thread.tracee.memory.write_rope(&allocation, crope)?;
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    regs.with(|r| r.syscall.args[path_idx] = *allocation)?;
+
+    syscall.tracked.open_guest_path = Some(guest_path.to_path_buf());
+    syscall.tracked.open_is_cloexec = (flags & libc::O_CLOEXEC as u64) != 0;
+    syscall.tracked.open_is_writable_mount = true;
+    syscall.tracked.is_write = true;
+    thread.work.pending_cgroup_open = Some(crate::tracer::work_state::PendingCgroupOpen {
+        host_cgroup_root: host_root,
+        cgroup_rel_path: cg_rel_path,
+        caller_host_tgid: thread.tgid,
+        temp_file,
+        initial_bytes: Vec::new(),
+    });
+    Ok(std::ops::ControlFlow::Break(()))
 }
 
 /// Materialize a purely virtual file's bytes into an anonymous `memfd`

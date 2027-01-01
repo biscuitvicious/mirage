@@ -2131,3 +2131,107 @@ fn test_mount_stack_subtree_helpers_and_sole_root() {
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].mount_point(), Path::new("/mnt"));
 }
+
+#[test]
+fn test_mount_cgroup2_parse_roundtrip_and_reject_mode_suffix() {
+    let m: Mount = "/sys/fs/cgroup:cgroup2".parse().unwrap();
+    assert_eq!(
+        m,
+        Mount::Cgroup2 {
+            mount_point: PathBuf::from("/sys/fs/cgroup")
+        }
+    );
+    assert_eq!(m.to_os_string(), "/sys/fs/cgroup:cgroup2");
+    assert!(m.has_writable_layer());
+    assert!(m.try_unmap_host_path(Path::new("/anything")).is_none());
+    assert!(
+        "invalid:/sys/fs/cgroup:cgroup2:ro"
+            .parse::<Mount>()
+            .is_err()
+    );
+    assert!("/sys/fs/cgroup:cgroup2:ro".parse::<Mount>().is_err());
+}
+
+#[test]
+fn test_vfs_mount_id_for_matches_mountinfo_numbering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    let host_cwd = tmp.path();
+
+    // Without root mount: visible mounts start at 2 (synthetic root is 1).
+    let mut vfs_no_root = VFS::default();
+    assert_eq!(
+        vfs_no_root.mount_id_for(Path::new("/unmounted"), host_cwd),
+        None
+    );
+    vfs_no_root
+        .push_mount(
+            Mount::Absent {
+                mount_point: PathBuf::from("/hidden"),
+            },
+            host_cwd,
+            false,
+        )
+        .unwrap();
+    vfs_no_root
+        .push_mount(
+            Mount::Proc {
+                mount_point: PathBuf::from("/proc"),
+            },
+            host_cwd,
+            false,
+        )
+        .unwrap();
+    vfs_no_root
+        .push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/sub"),
+                host: sub.clone(),
+                mode: Some(AccessMode::ReadWrite),
+            },
+            host_cwd,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        vfs_no_root.mount_id_for(Path::new("/hidden"), host_cwd),
+        None
+    );
+    assert_eq!(
+        vfs_no_root.mount_id_for(Path::new("/proc"), host_cwd),
+        Some(2)
+    );
+    assert_eq!(
+        vfs_no_root.mount_id_for(Path::new("/sub/file"), host_cwd),
+        Some(3)
+    );
+
+    // With root mount: visible mounts start at 1.
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: root,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Cgroup2 {
+            mount_point: PathBuf::from("/sys/fs/cgroup"),
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+    assert_eq!(vfs.mount_id_for(Path::new("/etc/hosts"), host_cwd), Some(1));
+    assert_eq!(
+        vfs.mount_id_for(Path::new("/sys/fs/cgroup/init.scope"), host_cwd),
+        Some(2)
+    );
+}

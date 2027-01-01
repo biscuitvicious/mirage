@@ -11,6 +11,10 @@ pub use filesystem::{
     CGROUP2_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, Filesystem, OVERLAYFS_SUPER_MAGIC, PROC_SUPER_MAGIC,
     RAMFS_MAGIC, SYSFS_MAGIC, TMPFS_MAGIC, VirtualOpenContext, fstype_magic,
 };
+pub(crate) use filesystem::{
+    canonical_cgroup_rel_path, collect_cgroup_control_files_for_rmdir, remove_cgroup_control_files,
+    seed_cgroup_dir,
+};
 pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind};
 pub use view::{VfsCaller, VfsView};
 
@@ -538,13 +542,33 @@ impl VFS {
         Some(rel.to_path_buf())
     }
 
+    /// Returns the host root directories of all active
+    /// [`Cgroup2Filesystem`](filesystem::Cgroup2Filesystem) mounts.
+    pub(crate) fn cgroup2_host_roots(&self) -> Vec<PathBuf> {
+        self.mount_stack
+            .filesystems
+            .iter()
+            .filter_map(|fs| {
+                fs.as_any()
+                    .downcast_ref::<filesystem::Cgroup2Filesystem>()
+                    .map(|cg| cg.host_target().to_path_buf())
+            })
+            .collect()
+    }
+
     /// Attaches the guest tree's shared [`PidMap`](crate::tracer::pid_map::PidMap)
     /// to every [`ProcFilesystem`](filesystem::ProcFilesystem) mount in this
-    /// VFS so `/proc` operates in `--init` mode.
+    /// VFS so `/proc` operates in `--init` mode, and seeds any active
+    /// [`Cgroup2Filesystem`](filesystem::Cgroup2Filesystem) root files.
     pub(crate) fn attach_pid_map(&mut self, pid_map: Shared<crate::tracer::pid_map::PidMap>) {
         for fs in self.mount_stack.filesystems_mut() {
             if let Some(proc_fs) = fs.as_any_mut().downcast_mut::<filesystem::ProcFilesystem>() {
                 proc_fs.set_pid_map(pid_map.clone());
+            } else if let Some(cg_fs) = fs.as_any().downcast_ref::<filesystem::Cgroup2Filesystem>()
+            {
+                pid_map
+                    .lock()
+                    .sync_cgroup_dir_files(cg_fs.host_target(), Path::new("/"));
             }
         }
         self.clear_cache();

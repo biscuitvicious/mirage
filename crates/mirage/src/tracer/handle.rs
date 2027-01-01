@@ -113,7 +113,8 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     let init_mode = thread.env.pid_map.is_some();
     let is_init_ioctl = init_mode
         && syscall.nr == ioctl
-        && matches!(syscall.args[1], pgid::TIOCGPGRP_U64 | pgid::TIOCSPGRP_U64);
+        && (matches!(syscall.args[1], pgid::TIOCGPGRP_U64 | pgid::TIOCSPGRP_U64)
+            || pid::is_pidfd_get_info_ioctl(syscall.args[1]));
     let is_init_peercred = init_mode
         && syscall.nr == getsockopt
         && syscall.args[1] == pid::SOL_SOCKET_U64
@@ -121,10 +122,12 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     let is_init_prctl_name = init_mode
         && syscall.nr == prctl
         && matches!(syscall.args[0], pid::PR_SET_NAME_U64 | pid::PR_GET_NAME_U64);
+    let is_cap_prctl = syscall.nr == prctl && identity::is_cap_prctl_option(syscall.args[0]);
     if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode)
         && !is_init_ioctl
         && !is_init_peercred
         && !is_init_prctl_name
+        && !is_cap_prctl
     {
         return Ok(());
     }
@@ -137,13 +140,19 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         pidfd_open if init_mode => return pid::pidfd_open_entry(thread, syscall),
         fcntl if init_mode => return pid::fcntl_pid_entry(thread, syscall),
         getsockopt if is_init_peercred => return Ok(()),
+        prctl if is_cap_prctl => return identity::prctl_caps_entry(thread, syscall),
         prctl if is_init_prctl_name => return Ok(()),
         #[cfg(target_arch = "x86_64")]
         getpgrp if init_mode => return pgid::pgid_sid_entry(thread, syscall),
         getpgid | getsid | setpgid | setsid if init_mode => {
             return pgid::pgid_sid_entry(thread, syscall);
         }
-        ioctl if is_init_ioctl => return pgid::ioctl_entry(thread, syscall),
+        ioctl if is_init_ioctl => {
+            if pid::is_pidfd_get_info_ioctl(syscall.args[1]) {
+                return Ok(());
+            }
+            return pgid::ioctl_entry(thread, syscall);
+        }
         clone => identity::capture_clone_flags(thread, syscall),
         clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
         clone3 => {}
@@ -251,7 +260,8 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     let init_mode = thread.env.pid_map.is_some();
     let is_init_ioctl = init_mode
         && syscall.nr == ioctl
-        && matches!(syscall.args[1], pgid::TIOCGPGRP_U64 | pgid::TIOCSPGRP_U64);
+        && (matches!(syscall.args[1], pgid::TIOCGPGRP_U64 | pgid::TIOCSPGRP_U64)
+            || pid::is_pidfd_get_info_ioctl(syscall.args[1]));
     let is_init_peercred = init_mode
         && syscall.nr == getsockopt
         && syscall.args[1] == pid::SOL_SOCKET_U64
@@ -259,10 +269,12 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     let is_init_prctl_name = init_mode
         && syscall.nr == prctl
         && matches!(syscall.args[0], pid::PR_SET_NAME_U64 | pid::PR_GET_NAME_U64);
+    let is_cap_prctl = syscall.nr == prctl && identity::is_cap_prctl_option(syscall.args[0]);
     if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode)
         && !is_init_ioctl
         && !is_init_peercred
         && !is_init_prctl_name
+        && !is_cap_prctl
     {
         return Ok(());
     }
@@ -288,7 +300,13 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         getsockopt if is_init_peercred => pid::getsockopt_peercred_exit(thread, &syscall)?,
         prctl if is_init_prctl_name => pid::prctl_name_exit(thread, &syscall)?,
         setsid if init_mode => pgid::setsid_exit(thread, &syscall)?,
-        ioctl if is_init_ioctl => pgid::ioctl_exit(thread, &syscall)?,
+        ioctl if is_init_ioctl => {
+            if pid::is_pidfd_get_info_ioctl(syscall.args[1]) {
+                pid::ioctl_pidfd_get_info_exit(thread, &syscall)?;
+            } else {
+                pgid::ioctl_exit(thread, &syscall)?;
+            }
+        }
         unshare => identity::unshare_exit(thread, &syscall),
         pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
         mount | umount2 if syscall.result.is_ok() => thread.vfs_view().clear_cache(),
@@ -354,6 +372,10 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     // Commit deferred overlay metadata mutations (e.g. post-create whiteout
     // removal, resurrected mkdir `.wh..wh..opq`, post-unlink whiteout creation)
     // and invalidate VFS resolution cache ONLY when the host syscall succeeded.
+    if let Some((host_path, orig_mode)) = syscall.tracked.temp_chmod_restore.take() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(orig_mode));
+    }
     if let Ok(regs) = thread.tracee.registers.load::<ExitStop>()
         && regs.result.is_ok()
     {
@@ -361,6 +383,20 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             thread
                 .vfs_view()
                 .commit_post(&syscall.tracked.post_mutations)?;
+        }
+
+        if matches!(syscall.nr, mkdir | mkdirat)
+            && let Some(rw) = syscall.tracked.path_rewrites.first()
+            && let Some((_mp, host_root, rel)) =
+                thread.vfs_view().cgroup2_info_for(&rw.resolved_guest_path)
+        {
+            if let Err(e) = super::vfs::seed_cgroup_dir(&rw.host_path) {
+                tracing::warn!(?e, path = ?rw.host_path, "Failed to seed cgroup2 control files");
+            }
+            if let Some(pid_map) = &thread.env.pid_map {
+                let cg_rel = super::vfs::canonical_cgroup_rel_path(&rel);
+                pid_map.lock().sync_cgroup_dir_files(&host_root, &cg_rel);
+            }
         }
 
         let should_clear = match syscall.nr {

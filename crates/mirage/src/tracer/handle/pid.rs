@@ -24,7 +24,7 @@ use crate::{
     tracer::{
         pid_map::TASK_COMM_LEN,
         thread::TracedThread,
-        work_state::{CurrentSyscall, PendingProcCommOpen},
+        work_state::{CurrentSyscall, PendingProcCommOpen, PendingProcLoginUidOpen},
     },
 };
 
@@ -39,6 +39,93 @@ pub const PR_SET_NAME_U64: u64 = 15;
 
 /// `prctl(PR_GET_NAME, ...)` option (`u64` form matching `syscall.args[0]`).
 pub const PR_GET_NAME_U64: u64 = 16;
+
+/// Mask and base for Linux `PIDFD_GET_INFO` (`_IOWR(0xFF, 11, struct pidfd_info)`),
+/// matching any struct size (64-byte VER0, 88-byte Linux 6.16+, or larger future ABIs).
+pub const PIDFD_GET_INFO_MASK: u32 = 0xC000_FFFF;
+pub const PIDFD_GET_INFO_BASE: u32 = 0xC000_FF0B;
+
+/// Returns `true` when `cmd` is a `PIDFD_GET_INFO` ioctl request code
+/// (accepting musl's 32-bit sign-extension `0xFFFF_FFFF` in the upper word).
+pub fn is_pidfd_get_info_ioctl(cmd: u64) -> bool {
+    matches!(cmd >> 32, 0 | 0xFFFF_FFFF)
+        && ((cmd as u32) & PIDFD_GET_INFO_MASK) == PIDFD_GET_INFO_BASE
+}
+
+/// Rewrites `ioctl(pidfd, PIDFD_GET_INFO, argp)` output in `--init` mode so
+/// `pid`/`tgid`/`ppid` and `ruid..fsgid` reflect `PidMap` virtual state.
+pub fn ioctl_pidfd_get_info_exit(
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
+) -> Result<()> {
+    const PIDFD_INFO_PID: u64 = 1 << 0;
+    const PIDFD_INFO_CREDS: u64 = 1 << 1;
+
+    let Some(pid_map) = thread.env.pid_map.clone() else {
+        return Ok(());
+    };
+    if syscall.result != Ok(0) {
+        return Ok(());
+    }
+    let cmd = syscall.args[1];
+    let ioc_size = (cmd >> 16) & 0x3FFF;
+    let argp = syscall.args[2];
+    if argp == 0 || ioc_size < 64 {
+        return Ok(());
+    }
+    let Some(mut raw) = super::try_guest_exit(thread, syscall, |mem| {
+        let mut buf = [0u8; 60];
+        mem.read_exact_into(argp, &mut buf)?;
+        Ok(buf)
+    })?
+    else {
+        return Ok(());
+    };
+
+    let mask = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let host_pid = u32::from_ne_bytes(raw[16..20].try_into().unwrap()) as i32;
+    let host_tgid = u32::from_ne_bytes(raw[20..24].try_into().unwrap()) as i32;
+
+    let entry = {
+        let map = pid_map.lock();
+        map.get_by_host(host_pid)
+            .or_else(|| map.get_by_host(host_tgid))
+    };
+
+    if (mask & PIDFD_INFO_PID) != 0 {
+        if let Some(e) = entry {
+            raw[16..20].copy_from_slice(&(e.guest_tid as u32).to_ne_bytes());
+            raw[20..24].copy_from_slice(&(e.guest_tgid as u32).to_ne_bytes());
+            raw[24..28].copy_from_slice(&(e.guest_ppid as u32).to_ne_bytes());
+        } else {
+            raw[16..28].fill(0);
+        }
+    }
+    if (mask & PIDFD_INFO_CREDS) != 0
+        && let Some(e) = entry
+    {
+        let c = e.creds;
+        raw[28..32].copy_from_slice(&c.ruid.to_ne_bytes());
+        raw[32..36].copy_from_slice(&c.rgid.to_ne_bytes());
+        raw[36..40].copy_from_slice(&c.euid.to_ne_bytes());
+        raw[40..44].copy_from_slice(&c.egid.to_ne_bytes());
+        raw[44..48].copy_from_slice(&c.suid.to_ne_bytes());
+        raw[48..52].copy_from_slice(&c.sgid.to_ne_bytes());
+        raw[52..56].copy_from_slice(&c.fsuid.to_ne_bytes());
+        raw[56..60].copy_from_slice(&c.fsgid.to_ne_bytes());
+    }
+
+    let _ = super::try_guest_exit(thread, syscall, |mem| {
+        mem.write_bytes(argp + 16, &raw[16..60])
+    })?;
+    trace!(
+        host_pid,
+        host_tgid,
+        mapped = ?entry.map(|e| (e.guest_tid, e.guest_tgid, e.guest_ppid)),
+        "Rewrote PIDFD_GET_INFO output"
+    );
+    Ok(())
+}
 
 // Linux UAPI `fcntl(2)` command and owner-type constants (portable across glibc/musl/Bionic).
 const F_GETLK_CMD: i32 = 5;
@@ -648,6 +735,151 @@ pub(super) fn try_proc_comm_open_entry(
     syscall.tracked.is_write = true;
     thread.work.pending_comm_open = Some(PendingProcCommOpen {
         target_host_tid,
+        temp_file,
+        initial_bytes,
+    });
+    Ok(ControlFlow::Break(()))
+}
+
+/// Intercepts writable `open*` calls on
+/// `/proc/{self,thread-self,<pid>}[/task/<tid>]/loginuid` in `--init` mode
+/// (used by `pam_loginuid.so` on Ubuntu Noble and Fedora 43) via an unlinked
+/// temporary backing file flushed eagerly into `PidMap`.
+pub(super) fn try_proc_loginuid_open_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    guest_path: &Path,
+    path_idx: usize,
+    def: &SyscallDef,
+) -> Result<ControlFlow<()>> {
+    const CAP_AUDIT_CONTROL: u32 = 30;
+    let Some(pid_map) = thread.env.pid_map.clone() else {
+        return Ok(ControlFlow::Continue(()));
+    };
+    let Some(sub_path) = thread.vfs_view().proc_subpath(guest_path) else {
+        return Ok(ControlFlow::Continue(()));
+    };
+
+    let parts: Vec<&[u8]> = sub_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.as_encoded_bytes()),
+            _ => None,
+        })
+        .collect();
+
+    let (target_pid_opt, target_tid_opt): (Option<i32>, Option<i32>) = match parts.as_slice() {
+        [b"self", b"loginuid"] => {
+            let Some(tgid) = pid_map.lock().guest_tgid_of_host(thread.pid.as_raw()) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            (Some(tgid), None)
+        }
+        [b"thread-self", b"loginuid"] => {
+            let Some(e) = pid_map.lock().get_by_host(thread.pid.as_raw()) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            (Some(e.guest_tgid), Some(e.guest_tid))
+        }
+        [b"self", b"task", tid_b, b"loginuid"] => {
+            let Some(tgid) = pid_map.lock().guest_tgid_of_host(thread.pid.as_raw()) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            (Some(tgid), parse_strict_positive_pid_bytes(tid_b))
+        }
+        [pid_b, b"loginuid"] => (parse_strict_positive_pid_bytes(pid_b), None),
+        [pid_b, b"task", tid_b, b"loginuid"] => (
+            parse_strict_positive_pid_bytes(pid_b),
+            parse_strict_positive_pid_bytes(tid_b),
+        ),
+        _ => return Ok(ControlFlow::Continue(())),
+    };
+
+    let flags = if syscall.nr == Sysnr::creat {
+        (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64
+    } else if let Some((idx, _)) = def.flags_arg_find("open_flags") {
+        syscall.args[idx]
+    } else if let Some((idx, _)) = def.struct_arg_find("open_how") {
+        let how_ptr = syscall.args[idx];
+        let Some(f) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(how_ptr))? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        f
+    } else {
+        0
+    };
+
+    let is_opath = (flags & libc::O_PATH as u64) != 0;
+    let accmode = (flags as i32) & libc::O_ACCMODE;
+    let is_trunc = (flags & libc::O_TRUNC as u64) != 0;
+    let is_write = !is_opath && (accmode == libc::O_WRONLY || accmode == libc::O_RDWR || is_trunc);
+    if !is_write {
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    let can_set_loginuid = {
+        let id = thread.env.identity.lock();
+        id.euid == 0 || (id.caps.effective & (1u64 << CAP_AUDIT_CONTROL)) != 0
+    };
+    if !can_set_loginuid {
+        super::suppress(thread, syscall, Err(Errno::EPERM))?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    let (target_host_tgid, existing_loginuid) = {
+        let mut pm = pid_map.lock();
+        pm.flush_pending_loginuid_writes();
+        let Some(caller) = pm.get_by_host(thread.pid.as_raw()) else {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+            return Ok(ControlFlow::Break(()));
+        };
+        let Some(target_pid) = target_pid_opt else {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+            return Ok(ControlFlow::Break(()));
+        };
+        let target_entry = match target_tid_opt {
+            Some(tid) => pm.lookup_proc_task_entry(target_pid, tid),
+            None => pm.lookup_proc_entry(target_pid),
+        };
+        let Some(target) = target_entry else {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+            return Ok(ControlFlow::Break(()));
+        };
+        if target.guest_tgid != caller.guest_tgid {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::EPERM))?;
+            return Ok(ControlFlow::Break(()));
+        }
+        (target.host_tgid, target.loginuid.to_string().into_bytes())
+    };
+
+    let initial_bytes = if accmode == libc::O_WRONLY || is_trunc {
+        Vec::new()
+    } else {
+        existing_loginuid
+    };
+
+    let mut temp_file = NamedTempFile::new()?;
+    if !initial_bytes.is_empty() {
+        temp_file.write_all(&initial_bytes)?;
+        temp_file.flush()?;
+        temp_file.as_file_mut().seek(SeekFrom::Start(0))?;
+    }
+
+    let crope = temp_file.path().try_to_crope().nix()?;
+    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+    thread.tracee.memory.write_rope(&allocation, crope)?;
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    regs.with(|r| r.syscall.args[path_idx] = *allocation)?;
+
+    syscall.tracked.open_guest_path = Some(guest_path.to_path_buf());
+    syscall.tracked.is_write = true;
+    thread.work.pending_loginuid_open = Some(PendingProcLoginUidOpen {
+        target_host_tgid,
         temp_file,
         initial_bytes,
     });

@@ -1459,11 +1459,22 @@ impl Hypervisor {
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
                     thread.env.uts.lock().close_pending_tgid(thread.tgid);
                     if let Some(pid_map) = &thread.env.pid_map {
-                        pid_map.lock().close_pending_comm_tgid(thread.tgid);
+                        let mut pm = pid_map.lock();
+                        pm.close_pending_comm_tgid(thread.tgid);
+                        pm.close_pending_loginuid_tgid(thread.tgid);
+                        pm.close_pending_cgroup_tgid(thread.tgid);
                     }
                 }
                 if let Some(pid_map) = &thread.env.pid_map {
-                    pid_map.lock().mark_exited(pid.as_raw());
+                    let cg_roots = thread.vfs.lock().cgroup2_host_roots();
+                    let mut pm = pid_map.lock();
+                    pm.mark_exited(pid.as_raw());
+                    if !cg_roots.is_empty() {
+                        let cg_rel = pm.cgroup_path_of_host_tgid(thread.tgid);
+                        for host_root in &cg_roots {
+                            pm.sync_cgroup_dir_files(host_root, &cg_rel);
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -1750,7 +1761,15 @@ impl Hypervisor {
                         // so resume() never calls PTRACE_LISTEN (which returns EIO).
                         thread.work.in_group_stop = false;
                         if let Some(pid_map) = &thread.env.pid_map {
-                            pid_map.lock().mark_exited(thread.pid.as_raw());
+                            let cg_roots = thread.vfs.lock().cgroup2_host_roots();
+                            let mut pm = pid_map.lock();
+                            pm.mark_exited(thread.pid.as_raw());
+                            if !cg_roots.is_empty() {
+                                let cg_rel = pm.cgroup_path_of_host_tgid(thread.tgid);
+                                for host_root in &cg_roots {
+                                    pm.sync_cgroup_dir_files(host_root, &cg_rel);
+                                }
+                            }
                         }
                         debug!("Process exiting");
                         Ok(ThreadAction::Resume)

@@ -587,7 +587,7 @@ impl Gauntlet {
                     .iter()
                     .any(|l| matches!(l, OverlayLayer::Upper { .. })),
                 Mount::Empty { .. } | Mount::Absent { .. } | Mount::Proc { .. } => true,
-                Mount::Scratch { .. } => false,
+                Mount::Scratch { .. } | Mount::Cgroup2 { .. } => false,
             })
             .unwrap_or(false)
     }

@@ -914,3 +914,824 @@ echo host_mount_ok",
 
     Ok(())
 }
+
+/// Verifies `/proc/self/fd/<n>` magic-link expansion in `mount(2)`/`umount2(2)`,
+/// `name_to_handle_at` returning `EOPNOTSUPP` on virtualized paths, and distinct
+/// per-mount `st_dev` / `stx_mnt_id` values matching `/proc/self/mountinfo`.
+#[apply(gauntlet_lib_test)]
+fn test_mount_via_proc_self_fd_and_mount_point_identity(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("mnt_proc_fd");
+    let sub = base.join("sub");
+    std::fs::create_dir_all(&sub)?;
+
+    let g = gauntlet
+        .with_uid(0)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+
+    gauntlet_probe!(&g, |p| {
+        const STATX_MNT_ID: u32 = 0x0000_1000;
+        const STATX_MNT_ID_UNIQUE: u32 = 0x0000_4000;
+        const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+        const UMOUNT_NOFOLLOW: libc::c_int = 8;
+
+        #[repr(C)]
+        struct FileHandle {
+            handle_bytes: u32,
+            handle_type: i32,
+            f_handle: [u8; 64],
+        }
+
+        fn parse_mountinfo_id_and_dev(target: &str) -> Option<(u64, u64)> {
+            let content = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+            for line in content.lines() {
+                let mut parts = line.split_whitespace();
+                let id = parts.next()?.parse::<u64>().ok()?;
+                let _parent = parts.next()?;
+                let dev = parts.next()?;
+                let _root = parts.next()?;
+                let mp = parts.next()?;
+                if mp == target {
+                    let (maj_s, min_s) = dev.split_once(':')?;
+                    let maj = maj_s.parse::<u32>().ok()?;
+                    let min = min_s.parse::<u32>().ok()?;
+                    let dev_num = libc::makedev(maj, min) as u64;
+                    return Some((id, dev_num));
+                }
+            }
+            None
+        }
+
+        fn call_statx(
+            path: &str,
+            req_mask: u32,
+        ) -> std::result::Result<(u32, u64, u64, u64, u64), Errno> {
+            let c_path = CString::new(path).unwrap();
+            let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::statx(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    0,
+                    libc::STATX_BASIC_STATS | req_mask,
+                    &mut stx,
+                )
+            };
+            if rc != 0 {
+                return Err(Errno::last());
+            }
+            let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor) as u64;
+            Ok((
+                stx.stx_mask,
+                dev,
+                stx.stx_mnt_id,
+                stx.stx_attributes,
+                stx.stx_attributes_mask,
+            ))
+        }
+
+        fn call_name_to_handle_at(
+            dirfd: libc::c_int,
+            path: &str,
+            flags: libc::c_int,
+        ) -> std::result::Result<(), Errno> {
+            let c_path = CString::new(path).unwrap();
+            let mut handle = FileHandle {
+                handle_bytes: 64,
+                handle_type: 0,
+                f_handle: [0u8; 64],
+            };
+            let mut mnt_id: libc::c_int = 0;
+            let rc = unsafe {
+                sys::name_to_handle_at(
+                    dirfd,
+                    c_path.as_ptr(),
+                    (&mut handle as *mut FileHandle).cast::<libc::c_void>(),
+                    &mut mnt_id,
+                    flags,
+                )
+            };
+            rc.map(|_| ())
+        }
+
+        // Open /test_mnt/sub with O_PATH | O_CLOEXEC and mount via /proc/self/fd/<fd>.
+        let c_sub = CString::new("/test_mnt/sub").unwrap();
+        let fd = unsafe { libc::open(c_sub.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        p.check(
+            "open O_PATH /test_mnt/sub",
+            fd >= 0,
+            format!("fd={fd} errno={}", Errno::last()),
+        );
+        let fd_path = format!("/proc/self/fd/{fd}");
+
+        p.expect_eq(
+            "mount tmpfs via /proc/self/fd/<n>",
+            raw_mount(Some("tmpfs"), &fd_path, Some("tmpfs"), 0, None),
+            Ok(()),
+        );
+
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        p.check(
+            "mountinfo records /test_mnt/sub (not /proc/self/fd/<n>)",
+            mountinfo.lines().any(|l| {
+                let mut it = l.split_whitespace();
+                it.nth(4) == Some("/test_mnt/sub")
+            }) && !mountinfo.contains("/proc/self/fd/"),
+            format!("mountinfo:\n{mountinfo}"),
+        );
+
+        // name_to_handle_at on virtual /proc and AT_EMPTY_PATH on virtualized fd -> EOPNOTSUPP.
+        p.expect_eq(
+            "name_to_handle_at /proc -> EOPNOTSUPP",
+            call_name_to_handle_at(libc::AT_FDCWD, "/proc", 0),
+            Err(Errno::EOPNOTSUPP),
+        );
+        p.expect_eq(
+            "name_to_handle_at AT_EMPTY_PATH /test_mnt/sub -> EOPNOTSUPP",
+            call_name_to_handle_at(fd, "", libc::AT_EMPTY_PATH),
+            Err(Errno::EOPNOTSUPP),
+        );
+
+        // stat & statx report distinct per-mount st_dev and stx_mnt_id matching mountinfo.
+        let (proc_id, proc_dev) = parse_mountinfo_id_and_dev("/proc").unwrap();
+        let (mnt_id, mnt_dev) = parse_mountinfo_id_and_dev("/test_mnt").unwrap();
+        let (sub_id, sub_dev) = parse_mountinfo_id_and_dev("/test_mnt/sub").unwrap();
+        p.check(
+            "mount_ids are distinct",
+            proc_id != mnt_id && mnt_id != sub_id && proc_id != sub_id,
+            format!("ids: proc={proc_id} mnt={mnt_id} sub={sub_id}"),
+        );
+
+        for (path, want_id, want_dev) in [
+            ("/proc", proc_id, proc_dev),
+            ("/test_mnt", mnt_id, mnt_dev),
+            ("/test_mnt/sub", sub_id, sub_dev),
+        ] {
+            let c_p = CString::new(path).unwrap();
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let st_rc = unsafe { libc::stat(c_p.as_ptr(), &mut st) };
+            p.expect_eq(&format!("stat {path}"), st_rc, 0);
+            p.expect_eq(
+                &format!("stat({path}).st_dev matches mountinfo"),
+                st.st_dev as u64,
+                want_dev,
+            );
+
+            let (mask, dev, got_id, attrs, attrs_mask) = call_statx(path, STATX_MNT_ID).unwrap();
+            p.check(
+                &format!("statx({path}, STATX_MNT_ID) sets mask"),
+                (mask & STATX_MNT_ID) != 0,
+                format!("mask={mask:#x}"),
+            );
+            p.expect_eq(&format!("statx({path}).dev"), dev, want_dev);
+            p.expect_eq(&format!("statx({path}).mnt_id"), got_id, want_id);
+            p.check(
+                &format!("statx({path}) reports STATX_ATTR_MOUNT_ROOT"),
+                (attrs_mask & STATX_ATTR_MOUNT_ROOT) != 0 && (attrs & STATX_ATTR_MOUNT_ROOT) != 0,
+                format!("attrs={attrs:#x} attrs_mask={attrs_mask:#x}"),
+            );
+
+            let (um_mask, _dev, um_id, _, _) = call_statx(path, STATX_MNT_ID_UNIQUE).unwrap();
+            p.check(
+                &format!("statx({path}, STATX_MNT_ID_UNIQUE) sets mask"),
+                (um_mask & STATX_MNT_ID_UNIQUE) != 0,
+                format!("mask={um_mask:#x}"),
+            );
+            p.expect_eq(&format!("statx({path}).mnt_id_unique"), um_id, want_id);
+        }
+
+        // Non-mount child directory reports STATX_ATTR_MOUNT_ROOT cleared.
+        std::fs::create_dir("/test_mnt/sub/inner").expect("mkdir /test_mnt/sub/inner");
+        let (_im, _idev, _iid, inner_attrs, inner_attrs_mask) =
+            call_statx("/test_mnt/sub/inner", STATX_MNT_ID).unwrap();
+        p.check(
+            "statx(/test_mnt/sub/inner) clears STATX_ATTR_MOUNT_ROOT",
+            (inner_attrs_mask & STATX_ATTR_MOUNT_ROOT) != 0
+                && (inner_attrs & STATX_ATTR_MOUNT_ROOT) == 0,
+            format!("attrs={inner_attrs:#x} attrs_mask={inner_attrs_mask:#x}"),
+        );
+        std::fs::remove_dir("/test_mnt/sub/inner").expect("rmdir /test_mnt/sub/inner");
+
+        // umount2 with UMOUNT_NOFOLLOW rejects magic link with EINVAL; normal
+        // umount2 while `fd` is still open fails with EBUSY; MNT_DETACH succeeds.
+        p.expect_eq(
+            "umount2(/proc/self/fd/<n>, UMOUNT_NOFOLLOW) -> EINVAL",
+            raw_umount2(&fd_path, UMOUNT_NOFOLLOW),
+            Err(Errno::EINVAL),
+        );
+        p.expect_eq(
+            "umount2(/proc/self/fd/<n>, 0) while fd open -> EBUSY",
+            raw_umount2(&fd_path, 0),
+            Err(Errno::EBUSY),
+        );
+        p.expect_eq(
+            "umount2(/proc/self/fd/<n>, MNT_DETACH) -> Ok",
+            raw_umount2(&fd_path, libc::MNT_DETACH),
+            Ok(()),
+        );
+
+        unsafe { libc::close(fd) };
+    })?;
+
+    Ok(())
+}
+
+/// Verifies pure virtual `cgroup2` mounting, `CGROUP2_SUPER_MAGIC`, control
+/// file seeding on `mkdir`, process migration via `cgroup.procs` and
+/// `/proc/self/cgroup`, `ENOTEMPTY` on non-empty `rmdir`, cleanup `rmdir`, and
+/// `umount2`.
+#[apply(gauntlet_lib_test)]
+fn test_cgroup2_mount_hierarchy_and_proc_cgroup(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("mnt_cgroup2");
+    let cg_dir = base.join("cgroup");
+    std::fs::create_dir_all(&cg_dir)?;
+
+    let g = gauntlet
+        .with_uid(0)
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+
+    gauntlet_probe!(&g, |p| {
+        const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+        let cg = "/test_mnt/cgroup";
+
+        p.expect_eq(
+            "mount cgroup2",
+            raw_mount(Some("cgroup2"), cg, Some("cgroup2"), 0, None),
+            Ok(()),
+        );
+
+        // Check statfs magic.
+        let c_cg = CString::new(cg).unwrap();
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        let sfs_rc = unsafe { libc::statfs(c_cg.as_ptr(), &mut sfs) };
+        p.expect_eq("statfs cgroup2", sfs_rc, 0);
+        p.expect_eq("cgroup2 f_type", sfs.f_type as i64, CGROUP2_SUPER_MAGIC);
+
+        // Check /proc/mounts and /proc/self/mountinfo report cgroup2.
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+        p.check(
+            "/proc/mounts lists cgroup2",
+            mounts
+                .lines()
+                .any(|l| l.contains(" /test_mnt/cgroup cgroup2 ")),
+            format!("mounts:\n{mounts}"),
+        );
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        p.check(
+            "/proc/self/mountinfo lists cgroup2",
+            mountinfo
+                .lines()
+                .any(|l| l.contains(" /test_mnt/cgroup ") && l.contains(" - cgroup2 ")),
+            format!("mountinfo:\n{mountinfo}"),
+        );
+
+        // Core control files exist at root.
+        for name in [
+            "cgroup.controllers",
+            "cgroup.subtree_control",
+            "cgroup.procs",
+            "cgroup.threads",
+            "cgroup.events",
+            "cgroup.type",
+            "cgroup.stat",
+        ] {
+            let full = format!("{cg}/{name}");
+            p.check(
+                &format!("root control file {name} exists"),
+                Path::new(&full).is_file(),
+                format!("missing {full}"),
+            );
+        }
+
+        // mkdir seeds control files.
+        let scope = format!("{cg}/init.scope");
+        std::fs::create_dir(&scope).expect("mkdir init.scope");
+        for name in [
+            "cgroup.controllers",
+            "cgroup.subtree_control",
+            "cgroup.procs",
+            "cgroup.threads",
+            "cgroup.events",
+            "cgroup.type",
+            "cgroup.stat",
+        ] {
+            let full = format!("{scope}/{name}");
+            p.check(
+                &format!("init.scope control file {name} exists"),
+                Path::new(&full).is_file(),
+                format!("missing {full}"),
+            );
+        }
+
+        // Move self ("0\n") into init.scope.
+        std::fs::write(format!("{scope}/cgroup.procs"), "0\n").expect("write cgroup.procs");
+        let self_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        p.expect_eq(
+            "/proc/self/cgroup after move",
+            self_cg.as_str(),
+            "0::/init.scope\n",
+        );
+
+        let my_pid = unsafe { libc::getpid() }.to_string();
+        let procs = std::fs::read_to_string(format!("{scope}/cgroup.procs")).unwrap();
+        p.check(
+            "init.scope/cgroup.procs contains guest pid",
+            procs.lines().any(|l| l.trim() == my_pid),
+            format!("procs={procs:?}, my_pid={my_pid}"),
+        );
+        let events = std::fs::read_to_string(format!("{scope}/cgroup.events")).unwrap();
+        p.check(
+            "init.scope/cgroup.events populated 1",
+            events.contains("populated 1"),
+            format!("events={events:?}"),
+        );
+
+        // Child dir blocks rmdir with ENOTEMPTY.
+        let child = format!("{scope}/child");
+        std::fs::create_dir(&child).expect("mkdir child");
+        let c_scope = CString::new(scope.as_str()).unwrap();
+        let rmdir_nonempty = unsafe { libc::rmdir(c_scope.as_ptr()) };
+        let err = if rmdir_nonempty == 0 {
+            Ok(())
+        } else {
+            Err(Errno::last())
+        };
+        p.expect_eq(
+            "rmdir non-empty cgroup -> ENOTEMPTY",
+            err,
+            Err(Errno::ENOTEMPTY),
+        );
+
+        std::fs::remove_dir(&child).expect("rmdir child");
+        std::fs::write(format!("{cg}/cgroup.procs"), "0\n").expect("move self back to root");
+        p.expect_eq(
+            "/proc/self/cgroup back at root",
+            std::fs::read_to_string("/proc/self/cgroup")
+                .unwrap()
+                .as_str(),
+            "0::/\n",
+        );
+
+        std::fs::remove_dir(&scope).expect("rmdir empty init.scope with seeded files");
+
+        // Inotify safety: reading cgroup.events must not trigger spurious IN_MODIFY,
+        // while a child exiting from the cgroup transitions populated 1 -> 0 and
+        // notifies watchers.
+        let watch_scope = format!("{cg}/watch.scope");
+        std::fs::create_dir(&watch_scope).expect("mkdir watch.scope");
+        let events_file = format!("{watch_scope}/cgroup.events");
+        let ino_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        p.check("inotify_init1 ok", ino_fd >= 0, format!("ino_fd={ino_fd}"));
+        let c_ev = CString::new(events_file.as_str()).unwrap();
+        let wd = unsafe { libc::inotify_add_watch(ino_fd, c_ev.as_ptr(), libc::IN_MODIFY) };
+        p.check("inotify_add_watch ok", wd >= 0, format!("wd={wd}"));
+
+        let drain_ino = |fd: i32| -> usize {
+            let mut total = 0usize;
+            let mut buf = [0u8; 512];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                total += n as usize;
+            }
+            total
+        };
+        let _ = std::fs::read_to_string(&events_file).unwrap();
+        let _ = std::fs::read_to_string(&events_file).unwrap();
+        p.expect_eq(
+            "reading cgroup.events fires zero IN_MODIFY",
+            drain_ino(ino_fd),
+            0,
+        );
+
+        let c_pid = unsafe { libc::fork() };
+        if c_pid < 0 {
+            return Err("fork failed".to_string());
+        }
+        if c_pid == 0 {
+            let _ = std::fs::write(format!("{watch_scope}/cgroup.procs"), "0\n");
+            unsafe { libc::_exit(0) };
+        }
+        let mut st = 0i32;
+        unsafe { libc::waitpid(c_pid, &mut st, 0) };
+        p.check(
+            "child move+exit triggers IN_MODIFY on cgroup.events",
+            drain_ino(ino_fd) > 0,
+            "expected IN_MODIFY after child entered and exited watch.scope".to_string(),
+        );
+        let ev_after = std::fs::read_to_string(&events_file).unwrap();
+        p.check(
+            "watch.scope cgroup.events populated 0 after child exit",
+            ev_after.contains("populated 0"),
+            format!("events={ev_after:?}"),
+        );
+        unsafe { libc::close(ino_fd) };
+        std::fs::remove_dir(&watch_scope).expect("rmdir watch.scope");
+
+        p.expect_eq("umount2 cgroup2", raw_umount2(cg, 0), Ok(()));
+    })?;
+
+    Ok(())
+}
+
+/// Verifies virtual `CAP_DAC_OVERRIDE` lets guest `uid=0` open mode `0o000` and
+/// `0o100` (e.g. Void `runit`'s `/run/runit/stopit`) files on writable mounts
+/// while preserving the original file permissions on disk.
+#[apply(gauntlet_lib_test)]
+fn test_cap_dac_override_open_low_mode_file_preserves_mode(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("mnt_dac_override");
+    let g = gauntlet
+        .with_uid(0)
+        .with_mount(MountSpec::bind("/test_dac").host(&base));
+
+    gauntlet_probe!(&g, |p| {
+        let f0 = "/test_dac/mode000";
+        let c0 = CString::new(f0).unwrap();
+        let fd = unsafe {
+            libc::open(
+                c0.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o600,
+            )
+        };
+        p.check(
+            "create mode000 file",
+            fd >= 0,
+            format!("errno={}", Errno::last()),
+        );
+        unsafe { libc::close(fd) };
+        p.expect_eq("chmod 0o000", unsafe { libc::chmod(c0.as_ptr(), 0o000) }, 0);
+
+        let wfd = unsafe { libc::open(c0.as_ptr(), libc::O_WRONLY) };
+        p.check(
+            "open O_WRONLY on mode 0o000 under uid 0",
+            wfd >= 0,
+            format!("wfd={wfd} errno={}", Errno::last()),
+        );
+        if wfd >= 0 {
+            let msg = b"hello";
+            let nw = unsafe { libc::write(wfd, msg.as_ptr().cast(), msg.len()) };
+            p.expect_eq("write mode000", nw, msg.len() as isize);
+            unsafe { libc::close(wfd) };
+        }
+
+        let rfd = unsafe { libc::open(c0.as_ptr(), libc::O_RDONLY) };
+        p.check(
+            "open O_RDONLY on mode 0o000 under uid 0",
+            rfd >= 0,
+            format!("rfd={rfd} errno={}", Errno::last()),
+        );
+        if rfd >= 0 {
+            let mut buf = [0u8; 16];
+            let nr = unsafe { libc::read(rfd, buf.as_mut_ptr().cast(), buf.len()) };
+            p.expect_eq("read mode000", nr, 5);
+            p.expect_eq("read mode000 content", &buf[..5], b"hello");
+            unsafe { libc::close(rfd) };
+        }
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        p.expect_eq(
+            "stat mode000",
+            unsafe { libc::stat(c0.as_ptr(), &mut st) },
+            0,
+        );
+        p.expect_eq(
+            "mode000 permissions preserved",
+            (st.st_mode & 0o7777) as u32,
+            0o000,
+        );
+
+        // Repeat for mode 0o100 (matching Void `runit`'s `/run/runit/stopit`).
+        let f1 = "/test_dac/stopit";
+        let c1 = CString::new(f1).unwrap();
+        let fd1 = unsafe {
+            libc::open(
+                c1.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o600,
+            )
+        };
+        p.check(
+            "create stopit",
+            fd1 >= 0,
+            format!("errno={}", Errno::last()),
+        );
+        unsafe { libc::close(fd1) };
+        p.expect_eq("chmod 0o100", unsafe { libc::chmod(c1.as_ptr(), 0o100) }, 0);
+
+        let sfd = unsafe { libc::open(c1.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o600) };
+        p.check(
+            "open O_WRONLY|O_CREAT on mode 0o100 under uid 0",
+            sfd >= 0,
+            format!("sfd={sfd} errno={}", Errno::last()),
+        );
+        if sfd >= 0 {
+            unsafe { libc::close(sfd) };
+        }
+        let mut st1: libc::stat = unsafe { std::mem::zeroed() };
+        p.expect_eq(
+            "stat stopit",
+            unsafe { libc::stat(c1.as_ptr(), &mut st1) },
+            0,
+        );
+        p.expect_eq(
+            "stopit mode 0o100 preserved",
+            (st1.st_mode & 0o7777) as u32,
+            0o100,
+        );
+    })?;
+
+    Ok(())
+}
+
+/// Verifies `clone3(CLONE_INTO_CGROUP)` places the child into the virtual
+/// `Cgroup2Filesystem` cgroup (instead of failing with `EBADF`), unreaped
+/// zombies remain visible in `/proc/<pid>` until reaped, and
+/// `/proc/self/oom_score_adj` is not rejected with `EROFS`.
+#[apply(gauntlet_lib_test)]
+fn test_clone3_into_cgroup_zombie_proc_and_oom_score_adj(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("mnt_clone3_cg");
+    let cg_dir = base.join("cgroup");
+    std::fs::create_dir_all(&cg_dir)?;
+
+    let g = gauntlet
+        .with_uid(0)
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+
+    gauntlet_probe!(&g, |p| {
+        const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct CloneArgs {
+            flags: u64,
+            pidfd: u64,
+            child_tid: u64,
+            parent_tid: u64,
+            exit_signal: u64,
+            stack: u64,
+            stack_size: u64,
+            tls: u64,
+            set_tid: u64,
+            set_tid_size: u64,
+            cgroup: u64,
+        }
+
+        let cg = "/test_mnt/cgroup";
+        let scope = format!("{cg}/svc.scope");
+        p.expect_eq(
+            "mount cgroup2",
+            raw_mount(Some("cgroup2"), cg, Some("cgroup2"), 0, None),
+            Ok(()),
+        );
+        std::fs::create_dir(&scope).expect("mkdir svc.scope");
+
+        let c_scope = CString::new(scope.as_str()).unwrap();
+        let cg_fd = unsafe {
+            libc::open(
+                c_scope.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        p.check(
+            "open svc.scope dirfd",
+            cg_fd >= 0,
+            format!("errno={}", Errno::last()),
+        );
+
+        let mut pipe_fds = [0i32; 2];
+        p.expect_eq("pipe", unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+
+        let cl_args = CloneArgs {
+            flags: CLONE_INTO_CGROUP,
+            exit_signal: libc::SIGCHLD as u64,
+            cgroup: cg_fd as u64,
+            ..Default::default()
+        };
+        let child_res = unsafe {
+            sys::clone3(
+                (&cl_args as *const CloneArgs).cast::<libc::c_void>(),
+                std::mem::size_of::<CloneArgs>(),
+            )
+        };
+        match child_res {
+            Ok(0) => {
+                unsafe { libc::close(pipe_fds[0]) };
+                let cg_data = std::fs::read("/proc/self/cgroup").unwrap_or_default();
+                let _ = unsafe { libc::write(pipe_fds[1], cg_data.as_ptr().cast(), cg_data.len()) };
+                unsafe { libc::close(pipe_fds[1]) };
+                unsafe { libc::_exit(0) };
+            }
+            Ok(child_pid) => {
+                unsafe { libc::close(pipe_fds[1]) };
+                let mut buf = [0u8; 128];
+                let n = unsafe { libc::read(pipe_fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+                unsafe { libc::close(pipe_fds[0]) };
+                let got = if n > 0 {
+                    String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+                } else {
+                    String::new()
+                };
+                p.expect_eq("child /proc/self/cgroup", got.as_str(), "0::/svc.scope\n");
+
+                // Wait without reaping so child remains a zombie.
+                let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let wid = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child_pid as libc::id_t,
+                        &mut si,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                p.expect_eq("waitid WNOWAIT", wid, 0);
+
+                // Unreaped zombie must remain visible in /proc/<pid>/{stat,status}.
+                let z_stat = std::fs::read_to_string(format!("/proc/{child_pid}/stat"));
+                p.check(
+                    "zombie /proc/<pid>/stat readable",
+                    z_stat.is_ok(),
+                    format!("err={z_stat:?}"),
+                );
+                let z_status = std::fs::read_to_string(format!("/proc/{child_pid}/status"));
+                p.check(
+                    "zombie /proc/<pid>/status readable",
+                    z_status.is_ok(),
+                    format!("err={z_status:?}"),
+                );
+
+                // Reap zombie; /proc/<pid>/stat should now return ENOENT.
+                let mut wstatus: libc::c_int = 0;
+                let wpid = unsafe { libc::waitpid(child_pid as libc::pid_t, &mut wstatus, 0) };
+                p.expect_eq("waitpid reap child", wpid, child_pid as libc::pid_t);
+                let after = std::fs::read_to_string(format!("/proc/{child_pid}/stat"));
+                p.check(
+                    "reaped /proc/<pid>/stat ENOENT",
+                    after
+                        .as_ref()
+                        .is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT)),
+                    format!("got={after:?}"),
+                );
+            }
+            Err(e) => {
+                unsafe {
+                    libc::close(pipe_fds[0]);
+                    libc::close(pipe_fds[1]);
+                }
+                p.check(
+                    "clone3(CLONE_INTO_CGROUP)",
+                    false,
+                    format!("got Err({e:?})"),
+                );
+            }
+        }
+
+        // /proc/self/oom_score_adj must not return EROFS.
+        let c_oom = CString::new("/proc/self/oom_score_adj").unwrap();
+        let oom_fd = unsafe { libc::open(c_oom.as_ptr(), libc::O_WRONLY) };
+        if oom_fd >= 0 {
+            unsafe { libc::close(oom_fd) };
+        } else {
+            let err = Errno::last();
+            p.check(
+                "/proc/self/oom_score_adj not EROFS",
+                err != Errno::EROFS,
+                format!("got {err:?}"),
+            );
+        }
+
+        unsafe { libc::close(cg_fd) };
+        std::fs::remove_dir(&scope).expect("rmdir svc.scope");
+        p.expect_eq("umount2 cgroup2", raw_umount2(cg, 0), Ok(()));
+    })?;
+
+    Ok(())
+}
+
+/// Verifies `fchmodat2(opath_fd, "", mode, AT_EMPTY_PATH)` works on `O_PATH`
+/// FDs (matching Linux 6.6+, needed by `systemd-journald`), `fchmod(opath_fd)`
+/// still returns `EBADF`, and `/proc/self/fdinfo/<pidfd>` translates `Pid:` /
+/// `NSpid:` to virtual guest PIDs.
+#[apply(gauntlet_lib_test)]
+fn test_fchmodat2_opath_and_proc_fdinfo_pid_translation(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("mnt_wave4");
+    let target = base.join("opath_target");
+    std::fs::write(&target, b"x")?;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+
+    let g = gauntlet
+        .with_uid(0)
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+
+    gauntlet_probe!(&g, |p| {
+        // Part A: fchmodat2(opath_fd, "", 0o644, AT_EMPTY_PATH) succeeds (or ENOSYS on < 6.6).
+        let c_target = CString::new("/test_mnt/opath_target").unwrap();
+        let opath_fd = unsafe { libc::open(c_target.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        p.check(
+            "open O_PATH /test_mnt/opath_target",
+            opath_fd >= 0,
+            format!("errno={}", Errno::last()),
+        );
+        let rc = unsafe { sys::fchmodat2(opath_fd, "", 0o644, libc::AT_EMPTY_PATH) };
+        match rc {
+            Ok(0) => {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                p.expect_eq(
+                    "stat opath_target",
+                    unsafe { libc::stat(c_target.as_ptr(), &mut st) },
+                    0,
+                );
+                p.expect_eq(
+                    "opath_target mode updated to 0o644",
+                    (st.st_mode & 0o7777) as u32,
+                    0o644,
+                );
+            }
+            Err(Errno::ENOSYS) => {}
+            other => p.check(
+                "fchmodat2 on O_PATH fd succeeds",
+                false,
+                format!("got {other:?}"),
+            ),
+        }
+
+        // Plain fchmod(2) syscall on O_PATH fd must still return EBADF (use raw
+        // syscall wrapper because musl emulates libc::fchmod via /proc/self/fd).
+        let fc_res = unsafe { sys::fchmod(opath_fd, 0o600u32) }.map(|_| ());
+        p.expect_eq("fchmod on O_PATH fd -> EBADF", fc_res, Err(Errno::EBADF));
+        unsafe { libc::close(opath_fd) };
+
+        // Part B: /proc/self/fdinfo/<pidfd> translates Pid and NSpid.
+        let mut pipe_fds = [0i32; 2];
+        p.expect_eq("pipe", unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::close(pipe_fds[1]) };
+            let mut b = [0u8; 1];
+            let _ = unsafe { libc::read(pipe_fds[0], b.as_mut_ptr().cast(), 1) };
+            unsafe { libc::close(pipe_fds[0]) };
+            unsafe { libc::_exit(0) };
+        }
+        p.check("fork child", pid > 0, format!("pid={pid}"));
+        unsafe { libc::close(pipe_fds[0]) };
+
+        let pidfd = unsafe { sys::pidfd_open(pid, 0) };
+        match pidfd {
+            Ok(pfd) => {
+                let fdinfo_path = format!("/proc/self/fdinfo/{pfd}");
+                let fdinfo = std::fs::read_to_string(&fdinfo_path).unwrap_or_default();
+                let want = pid.to_string();
+                let got_pid = fdinfo
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Pid:"))
+                    .map(|v| v.trim().to_string());
+                let got_nspid = fdinfo
+                    .lines()
+                    .find_map(|l| l.strip_prefix("NSpid:"))
+                    .map(|v| v.split_whitespace().next().unwrap_or("").to_string());
+                p.expect_eq(
+                    "fdinfo Pid matches guest pid",
+                    got_pid.as_deref(),
+                    Some(want.as_str()),
+                );
+                p.expect_eq(
+                    "fdinfo NSpid matches guest pid",
+                    got_nspid.as_deref(),
+                    Some(want.as_str()),
+                );
+                unsafe { libc::close(pfd as libc::c_int) };
+            }
+            Err(e) => p.check("pidfd_open", false, format!("got {e:?}")),
+        }
+
+        unsafe { libc::close(pipe_fds[1]) };
+        let mut status: libc::c_int = 0;
+        p.expect_eq(
+            "waitpid child",
+            unsafe { libc::waitpid(pid, &mut status, 0) },
+            pid,
+        );
+
+        // Non-existent fdinfo returns ENOENT.
+        let missing = std::fs::read_to_string("/proc/self/fdinfo/99999");
+        p.check(
+            "missing fdinfo returns ENOENT",
+            missing
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT)),
+            format!("got={missing:?}"),
+        );
+    })?;
+
+    Ok(())
+}

@@ -37,6 +37,12 @@ const MAX_MMSG_VLEN: usize = 1024;
 /// Maximum control-message buffer read during `SCM_RIGHTS` FD tracking.
 const MAX_CMSG_INSPECT: usize = 64 * 1024;
 
+/// Size of Linux `struct ucred { pid: i32, uid: u32, gid: u32 }`.
+const UCRED_SIZE: usize = 12;
+
+/// Linux `CAP_SYS_ADMIN` bit index.
+const CAP_SYS_ADMIN: u32 = 21;
+
 /// Kernel-ABI `struct mmsghdr` layout on 64-bit Linux (portable across glibc,
 /// musl, and Android Bionic).
 #[repr(C)]
@@ -169,6 +175,150 @@ fn parse_scm_rights_fds(ctrl_bytes: &[u8]) -> Vec<i32> {
     }
 
     fds
+}
+
+/// Rewrites `SOL_SOCKET` / `SCM_CREDENTIALS` `struct ucred` payloads in place
+/// inside a received `msg_control` buffer. Returns `true` if any byte changed.
+fn rewrite_recv_scm_credentials_cmsg(
+    ctrl_bytes: &mut [u8],
+    mut translate: impl FnMut(i32, u32, u32) -> (i32, u32, u32),
+) -> bool {
+    let mut modified = false;
+    let mut offset = 0usize;
+    let hdr_aligned = cmsg_align(CMSGHDR_SIZE).unwrap_or(CMSGHDR_SIZE);
+
+    while offset + CMSGHDR_SIZE <= ctrl_bytes.len() {
+        let cmsg_len = read_u64_at(ctrl_bytes, offset + OFF_CMSG_LEN) as usize;
+        if cmsg_len < CMSGHDR_SIZE || cmsg_len > ctrl_bytes.len() - offset {
+            break;
+        }
+        let cmsg_level = read_u32_at(ctrl_bytes, offset + OFF_CMSG_LEVEL) as i32;
+        let cmsg_type = read_u32_at(ctrl_bytes, offset + OFF_CMSG_TYPE) as i32;
+
+        if cmsg_level == libc::SOL_SOCKET
+            && cmsg_type == libc::SCM_CREDENTIALS
+            && cmsg_len >= hdr_aligned + UCRED_SIZE
+        {
+            let data_off = offset + hdr_aligned;
+            let pid = read_u32_at(ctrl_bytes, data_off) as i32;
+            let uid = read_u32_at(ctrl_bytes, data_off + 4);
+            let gid = read_u32_at(ctrl_bytes, data_off + 8);
+            let (new_pid, new_uid, new_gid) = translate(pid, uid, gid);
+            if (new_pid, new_uid, new_gid) != (pid, uid, gid) {
+                write_u32_at(ctrl_bytes, data_off, new_pid as u32);
+                write_u32_at(ctrl_bytes, data_off + 4, new_uid);
+                write_u32_at(ctrl_bytes, data_off + 8, new_gid);
+                modified = true;
+            }
+        }
+
+        let Some(step) = cmsg_align(cmsg_len) else {
+            break;
+        };
+        if step == 0 {
+            break;
+        }
+        offset = match offset.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    modified
+}
+
+/// Validates outbound `SOL_SOCKET` / `SCM_CREDENTIALS` payloads against the
+/// caller's virtual credentials and rewrites them to real host self credentials
+/// so the unprivileged host kernel accepts `sendmsg`/`sendmmsg`.
+fn rewrite_send_scm_credentials_cmsg_raw(
+    ctrl_bytes: &mut [u8],
+    is_privileged: bool,
+    caller_pid: i32,
+    allowed_uids: [u32; 3],
+    allowed_gids: [u32; 3],
+    host_self: (i32, u32, u32),
+) -> std::result::Result<bool, Errno> {
+    let mut modified = false;
+    let mut offset = 0usize;
+    let hdr_aligned = cmsg_align(CMSGHDR_SIZE).unwrap_or(CMSGHDR_SIZE);
+
+    while offset + CMSGHDR_SIZE <= ctrl_bytes.len() {
+        let cmsg_len = read_u64_at(ctrl_bytes, offset + OFF_CMSG_LEN) as usize;
+        if cmsg_len < CMSGHDR_SIZE || cmsg_len > ctrl_bytes.len() - offset {
+            break;
+        }
+        let cmsg_level = read_u32_at(ctrl_bytes, offset + OFF_CMSG_LEVEL) as i32;
+        let cmsg_type = read_u32_at(ctrl_bytes, offset + OFF_CMSG_TYPE) as i32;
+
+        if cmsg_level == libc::SOL_SOCKET
+            && cmsg_type == libc::SCM_CREDENTIALS
+            && cmsg_len >= hdr_aligned + UCRED_SIZE
+        {
+            let data_off = offset + hdr_aligned;
+            let req_pid = read_u32_at(ctrl_bytes, data_off) as i32;
+            let req_uid = read_u32_at(ctrl_bytes, data_off + 4);
+            let req_gid = read_u32_at(ctrl_bytes, data_off + 8);
+            if !is_privileged {
+                let pid_ok = req_pid == 0 || req_pid == caller_pid;
+                let uid_ok = req_uid == u32::MAX || allowed_uids.contains(&req_uid);
+                let gid_ok = req_gid == u32::MAX || allowed_gids.contains(&req_gid);
+                if !pid_ok || !uid_ok || !gid_ok {
+                    return Err(Errno::EPERM);
+                }
+            }
+            let (host_pid, host_euid, host_egid) = host_self;
+            if (req_pid, req_uid, req_gid) != (host_pid, host_euid, host_egid) {
+                write_u32_at(ctrl_bytes, data_off, host_pid as u32);
+                write_u32_at(ctrl_bytes, data_off + 4, host_euid);
+                write_u32_at(ctrl_bytes, data_off + 8, host_egid);
+                modified = true;
+            }
+        }
+
+        let Some(step) = cmsg_align(cmsg_len) else {
+            break;
+        };
+        if step == 0 {
+            break;
+        }
+        offset = match offset.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    Ok(modified)
+}
+
+fn rewrite_send_scm_credentials_cmsg(
+    ctrl_bytes: &mut [u8],
+    thread: &TracedThread,
+) -> std::result::Result<bool, Errno> {
+    let caller_pid = thread
+        .env
+        .pid_map
+        .as_ref()
+        .and_then(|pm| pm.lock().guest_tgid_of_host(thread.pid.as_raw()))
+        .unwrap_or(thread.tgid);
+    let (is_privileged, allowed_uids, allowed_gids) = {
+        let id = thread.env.identity.lock();
+        let priv_ok = id.euid == 0 || (id.caps.effective & (1u64 << CAP_SYS_ADMIN)) != 0;
+        (
+            priv_ok,
+            [id.ruid, id.euid, id.suid],
+            [id.rgid, id.egid, id.sgid],
+        )
+    };
+    // SAFETY: `geteuid`/`getegid` are infallible read-only queries.
+    let (host_euid, host_egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    rewrite_send_scm_credentials_cmsg_raw(
+        ctrl_bytes,
+        is_privileged,
+        caller_pid,
+        allowed_uids,
+        allowed_gids,
+        (thread.tgid, host_euid, host_egid),
+    )
 }
 
 enum UnixSockaddrRewrite {
@@ -521,9 +671,10 @@ pub fn bind_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     }
 }
 
-/// Translates `msg->msg_name` for `sendmsg(2)` when targeting a filesystem
-/// `AF_UNIX` socket. Copies `struct msghdr` into scratch memory so read-only
-/// caller structs are never mutated in place.
+/// Translates `msg->msg_name` (for filesystem `AF_UNIX` sockets) and
+/// `SOL_SOCKET`/`SCM_CREDENTIALS` ancillary messages for `sendmsg(2)`. Copies
+/// `struct msghdr` (and any rewritten buffers) into scratch memory so
+/// read-only caller structs are never mutated in place.
 pub fn sendmsg_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
@@ -544,44 +695,94 @@ pub fn sendmsg_entry(
 
     let msg_name = read_u64_at(&msg_bytes, OFF_MSG_NAME);
     let msg_namelen = read_u32_at(&msg_bytes, OFF_MSG_NAMELEN);
-    if msg_name == 0 || msg_namelen == 0 {
+    let name_rw = if msg_name != 0 && msg_namelen != 0 {
+        match resolve_unix_sockaddr_entry(
+            thread,
+            syscall,
+            false,
+            syscall.args[0],
+            msg_name,
+            msg_namelen as u64,
+        )? {
+            UnixSockaddrRewrite::Passthrough => None,
+            UnixSockaddrRewrite::Suppressed => return Ok(ControlFlow::Break(())),
+            UnixSockaddrRewrite::Rewritten { buf, len, .. } => Some((buf, len)),
+        }
+    } else {
+        None
+    };
+
+    let msg_control = read_u64_at(&msg_bytes, OFF_MSG_CONTROL);
+    let msg_controllen = read_u64_at(&msg_bytes, OFF_MSG_CONTROLLEN) as usize;
+    let ctrl_rw = if msg_control != 0 && (CMSGHDR_SIZE..=MAX_CMSG_INSPECT).contains(&msg_controllen)
+    {
+        let Some(mut ctrl_bytes) = super::try_guest_entry(thread, syscall, |mem| {
+            mem.read_bytes_exact(msg_control, msg_controllen)
+                .map_err(|_| Errno::EFAULT)
+        })?
+        else {
+            return Ok(ControlFlow::Break(()));
+        };
+        match rewrite_send_scm_credentials_cmsg(&mut ctrl_bytes, thread) {
+            Ok(true) => Some(ctrl_bytes),
+            Ok(false) => None,
+            Err(errno) => {
+                super::suppress(thread, syscall, Err(errno))?;
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+    } else {
+        None
+    };
+
+    if name_rw.is_none() && ctrl_rw.is_none() {
         return Ok(ControlFlow::Continue(()));
     }
 
-    match resolve_unix_sockaddr_entry(
-        thread,
-        syscall,
-        false,
-        syscall.args[0],
-        msg_name,
-        msg_namelen as u64,
-    )? {
-        UnixSockaddrRewrite::Passthrough => Ok(ControlFlow::Continue(())),
-        UnixSockaddrRewrite::Suppressed => Ok(ControlFlow::Break(())),
-        UnixSockaddrRewrite::Rewritten { buf, len, .. } => {
-            let total = MSGHDR_SIZE + len;
-            let allocation = super::scratch::allocate_scratch_memory(thread, syscall, total)?;
-            let sockaddr_addr = *allocation + MSGHDR_SIZE as u64;
+    let mut combined = Vec::with_capacity(
+        MSGHDR_SIZE
+            + name_rw.as_ref().map_or(0, |(_, l)| *l)
+            + ctrl_rw.as_ref().map_or(0, |c| c.len() + 8),
+    );
+    combined.extend_from_slice(&msg_bytes);
 
-            write_u64_at(&mut msg_bytes, OFF_MSG_NAME, sockaddr_addr);
-            write_u32_at(&mut msg_bytes, OFF_MSG_NAMELEN, len as u32);
+    let name_off = name_rw.as_ref().map(|(buf, len)| {
+        let off = combined.len();
+        combined.extend_from_slice(&buf[..*len]);
+        (off, *len)
+    });
+    let ctrl_off = ctrl_rw.as_ref().map(|ctrl| {
+        let aligned = cmsg_align(combined.len()).unwrap_or(combined.len());
+        combined.resize(aligned, 0);
+        let off = combined.len();
+        combined.extend_from_slice(ctrl);
+        off
+    });
 
-            let mut combined = Vec::with_capacity(total);
-            combined.extend_from_slice(&msg_bytes);
-            combined.extend_from_slice(&buf[..len]);
-            thread.tracee.memory.write_bytes(*allocation, &combined)?;
-
-            let regs = thread.tracee.registers.load::<EntryStop>()?;
-            regs.with(|r| r.syscall.args[1] = *allocation)?;
-
-            info!(new_addrlen = len, "AF_UNIX sendmsg msg_name rewritten");
-            Ok(ControlFlow::Continue(()))
-        }
+    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, combined.len())?;
+    if let Some((off, len)) = name_off {
+        write_u64_at(&mut msg_bytes, OFF_MSG_NAME, *allocation + off as u64);
+        write_u32_at(&mut msg_bytes, OFF_MSG_NAMELEN, len as u32);
     }
+    if let Some(off) = ctrl_off {
+        write_u64_at(&mut msg_bytes, OFF_MSG_CONTROL, *allocation + off as u64);
+    }
+    combined[..MSGHDR_SIZE].copy_from_slice(&msg_bytes);
+    thread.tracee.memory.write_bytes(*allocation, &combined)?;
+
+    let scratch_ptr = *allocation;
+    super::rewrite_entry_args(thread, syscall, |args| args[1] = scratch_ptr)?;
+
+    info!(
+        rewrote_name = name_off.is_some(),
+        rewrote_ctrl = ctrl_off.is_some(),
+        "AF_UNIX sendmsg rewritten"
+    );
+    Ok(ControlFlow::Continue(()))
 }
 
-/// Translates `msgvec[i].msg_hdr.msg_name` entries for `sendmmsg(2)` when any
-/// message targets a virtualized `AF_UNIX` path.
+/// Translates `msgvec[i].msg_hdr.msg_name` and `SCM_CREDENTIALS` control
+/// messages for `sendmmsg(2)` when any message requires virtualization.
 pub fn sendmmsg_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
@@ -593,7 +794,8 @@ pub fn sendmmsg_entry(
     }
 
     let mut entries: Vec<[u8; MMSGHDR_SIZE]> = Vec::with_capacity(vlen);
-    let mut rewrites: Vec<Option<([u8; 2 + UNIX_PATH_MAX], usize)>> = Vec::with_capacity(vlen);
+    let mut name_rewrites: Vec<Option<([u8; 2 + UNIX_PATH_MAX], usize)>> = Vec::with_capacity(vlen);
+    let mut ctrl_rewrites: Vec<Option<Vec<u8>>> = Vec::with_capacity(vlen);
     let mut any_rewritten = false;
 
     for i in 0..vlen {
@@ -629,8 +831,35 @@ pub fn sendmmsg_entry(
             None
         };
 
+        let msg_control = read_u64_at(&entry_bytes, OFF_MSG_CONTROL);
+        let msg_controllen = read_u64_at(&entry_bytes, OFF_MSG_CONTROLLEN) as usize;
+        let crw = if msg_control != 0 && (CMSGHDR_SIZE..=MAX_CMSG_INSPECT).contains(&msg_controllen)
+        {
+            let Some(mut ctrl_bytes) = super::try_guest_entry(thread, syscall, |mem| {
+                mem.read_bytes_exact(msg_control, msg_controllen)
+                    .map_err(|_| Errno::EFAULT)
+            })?
+            else {
+                return Ok(ControlFlow::Break(()));
+            };
+            match rewrite_send_scm_credentials_cmsg(&mut ctrl_bytes, thread) {
+                Ok(true) => {
+                    any_rewritten = true;
+                    Some(ctrl_bytes)
+                }
+                Ok(false) => None,
+                Err(errno) => {
+                    super::suppress(thread, syscall, Err(errno))?;
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        } else {
+            None
+        };
+
         entries.push(entry_bytes);
-        rewrites.push(rw);
+        name_rewrites.push(rw);
+        ctrl_rewrites.push(crw);
     }
 
     if !any_rewritten {
@@ -638,38 +867,59 @@ pub fn sendmmsg_entry(
     }
 
     let vec_bytes = vlen * MMSGHDR_SIZE;
-    let extra_bytes: usize = rewrites.iter().filter_map(|r| r.map(|(_, l)| l)).sum();
-    let total = vec_bytes + extra_bytes;
-    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, total)?;
+    let extra_bytes: usize = name_rewrites
+        .iter()
+        .filter_map(|r| r.map(|(_, l)| l))
+        .sum::<usize>()
+        + ctrl_rewrites
+            .iter()
+            .filter_map(|r| r.as_ref().map(|c| c.len() + 8))
+            .sum::<usize>();
+    let mut combined = Vec::with_capacity(vec_bytes + extra_bytes);
+    combined.resize(vec_bytes, 0);
 
-    let mut combined = Vec::with_capacity(total);
-    let mut next_sockaddr_off = vec_bytes;
-
-    for (entry_bytes, rw) in entries.iter_mut().zip(rewrites.iter()) {
-        if let Some((_, len)) = rw {
-            let sockaddr_addr = *allocation + next_sockaddr_off as u64;
-            write_u64_at(entry_bytes, OFF_MSG_NAME, sockaddr_addr);
-            write_u32_at(entry_bytes, OFF_MSG_NAMELEN, *len as u32);
-            next_sockaddr_off += *len;
+    for i in 0..vlen {
+        if let Some((buf, len)) = &name_rewrites[i] {
+            let off = combined.len();
+            combined.extend_from_slice(&buf[..*len]);
+            write_u64_at(&mut entries[i], OFF_MSG_NAME, off as u64);
+            write_u32_at(&mut entries[i], OFF_MSG_NAMELEN, *len as u32);
         }
-        combined.extend_from_slice(entry_bytes);
+        if let Some(ctrl) = &ctrl_rewrites[i] {
+            let aligned = cmsg_align(combined.len()).unwrap_or(combined.len());
+            combined.resize(aligned, 0);
+            let off = combined.len();
+            combined.extend_from_slice(ctrl);
+            write_u64_at(&mut entries[i], OFF_MSG_CONTROL, off as u64);
+        }
     }
-    for (buf, len) in rewrites.into_iter().flatten() {
-        combined.extend_from_slice(&buf[..len]);
+
+    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, combined.len())?;
+    for i in 0..vlen {
+        if name_rewrites[i].is_some() {
+            let rel = read_u64_at(&entries[i], OFF_MSG_NAME);
+            write_u64_at(&mut entries[i], OFF_MSG_NAME, *allocation + rel);
+        }
+        if ctrl_rewrites[i].is_some() {
+            let rel = read_u64_at(&entries[i], OFF_MSG_CONTROL);
+            write_u64_at(&mut entries[i], OFF_MSG_CONTROL, *allocation + rel);
+        }
+        let dst = i * MMSGHDR_SIZE;
+        combined[dst..dst + MMSGHDR_SIZE].copy_from_slice(&entries[i]);
     }
 
     thread.tracee.memory.write_bytes(*allocation, &combined)?;
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    regs.with(|r| r.syscall.args[1] = *allocation)?;
+    let scratch_ptr = *allocation;
+    super::rewrite_entry_args(thread, syscall, |args| args[1] = scratch_ptr)?;
 
     syscall.tracked.sendmmsg_rewrite = Some(SendmmsgRewrite {
         orig_msgvec_ptr: msgvec_ptr,
-        scratch_msgvec_ptr: *allocation,
+        scratch_msgvec_ptr: scratch_ptr,
         vlen,
     });
 
-    info!(vlen, "AF_UNIX sendmmsg msgvec rewritten");
+    info!(vlen, "AF_UNIX sendmmsg rewritten");
     Ok(ControlFlow::Continue(()))
 }
 
@@ -874,7 +1124,7 @@ fn handle_recv_msghdr_exit(
     let msg_controllen = read_u64_at(&hdr, OFF_MSG_CONTROLLEN) as usize;
     if msg_control != 0 && msg_controllen >= CMSGHDR_SIZE {
         let inspect_len = msg_controllen.min(MAX_CMSG_INSPECT);
-        if let Ok(ctrl_bytes) = thread
+        if let Ok(mut ctrl_bytes) = thread
             .tracee
             .memory
             .read_bytes_exact(msg_control, inspect_len)
@@ -883,6 +1133,31 @@ fn handle_recv_msghdr_exit(
                 if fd >= 0 {
                     track_scm_rights_fd(thread, fd as u64);
                 }
+            }
+            let modified = rewrite_recv_scm_credentials_cmsg(
+                &mut ctrl_bytes,
+                |host_pid, host_uid, host_gid| {
+                    if let Some(pid_map) = &thread.env.pid_map {
+                        if host_pid <= 0 {
+                            (host_pid, host_uid, host_gid)
+                        } else {
+                            match pid_map.lock().peer_cred_for_host_tgid(host_pid) {
+                                Some((guest_tgid, euid, egid)) => (guest_tgid, euid, egid),
+                                None => (0, host_uid, host_gid),
+                            }
+                        }
+                    } else if host_pid == thread.tgid {
+                        let id = thread.env.identity.lock();
+                        (host_pid, id.euid, id.egid)
+                    } else {
+                        (host_pid, host_uid, host_gid)
+                    }
+                },
+            );
+            if modified {
+                let _ = super::try_guest_exit(thread, syscall, |mem| {
+                    mem.write_bytes(msg_control, &ctrl_bytes)
+                })?;
             }
         }
     }
@@ -1066,5 +1341,129 @@ mod tests {
         write_u32_at(&mut truncated, OFF_CMSG_LEVEL, libc::SOL_SOCKET as u32);
         write_u32_at(&mut truncated, OFF_CMSG_TYPE, libc::SCM_RIGHTS as u32);
         assert!(parse_scm_rights_fds(&truncated).is_empty());
+    }
+
+    #[test]
+    fn test_rewrite_recv_scm_credentials_cmsg_and_malformed() {
+        let hdr_aligned = cmsg_align(CMSGHDR_SIZE).unwrap();
+        let c1_len = hdr_aligned + UCRED_SIZE;
+        let c1_space = cmsg_align(c1_len).unwrap();
+        let c2_len = hdr_aligned + 4;
+        let c2_space = cmsg_align(c2_len).unwrap();
+
+        let mut buf = vec![0u8; c1_space + c2_space];
+        write_u64_at(&mut buf, OFF_CMSG_LEN, c1_len as u64);
+        write_u32_at(&mut buf, OFF_CMSG_LEVEL, libc::SOL_SOCKET as u32);
+        write_u32_at(&mut buf, OFF_CMSG_TYPE, libc::SCM_CREDENTIALS as u32);
+        write_u32_at(&mut buf, hdr_aligned, 12345u32);
+        write_u32_at(&mut buf, hdr_aligned + 4, 1000u32);
+        write_u32_at(&mut buf, hdr_aligned + 8, 1000u32);
+
+        write_u64_at(&mut buf, c1_space + OFF_CMSG_LEN, c2_len as u64);
+        write_u32_at(&mut buf, c1_space + OFF_CMSG_LEVEL, libc::SOL_SOCKET as u32);
+        write_u32_at(&mut buf, c1_space + OFF_CMSG_TYPE, libc::SCM_RIGHTS as u32);
+        write_u32_at(&mut buf, c1_space + hdr_aligned, 9u32);
+
+        let changed = rewrite_recv_scm_credentials_cmsg(&mut buf, |pid, _uid, _gid| {
+            assert_eq!(pid, 12345);
+            (7, 0, 0)
+        });
+        assert!(changed);
+        assert_eq!(read_u32_at(&buf, hdr_aligned) as i32, 7);
+        assert_eq!(read_u32_at(&buf, hdr_aligned + 4), 0);
+        assert_eq!(read_u32_at(&buf, hdr_aligned + 8), 0);
+        assert_eq!(parse_scm_rights_fds(&buf), vec![9]);
+
+        // Unchanged translation reports false.
+        assert!(!rewrite_recv_scm_credentials_cmsg(&mut buf, |p, u, g| (
+            p, u, g
+        )));
+
+        // Truncated or zero-length buffer safely returns false.
+        let mut short = vec![0u8; hdr_aligned + 4];
+        write_u64_at(&mut short, OFF_CMSG_LEN, (hdr_aligned + 4) as u64);
+        write_u32_at(&mut short, OFF_CMSG_LEVEL, libc::SOL_SOCKET as u32);
+        write_u32_at(&mut short, OFF_CMSG_TYPE, libc::SCM_CREDENTIALS as u32);
+        assert!(!rewrite_recv_scm_credentials_cmsg(&mut short, |_, _, _| (
+            1, 0, 0
+        )));
+
+        let mut zero = vec![0u8; 32];
+        assert!(!rewrite_recv_scm_credentials_cmsg(&mut zero, |_, _, _| (
+            1, 0, 0
+        )));
+    }
+
+    #[test]
+    fn test_rewrite_send_scm_credentials_cmsg_auth_and_translation() {
+        let hdr_aligned = cmsg_align(CMSGHDR_SIZE).unwrap();
+        let clen = hdr_aligned + UCRED_SIZE;
+        let make_buf = |pid: i32, uid: u32, gid: u32| {
+            let mut b = vec![0u8; cmsg_align(clen).unwrap()];
+            write_u64_at(&mut b, OFF_CMSG_LEN, clen as u64);
+            write_u32_at(&mut b, OFF_CMSG_LEVEL, libc::SOL_SOCKET as u32);
+            write_u32_at(&mut b, OFF_CMSG_TYPE, libc::SCM_CREDENTIALS as u32);
+            write_u32_at(&mut b, hdr_aligned, pid as u32);
+            write_u32_at(&mut b, hdr_aligned + 4, uid);
+            write_u32_at(&mut b, hdr_aligned + 8, gid);
+            b
+        };
+
+        // Privileged caller can send arbitrary virtual creds, rewritten to host self.
+        let mut priv_buf = make_buf(42, 0, 0);
+        let res = rewrite_send_scm_credentials_cmsg_raw(
+            &mut priv_buf,
+            true,
+            1,
+            [0, 0, 0],
+            [0, 0, 0],
+            (999, 1000, 1000),
+        );
+        assert_eq!(res, Ok(true));
+        assert_eq!(read_u32_at(&priv_buf, hdr_aligned) as i32, 999);
+        assert_eq!(read_u32_at(&priv_buf, hdr_aligned + 4), 1000);
+        assert_eq!(read_u32_at(&priv_buf, hdr_aligned + 8), 1000);
+
+        // Unprivileged caller with matching self creds succeeds.
+        let mut self_buf = make_buf(5, 1234, 5678);
+        let res = rewrite_send_scm_credentials_cmsg_raw(
+            &mut self_buf,
+            false,
+            5,
+            [1234, 1234, 1234],
+            [5678, 5678, 5678],
+            (888, 1000, 1000),
+        );
+        assert_eq!(res, Ok(true));
+        assert_eq!(read_u32_at(&self_buf, hdr_aligned) as i32, 888);
+
+        // Unprivileged caller spoofing uid=0 fails with EPERM.
+        let mut spoof_buf = make_buf(5, 0, 5678);
+        let res = rewrite_send_scm_credentials_cmsg_raw(
+            &mut spoof_buf,
+            false,
+            5,
+            [1234, 1234, 1234],
+            [5678, 5678, 5678],
+            (888, 1000, 1000),
+        );
+        assert_eq!(res, Err(Errno::EPERM));
+
+        // No SCM_CREDENTIALS returns Ok(false).
+        let mut rights_only = vec![0u8; cmsg_align(hdr_aligned + 4).unwrap()];
+        write_u64_at(&mut rights_only, OFF_CMSG_LEN, (hdr_aligned + 4) as u64);
+        write_u32_at(&mut rights_only, OFF_CMSG_LEVEL, libc::SOL_SOCKET as u32);
+        write_u32_at(&mut rights_only, OFF_CMSG_TYPE, libc::SCM_RIGHTS as u32);
+        assert_eq!(
+            rewrite_send_scm_credentials_cmsg_raw(
+                &mut rights_only,
+                false,
+                5,
+                [1234, 1234, 1234],
+                [5678, 5678, 5678],
+                (888, 1000, 1000),
+            ),
+            Ok(false)
+        );
     }
 }

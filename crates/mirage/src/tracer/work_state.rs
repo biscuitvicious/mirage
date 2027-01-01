@@ -49,6 +49,35 @@ pub struct PendingProcCommOpen {
     pub initial_bytes: Vec<u8>,
 }
 
+/// Temporary backing file for an in-flight writable `open*` of
+/// `/proc/{self,thread-self,<pid>}[/task/<tid>]/loginuid` in `--init` mode.
+#[derive(Debug)]
+pub struct PendingProcLoginUidOpen {
+    /// Real host TGID whose virtual `loginuid` receives writes to `temp_file`.
+    pub target_host_tgid: i32,
+    /// Backing temporary file unlinked on open exit.
+    pub temp_file: NamedTempFile,
+    /// Seed bytes originally written to `temp_file` before the guest opened it.
+    pub initial_bytes: Vec<u8>,
+}
+
+/// Temporary backing file held across an `open*` syscall targeting a
+/// writable `cgroup.{procs,threads}` inside a `Cgroup2Filesystem` until
+/// `open::track_exit` hands the `File` handle to `PidMap`.
+#[derive(Debug)]
+pub struct PendingCgroupOpen {
+    /// Host root directory of the `Cgroup2Filesystem` mount.
+    pub host_cgroup_root: PathBuf,
+    /// Canonical relative cgroup path (leading `/`).
+    pub cgroup_rel_path: PathBuf,
+    /// Caller's `host_tgid` (used when guest writes `"0"`).
+    pub caller_host_tgid: i32,
+    /// Backing temporary file unlinked on open exit.
+    pub temp_file: NamedTempFile,
+    /// Seed bytes originally written to `temp_file` before the guest opened it.
+    pub initial_bytes: Vec<u8>,
+}
+
 /// Ephemeral backing object held across an `open*` syscall targeting a purely
 /// virtual file until `open::track_exit` closes/removes the tracer's handle.
 #[derive(Debug)]
@@ -92,6 +121,14 @@ pub struct WorkState {
     /// Temporary backing file for an in-flight writable `open*` of
     /// `/proc/*/comm` in `--init` mode, consumed in `open::track_exit`.
     pub pending_comm_open: Option<PendingProcCommOpen>,
+
+    /// Temporary backing file for an in-flight writable `open*` of
+    /// `/proc/*/loginuid` in `--init` mode, consumed in `open::track_exit`.
+    pub pending_loginuid_open: Option<PendingProcLoginUidOpen>,
+
+    /// Temporary backing file for an in-flight writable `open*` of
+    /// `cgroup.{procs,threads}`, consumed in `open::track_exit`.
+    pub pending_cgroup_open: Option<PendingCgroupOpen>,
 
     /// Ephemeral `memfd` or temp file backing an in-flight `open*` of a purely
     /// virtual regular file, dropped in `open::track_exit`.
@@ -146,6 +183,10 @@ pub struct PendingWorkState {
     /// `child_tidptr` captured at `clone`/`clone3` entry for
     /// `CLONE_CHILD_SETTID` rewriting in `--init` mode.
     pub clone_child_tidptr: Option<u64>,
+
+    /// Virtual `(host_cgroup_root, canonical_cg_rel_path)` captured when
+    /// `clone3(CLONE_INTO_CGROUP)` targets a `Cgroup2Filesystem` FD.
+    pub clone_cgroup_target: Option<(PathBuf, PathBuf)>,
 
     /// Deferred `(child_tidptr, guest_tid)` rewrite applied on a newly cloned
     /// child's initial `PTRACE_EVENT_STOP` (guaranteed to run after kernel
@@ -289,6 +330,11 @@ pub struct TrackedSyscallState {
     /// of a writable overlay (requiring CoW protection on metadata-mutating FD
     /// syscalls).
     pub open_is_lower_overlay: bool,
+
+    /// Original `(host_path, mode)` saved when virtual `CAP_DAC_OVERRIDE`
+    /// temporarily widens owner read/write bits across a host `open*` syscall;
+    /// restored unconditionally on syscall exit stop.
+    pub temp_chmod_restore: Option<(PathBuf, u32)>,
 
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,

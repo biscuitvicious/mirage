@@ -153,17 +153,28 @@ All images were pulled sequentially from `images.linuxcontainers.org` (`amd64;de
 5. **Not yet reached on `systemd` (defer until Blockers #1–#3 are fixed and re-probed!):**
    `chroot(2)`, `SCM_CREDENTIALS`, `NETLINK_AUDIT` / PAM, and `systemd-journald` were never executed because `systemd` aborted during API filesystem mounting.
 
-## Step 7 (Action) — `systemd` & glibc-Distro Primitives (Empirically Prioritized)
+## Step 7 (Action) `[x]` — `systemd` & glibc-Distro Primitives (Empirically Prioritized)
 
-Strictly ordered from Step 6's findings (re-probe Ubuntu Noble, Fedora 43, and Arch Linux right after items 1–3 before implementing speculative follow-ups):
-1. **Fix `mount(2)` `/proc/<me>/fd/<n>` magic-link targets** (`crates/mirage/src/tracer/handle/mount.rs`):
-   - Expand `/proc/<me>/fd/<n>` target paths via `FdTable::fd_paths` in `mount_entry` (and follow symlink targets safely in `resolved_exists_and_is_dir` when inspecting magic links), eliminating the `ENOTDIR` abort on `/dev`, `/dev/shm`, `/run`, and `/run/lock` across Ubuntu, Fedora, and Arch.
-2. **Fix virtual `/proc` mount-point detection for newer `systemd`** (`crates/mirage/src/tracer/handle/path.rs`, `handle/stat.rs`):
-   - Inspect why Arch Linux reported `EUNATCH` ("Protocol driver not attached") on `/proc` (`name_to_handle_at` / `statx` on `Mount::Proc`); return `EOPNOTSUPP` (matching Linux virtual filesystems) or synthesize accurate virtual mount-point identity so `path_is_mount_point("/proc")` succeeds cleanly.
-3. **Pure virtual `cgroup2` filesystem** (`Mount::Cgroup2`, `handle/mount.rs`, `vfs/filesystem/cgroup2.rs`, `proc.rs`):
-   - Synthesize `/sys/fs/cgroup` hierarchy (`cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`, `cgroup.events`, `cgroup.type`, `CGROUP2_SUPER_MAGIC`) and matching `/proc/<pid>/cgroup` lines so `systemd` (and OpenRC `cgroups`) mount `/sys/fs/cgroup` cleanly without touching host cgroups.
-4. **Re-probe Ubuntu Noble, Fedora 43, Arch Linux (and Void `runit` `stopit` `EACCES`)**:
-   - Promote only the **second-wave** blockers empirically revealed after `systemd` passes API filesystem mounting (likely `chroot(2)`, `SCM_CREDENTIALS`, `/dev/kmsg`, `mqueue`, or PAM/`NETLINK_AUDIT`).
+Strictly ordered from Step 6's findings and iterated empirically across 9 waves against real `ubuntu-noble`, `fedora-43`, `archlinux`, and `voidlinux` rootfs images (stored in `/home/daniel/lab/rootfs/`, always probed via disposable CoW overlays):
+1. **`mount(2)` `/proc/<me>/fd/<n>` expansion, `--init` `/dev` preservation, & `cgroup2`** (`handle/mount.rs`, `vfs/filesystem/cgroup2.rs`, `vfs/mount.rs`, `bootstrap.rs`, `pid_map.rs`, `proc.rs`):
+   - `expand_self_proc_link_path()` resolves `/proc/<self|thread-self|pid|tgid>[/task/<tid>]/fd/<n>` (and `cwd`/`root`/`exe`) before `VFS::resolve`; preserves Mirage's minimal `/dev` on `mount(devtmpfs, /dev)` in `--init` mode; adds pure virtual `Mount::Cgroup2` (`Cgroup2Filesystem`, `CGROUP2_SUPER_MAGIC`, default `/sys/fs/cgroup` in `expand_rootfs_mounts`, seeded `cgroup.*` control files, `ENOTEMPTY`/`EBUSY` `rmdir` ordering, `/proc/<pid>/cgroup`, and inotify-safe `write_file_if_changed` sync on move and exit).
+2. **Virtual mount-point identity & `name_to_handle_at`** (`handle/stat.rs`, `handle/path.rs`, `vfs.rs`):
+   - `name_to_handle_at` returns `EOPNOTSUPP` on virtual/virtualized entries; `stat`/`statx` rewrite `st_dev` (`0:mount_id`), `stx_dev_{major,minor}`, `stx_mnt_id` (consistent with `/proc/self/mountinfo`), and `STATX_ATTR_MOUNT_ROOT` (`0x2000`), fixing Arch Linux's `EUNATCH` on `/proc`.
+3. **Virtual `CAP_DAC_OVERRIDE` & `fchmodat2` on `O_PATH` FDs** (`work_state.rs`, `handle/path.rs`, `handle/fd.rs`, `handle.rs`):
+   - `temp_chmod_restore` temporarily widens owner R/W bits on writable-mount non-lower files when virtual `CAP_DAC_OVERRIDE` is effective and restores mode on exit (fixing Void `runit` `poweroff` `EACCES` on `/run/runit/stopit`); `fchmodat2` allows `O_PATH` FDs (Linux 6.6+ Unix socket chmod).
+4. **Process lifecycle, PID translation & credentials** (`handle/identity.rs`, `handle/clone.rs`, `handle/pid.rs`, `handle/socket.rs`, `handle/execve.rs`, `seccomp.rs`, `pid_map.rs`, `process_env.rs`, `proc.rs`):
+   - `clone3(CLONE_INTO_CGROUP)` virtual cgroup placement; zombie `/proc/<pid>` visibility until `mark_reaped`; writable `/proc/*/oom_score_adj`; `/proc/*/fdinfo/*` `Pid:`/`NSpid:` translation; `VirtualCapabilities` extended with `bounding`, `ambient`, and `securebits` plus `prctl(PR_{GET,SET}_KEEPCAPS | PR_CAPBSET_{READ,DROP} | PR_{GET,SET}_SECUREBITS | PR_CAP_AMBIENT)` (both modes) and `execve` capability transitions; `--init` guest PID translation in `capget`/`capset`; `ioctl(pidfd, PIDFD_GET_INFO, ...)` (64-byte VER0 and 88-byte Linux 6.16+ sizes) rewriting `pid`/`tgid`/`ppid` and `ruid..fsgid`; `/proc/<pid>/status` `Uid:`/`Gid:`/`Cap*` rewriting; `SOL_SOCKET`/`SCM_CREDENTIALS` validation & translation in `sendmsg`/`sendmmsg`/`recvmsg`/`recvmmsg` (fixing `sd_notify("READY=1")` across all `Type=notify` daemons); and virtual `/proc/*/loginuid` (`pending_loginuid_writes` + `ftruncate` passthrough in `handle/fd.rs`, fixing `pam_loginuid.so` on Ubuntu Noble & Fedora 43).
+
+### Step 7 Multi-Distro Boot Verification (`target/release/mirage`, seccomp ON, disposable CoW overlays)
+
+| Distro | Init | Result | `login:` | Root Shell (`id`/`uname`/`ps`) | Clean `poweroff` | Elapsed |
+|--------|------|--------|----------|--------------------------------|------------------|---------|
+| **Ubuntu Noble 24.04** | `systemd 255.4` | **PASS (`rc=0`)** | Yes | Yes (`journald`, `networkd`, `dbus`, `rsyslog`, `cron`, `logind`, `user@0` all running; 5 failed kernel/optional units) | Yes | `37.26s` |
+| **Fedora 43** | `systemd 258.11` | **PASS (`rc=0`)** | Yes | Yes (`networkd`, `logind`, `userdbd`, `console-getty` running; 14 failed units) | Yes | `48.54s` |
+| **Arch Linux** | `systemd 263` | **PASS (`rc=0`)** | Yes | Yes (`userdbd`, `nsresourced`, `logind`, `console-getty` running; 22 failed units) | Yes | `50.65s` |
+| **Void Linux** | `runit-init` | **PASS (`rc=0`)** | Yes | Yes (`cronie`, `socklog-unix`, `udevd`, `agetty-console` running) | Yes | `6.90s` |
+
+*(Minor non-blocking observations deferred to Step 8 / follow-ups: Fedora/Arch `systemd-journald` and `dbus-broker` exit 1, Arch `pacman-init` triggers 4 transient `openat` `EIO` exit-stop logs, and optional kernel mounts `dev-mqueue`/`sys-fs-fuse-connections`/`sys-kernel-config`/`sys-kernel-debug`/`tmp.mount` fail without blocking `multi-user.target` or login.)*
 
 ## Step 8 (Action) — Multi-Distro Boot Verification, Docs & Plan Archive
 

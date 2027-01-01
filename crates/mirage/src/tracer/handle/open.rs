@@ -5,6 +5,8 @@ use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     let pending_uts = thread.work.pending_uts_open.take();
     let pending_comm = thread.work.pending_comm_open.take();
+    let pending_loginuid = thread.work.pending_loginuid_open.take();
+    let pending_cgroup = thread.work.pending_cgroup_open.take();
     let _pending_virtual_file = thread.work.pending_virtual_file_open.take();
     let is_synthetic = syscall.tracked.open_is_synthetic;
     let is_cloexec = syscall.tracked.open_is_cloexec;
@@ -94,6 +96,38 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
         if let Some(pid_map) = &thread.env.pid_map {
             pid_map.lock().register_pending_comm_write(
                 pending.target_host_tid,
+                thread.tgid,
+                fd,
+                file,
+                pending.initial_bytes,
+            );
+        }
+    }
+
+    if let Some(pending) = pending_loginuid {
+        let (file, temp_path) = pending.temp_file.into_parts();
+        drop(temp_path);
+        if let Some(pid_map) = &thread.env.pid_map {
+            pid_map.lock().register_pending_loginuid_write(
+                pending.target_host_tgid,
+                thread.tgid,
+                fd,
+                file,
+                pending.initial_bytes,
+            );
+        }
+    }
+
+    if let Some(pending) = pending_cgroup {
+        let (file, temp_path) = pending.temp_file.into_parts();
+        drop(temp_path);
+        if let Some(pid_map) = &thread.env.pid_map {
+            pid_map.lock().register_pending_cgroup_write(
+                crate::tracer::pid_map::CgroupWriteTarget {
+                    host_root: pending.host_cgroup_root,
+                    rel_path: pending.cgroup_rel_path,
+                    caller_host_tgid: pending.caller_host_tgid,
+                },
                 thread.tgid,
                 fd,
                 file,

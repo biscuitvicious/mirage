@@ -1043,7 +1043,8 @@ pub(super) fn seed_minimal_dev(vfs: &VFS) -> Result<()> {
 
 /// 1. `rootfs` (must be `Mount::Bind` or `Mount::Overlay` at `/`)
 /// 2. `/proc` (`Mount::Proc` pure virtual procfs)
-/// 3. `/sys:ro` (only when `sys_dir` exists on the host)
+/// 3. `/sys:ro` (only when `sys_dir` exists on the host) and `/sys/fs/cgroup`
+///    (`Mount::Cgroup2`, unless `user_mounts` overrides `/sys/fs/cgroup`)
 /// 4. Minimal `/dev` (scratch `/dev` + standard char nodes + `/dev/pts` +
 ///    scratch `/dev/shm`, unless `user_mounts` already mounts `/dev`)
 /// 5. `Mount::Scratch` at `/tmp` (unless `user_mounts` already mounts `/tmp`)
@@ -1081,6 +1082,11 @@ pub(super) fn expand_rootfs_mounts(
             host: sys_dir.to_path_buf(),
             mode: Some(vfs::AccessMode::ReadOnly),
         });
+        if !has_user_mount(&user_mounts, Path::new("/sys/fs/cgroup")) {
+            mounts.push(Mount::Cgroup2 {
+                mount_point: PathBuf::from("/sys/fs/cgroup"),
+            });
+        }
     }
     if !has_user_dev {
         mounts.push(Mount::Scratch {
@@ -2974,6 +2980,10 @@ impl BootstrapForkParent {
                         identity.euid,
                         identity.egid,
                     ));
+                    {
+                        let id = root_thread.env.identity.lock();
+                        pid_map.lock().update_identity(child_pid.as_raw(), &id);
+                    }
                     pid_map
                         .lock()
                         .set_root_image(guest_comm.as_deref(), guest_cmdline);

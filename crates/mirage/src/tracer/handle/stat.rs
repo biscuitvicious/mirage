@@ -26,6 +26,9 @@ const STATX_NLINK: u32 = 0x0000_0004;
 const STATX_UID: u32 = 0x0000_0008;
 const STATX_GID: u32 = 0x0000_0010;
 const STATX_INO: u32 = 0x0000_0100;
+const STATX_MNT_ID: u32 = 0x0000_1000;
+const STATX_MNT_ID_UNIQUE: u32 = 0x0000_4000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 const S_IFMT_U32: u32 = 0o170000;
 const S_IFDIR_U32: u32 = 0o040000;
 
@@ -49,6 +52,8 @@ pub(super) fn write_virtual_stat(
     buf_ptr: u64,
     is_statx: bool,
     vstat: &crate::tracer::vfs::VirtualStat,
+    mount_id: Option<u32>,
+    is_mount_root: bool,
 ) -> Result<()> {
     if buf_ptr == 0 {
         super::suppress(thread, syscall, Err(Errno::EFAULT))?;
@@ -64,9 +69,26 @@ pub(super) fn write_virtual_stat(
             tv_nsec: now.subsec_nanos(),
             __reserved: 0,
         };
+        let req_mask = syscall.args[3] as u32;
+        let mut stx_mask = 0x07FFu32;
+        let mut stx_mnt_id = 0u64;
+        if let Some(id) = mount_id {
+            if (req_mask & STATX_MNT_ID_UNIQUE) != 0 {
+                stx_mask |= STATX_MNT_ID_UNIQUE;
+                stx_mnt_id = id as u64;
+            } else if (req_mask & STATX_MNT_ID) != 0 {
+                stx_mask |= STATX_MNT_ID;
+                stx_mnt_id = id as u64;
+            }
+        }
         let stx = statx {
-            stx_mask: 0x07FF,
+            stx_mask,
             stx_blksize: vstat.blksize,
+            stx_attributes: if is_mount_root {
+                STATX_ATTR_MOUNT_ROOT
+            } else {
+                0
+            },
             stx_nlink: vstat.nlink,
             stx_uid: vstat.uid,
             stx_gid: vstat.gid,
@@ -74,10 +96,14 @@ pub(super) fn write_virtual_stat(
             stx_ino: vstat.ino,
             stx_size: vstat.size,
             stx_blocks: vstat.blocks,
+            stx_attributes_mask: STATX_ATTR_MOUNT_ROOT,
             stx_atime: timestamp,
             stx_btime: timestamp,
             stx_ctime: timestamp,
             stx_mtime: timestamp,
+            stx_dev_major: 0,
+            stx_dev_minor: mount_id.unwrap_or(0),
+            stx_mnt_id,
             ..Default::default()
         };
         super::try_guest_entry(thread, syscall, |mem| {
@@ -85,7 +111,7 @@ pub(super) fn write_virtual_stat(
         })?
     } else {
         let st = stat {
-            st_dev: 0,
+            st_dev: mount_id.map(|id| linux_makedev(0, id)).unwrap_or(0),
             st_ino: vstat.ino,
             st_nlink: vstat.nlink as _,
             st_mode: vstat.mode,
@@ -157,7 +183,7 @@ pub fn fstat_synthetic_entry(
         let id = thread.env.identity.lock();
         (id.base_uid, id.base_gid)
     };
-    let vstat = {
+    let (vstat, mount_id, is_mount_root) = {
         let vfs = thread.vfs_view();
         let entry = vfs
             .resolve(
@@ -171,16 +197,30 @@ pub fn fstat_synthetic_entry(
             .unwrap_or_else(|| {
                 crate::tracer::vfs::VirtualEntry::dir(vfs.has_writable_mount_below(&virtual_path))
             });
-        vfs.resolve_virtual_stat(&virtual_path, &entry, &cwd, base_uid, base_gid)
+        (
+            vfs.resolve_virtual_stat(&virtual_path, &entry, &cwd, base_uid, base_gid),
+            vfs.mount_id_for(&virtual_path, &cwd),
+            vfs.is_path_mount_point(&virtual_path) || virtual_path == Path::new("/"),
+        )
     };
 
     debug!(
         fd,
         virtual_path = ?virtual_path,
         ?vstat,
+        ?mount_id,
+        is_mount_root,
         "FSTAT: Returning synthetic stat for virtual fd"
     );
-    write_virtual_stat(thread, syscall, buf_ptr, false, &vstat)?;
+    write_virtual_stat(
+        thread,
+        syscall,
+        buf_ptr,
+        false,
+        &vstat,
+        mount_id,
+        is_mount_root,
+    )?;
     Ok(ControlFlow::Break(()))
 }
 
@@ -443,14 +483,11 @@ fn stat_exit(thread: &mut TracedThread, syscall: &CurrentSyscall, buf_ptr: u64) 
         let id = thread.env.identity.lock();
         (id.base_uid, id.base_gid)
     };
-    let target_guest_path = if (orig_mode & S_IFMT_U32) == S_IFDIR_U32 {
-        stat_target_guest_path(thread, syscall)
-    } else {
-        None
-    };
+    let target_guest_path = stat_target_guest_path(thread, syscall);
     let cwd = thread.env.cwd();
+    let is_dir = (orig_mode & S_IFMT_U32) == S_IFDIR_U32;
 
-    let (guest_ino, new_uid, new_gid, new_mode, merged_nlink) = {
+    let (guest_ino, new_uid, new_gid, new_mode, merged_nlink, mount_id) = {
         let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
         let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
@@ -461,12 +498,26 @@ fn stat_exit(thread: &mut TracedThread, syscall: &CurrentSyscall, buf_ptr: u64) 
             Some(bits) => (orig_mode & !0o6000) | (bits & 0o6000),
             None => orig_mode,
         };
-        let merged_nlink = target_guest_path
+        let merged_nlink = if is_dir {
+            target_guest_path
+                .as_deref()
+                .and_then(|p| vfs.merged_dir_nlink(p, &cwd))
+        } else {
+            None
+        };
+        let mount_id = target_guest_path
             .as_deref()
-            .and_then(|p| vfs.merged_dir_nlink(p, &cwd));
-        (guest_ino, uid, gid, new_mode, merged_nlink)
+            .and_then(|p| vfs.mount_id_for(p, &cwd));
+        (guest_ino, uid, gid, new_mode, merged_nlink, mount_id)
     };
 
+    if let Some(id) = mount_id {
+        let guest_dev = linux_makedev(0, id);
+        thread
+            .tracee
+            .memory
+            .write_word(buf_ptr + dev_offset, guest_dev)?;
+    }
     thread
         .tracee
         .memory
@@ -540,15 +591,11 @@ fn statx_exit(
         let id = thread.env.identity.lock();
         (id.base_uid, id.base_gid)
     };
-    let target_guest_path =
-        if (stx_mask & STATX_NLINK) != 0 && (orig_mode & S_IFMT_U32) == S_IFDIR_U32 {
-            stat_target_guest_path(thread, syscall)
-        } else {
-            None
-        };
+    let target_guest_path = stat_target_guest_path(thread, syscall);
     let cwd = thread.env.cwd();
+    let want_nlink = (stx_mask & STATX_NLINK) != 0 && (orig_mode & S_IFMT_U32) == S_IFDIR_U32;
 
-    let (guest_ino, new_uid, new_gid, new_mode, merged_nlink) = {
+    let (guest_ino, new_uid, new_gid, new_mode, merged_nlink, mount_id, is_mount_root) = {
         let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
         let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
@@ -559,11 +606,88 @@ fn statx_exit(
             Some(bits) => (orig_mode & !0o6000) | (bits & 0o6000),
             None => orig_mode,
         };
-        let merged_nlink = target_guest_path
+        let merged_nlink = if want_nlink {
+            target_guest_path
+                .as_deref()
+                .and_then(|p| vfs.merged_dir_nlink(p, &cwd))
+        } else {
+            None
+        };
+        let mount_id = target_guest_path
             .as_deref()
-            .and_then(|p| vfs.merged_dir_nlink(p, &cwd));
-        (guest_ino, uid, gid, new_mode, merged_nlink)
+            .and_then(|p| vfs.mount_id_for(p, &cwd));
+        let is_mount_root = mount_id.is_some()
+            && target_guest_path
+                .as_deref()
+                .is_some_and(|p| vfs.is_path_mount_point(p) || p == Path::new("/"));
+        (
+            guest_ino,
+            uid,
+            gid,
+            new_mode,
+            merged_nlink,
+            mount_id,
+            is_mount_root,
+        )
     };
+
+    if let Some(id) = mount_id {
+        let mut dev_out = [0u8; 8];
+        dev_out[4..8].copy_from_slice(&id.to_ne_bytes());
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + dev_offset, &dev_out)?;
+
+        let attrs_offset = mem::offset_of!(statx, stx_attributes) as u64;
+        let attrs_mask_offset = mem::offset_of!(statx, stx_attributes_mask) as u64;
+        let orig_attrs = thread.tracee.memory.read_word(buf_ptr + attrs_offset)?;
+        let orig_attrs_mask = thread
+            .tracee
+            .memory
+            .read_word(buf_ptr + attrs_mask_offset)?;
+        let new_attrs = if is_mount_root {
+            orig_attrs | STATX_ATTR_MOUNT_ROOT
+        } else {
+            orig_attrs & !STATX_ATTR_MOUNT_ROOT
+        };
+        let new_attrs_mask = orig_attrs_mask | STATX_ATTR_MOUNT_ROOT;
+        thread
+            .tracee
+            .memory
+            .write_word(buf_ptr + attrs_offset, new_attrs)?;
+        thread
+            .tracee
+            .memory
+            .write_word(buf_ptr + attrs_mask_offset, new_attrs_mask)?;
+
+        let req_mask = syscall.args[3] as u32;
+        let mnt_id_offset = mem::offset_of!(statx, stx_mnt_id) as u64;
+        let mask_offset = mem::offset_of!(statx, stx_mask) as u64;
+        if (req_mask & STATX_MNT_ID_UNIQUE) != 0 {
+            let new_mask = (stx_mask & !STATX_MNT_ID) | STATX_MNT_ID_UNIQUE;
+            thread
+                .tracee
+                .memory
+                .write_bytes(buf_ptr + mask_offset, &new_mask.to_ne_bytes())?;
+            thread
+                .tracee
+                .memory
+                .write_word(buf_ptr + mnt_id_offset, id as u64)?;
+        } else if (req_mask & STATX_MNT_ID) != 0
+            || (stx_mask & (STATX_MNT_ID | STATX_MNT_ID_UNIQUE)) != 0
+        {
+            let new_mask = (stx_mask & !STATX_MNT_ID_UNIQUE) | STATX_MNT_ID;
+            thread
+                .tracee
+                .memory
+                .write_bytes(buf_ptr + mask_offset, &new_mask.to_ne_bytes())?;
+            thread
+                .tracee
+                .memory
+                .write_word(buf_ptr + mnt_id_offset, id as u64)?;
+        }
+    }
 
     if (stx_mask & STATX_INO) != 0 {
         thread
@@ -656,12 +780,15 @@ mod tests {
     #[test]
     fn test_statx_field_offsets() {
         assert_eq!(mem::offset_of!(statx, stx_mask), 0);
+        assert_eq!(mem::offset_of!(statx, stx_attributes), 8);
         assert_eq!(mem::offset_of!(statx, stx_nlink), 16);
         assert_eq!(mem::offset_of!(statx, stx_uid), 20);
         assert_eq!(mem::offset_of!(statx, stx_gid), 24);
         assert_eq!(mem::offset_of!(statx, stx_mode), 28);
         assert_eq!(mem::offset_of!(statx, stx_ino), 32);
+        assert_eq!(mem::offset_of!(statx, stx_attributes_mask), 56);
         assert_eq!(mem::offset_of!(statx, stx_dev_major), 136);
         assert_eq!(mem::offset_of!(statx, stx_dev_minor), 140);
+        assert_eq!(mem::offset_of!(statx, stx_mnt_id), 144);
     }
 }

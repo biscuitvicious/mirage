@@ -22,7 +22,11 @@ use crate::{
 };
 
 use crate::tracer::{
-    process_env::{FULL_LINUX_CAPS, UtsField, VirtualCapabilities},
+    process_env::{
+        CAP_LAST_CAP, CAP_SETPCAP, FULL_LINUX_CAPS, SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED,
+        SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NO_SETUID_FIXUP, SECBIT_NOROOT, SECURE_ALL_BITS,
+        SECURE_ALL_LOCKS, UtsField, VirtualCapabilities, VirtualIdentity,
+    },
     thread::TracedThread,
     work_state::{CurrentSyscall, PendingProcUtsOpen},
 };
@@ -65,6 +69,9 @@ pub fn capture_clone3_flags(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     const CLONE_ARGS_SIZE_VER0: u64 = 64;
+    const CLONE_ARGS_SIZE_VER2: u64 = 88;
+    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+    thread.work.pending.clone_cgroup_target = None;
     let cl_args_ptr = syscall.args[0];
     let size = syscall.args[1];
     if cl_args_ptr == 0 || size < CLONE_ARGS_SIZE_VER0 {
@@ -86,6 +93,41 @@ pub fn capture_clone3_flags(
     let flags = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
     let child_tidptr = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
     let parent_tidptr = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
+
+    if (flags & CLONE_INTO_CGROUP) != 0 && (CLONE_ARGS_SIZE_VER2..=4096).contains(&size) {
+        let read_len = size as usize;
+        let Some(full) = super::try_guest_entry(thread, syscall, |mem| {
+            let raw = mem.read_bytes(cl_args_ptr, read_len)?;
+            if raw.len() != read_len {
+                return Err(Errno::EFAULT);
+            }
+            Ok(raw)
+        })?
+        else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let cgroup_fd = u64::from_ne_bytes(full[80..88].try_into().unwrap());
+        let cg_guest = thread.env.files.lock().fd_paths.get(&cgroup_fd).cloned();
+        let cg_info = cg_guest
+            .as_deref()
+            .and_then(|p| thread.vfs_view().cgroup2_info_for(p));
+        if let Some((_mp, host_root, rel)) = cg_info {
+            let mut patched = full;
+            patched[0..8].copy_from_slice(&(flags & !CLONE_INTO_CGROUP).to_ne_bytes());
+            patched[80..88].copy_from_slice(&0u64.to_ne_bytes());
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, patched.len())?;
+            thread.tracee.memory.write_bytes(*alloc, &patched)?;
+            let patched_ptr = *alloc;
+            super::rewrite_entry_args(thread, syscall, |args| args[0] = patched_ptr)?;
+            let cg_rel = crate::tracer::vfs::canonical_cgroup_rel_path(&rel);
+            thread.work.pending.clone_cgroup_target = Some((host_root, cg_rel));
+            trace!(
+                cgroup_fd,
+                cg_path = ?cg_guest,
+                "Virtualizing clone3(CLONE_INTO_CGROUP)"
+            );
+        }
+    }
 
     thread.work.pending.clone_flags = Some(flags);
     thread.work.pending.clone_parent_tidptr = (parent_tidptr != 0).then_some(parent_tidptr);
@@ -115,6 +157,7 @@ pub fn clear_clone_flags(thread: &mut TracedThread) {
     thread.work.pending.clone_flags = None;
     thread.work.pending.clone_parent_tidptr = None;
     thread.work.pending.clone_child_tidptr = None;
+    thread.work.pending.clone_cgroup_target = None;
 }
 
 /// Intercept getuid/geteuid/getgid/getegid and return the virtual identity.
@@ -302,16 +345,23 @@ pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let mut id = thread.env.identity.lock();
     let old_fsuid = id.fsuid;
     let new_fsuid = syscall.args[0] as u32;
-    if new_fsuid != u32::MAX
+    let changed = new_fsuid != u32::MAX
         && (id.euid == 0
             || new_fsuid == id.ruid
             || new_fsuid == id.euid
             || new_fsuid == id.suid
-            || new_fsuid == id.fsuid)
-    {
+            || new_fsuid == id.fsuid);
+    let snapshot = if changed {
         id.fsuid = new_fsuid;
-    }
+        Some(id.clone())
+    } else {
+        None
+    };
     drop(id);
+
+    if let Some(ref snap) = snapshot {
+        sync_pid_map_identity(thread, snap);
+    }
 
     trace!(old_fsuid, new_fsuid, "Handled virtual setfsuid");
     suppress_entry(thread, syscall, Ok(old_fsuid as u64))
@@ -326,35 +376,80 @@ pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let mut id = thread.env.identity.lock();
     let old_fsgid = id.fsgid;
     let new_fsgid = syscall.args[0] as u32;
-    if new_fsgid != u32::MAX
+    let changed = new_fsgid != u32::MAX
         && (id.euid == 0
             || new_fsgid == id.rgid
             || new_fsgid == id.egid
             || new_fsgid == id.sgid
-            || new_fsgid == id.fsgid)
-    {
+            || new_fsgid == id.fsgid);
+    let snapshot = if changed {
         id.fsgid = new_fsgid;
-    }
+        Some(id.clone())
+    } else {
+        None
+    };
     drop(id);
+
+    if let Some(ref snap) = snapshot {
+        sync_pid_map_identity(thread, snap);
+    }
 
     trace!(old_fsgid, new_fsgid, "Handled virtual setfsgid");
     suppress_entry(thread, syscall, Ok(old_fsgid as u64))
 }
 
-fn sync_caps_on_uid_change(id: &mut crate::tracer::process_env::VirtualIdentity, prev_euid: u32) {
-    if id.ruid != 0 && id.euid != 0 && id.suid != 0 {
-        id.caps = VirtualCapabilities::default();
+fn sync_caps_on_uid_change(
+    id: &mut VirtualIdentity,
+    prev_ruid: u32,
+    prev_euid: u32,
+    prev_suid: u32,
+) {
+    if (id.caps.securebits & SECBIT_NO_SETUID_FIXUP) != 0 {
+        return;
+    }
+    let was_any_root = prev_ruid == 0 || prev_euid == 0 || prev_suid == 0;
+    if was_any_root && id.ruid != 0 && id.euid != 0 && id.suid != 0 {
+        if (id.caps.securebits & SECBIT_KEEP_CAPS) == 0 {
+            id.caps.permitted = 0;
+        }
+        id.caps.effective = 0;
+        id.caps.ambient = 0;
     } else if prev_euid == 0 && id.euid != 0 {
         id.caps.effective = 0;
+        id.caps.ambient = 0;
     } else if prev_euid != 0 && id.euid == 0 {
         id.caps.effective = id.caps.permitted;
     }
 }
 
-fn sync_pid_map_creds(thread: &TracedThread, euid: u32, egid: u32) {
+fn sync_pid_map_identity(thread: &TracedThread, id: &VirtualIdentity) {
     if let Some(pid_map) = &thread.env.pid_map {
-        pid_map.lock().update_creds(thread.tgid, euid, egid);
+        pid_map.lock().update_identity(thread.tgid, id);
     }
+}
+
+/// Applies Linux `security/commoncap.c` execve capability transitions to the
+/// calling process's virtual capabilities and syncs `PidMap`.
+pub fn apply_exec_capabilities(thread: &TracedThread) {
+    let mut id = thread.env.identity.lock();
+    if (id.caps.securebits & SECBIT_KEEP_CAPS_LOCKED) == 0 {
+        id.caps.securebits &= !SECBIT_KEEP_CAPS;
+    }
+    if (id.ruid == 0 || id.euid == 0) && (id.caps.securebits & SECBIT_NOROOT) == 0 {
+        id.caps.permitted = (id.caps.bounding | id.caps.inheritable) & FULL_LINUX_CAPS;
+        id.caps.effective = if id.euid == 0 {
+            id.caps.permitted
+        } else {
+            id.caps.ambient
+        };
+        id.caps.ambient &= id.caps.permitted & id.caps.inheritable;
+    } else {
+        id.caps.permitted = id.caps.ambient;
+        id.caps.effective = id.caps.ambient;
+    }
+    let snapshot = id.clone();
+    drop(id);
+    sync_pid_map_identity(thread, &snapshot);
 }
 
 /// Intercept setuid and update the virtual user identity.
@@ -365,7 +460,7 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     }
 
     let mut id = thread.env.identity.lock();
-    let prev_euid = id.euid;
+    let (prev_ruid, prev_euid, prev_suid) = (id.ruid, id.euid, id.suid);
 
     let success = if id.euid == 0 {
         // Privileged (simulated via virtual euid == 0): change real, effective,
@@ -384,16 +479,16 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
-    let synced = if success {
-        sync_caps_on_uid_change(&mut id, prev_euid);
-        Some((id.euid, id.egid))
+    let snapshot = if success {
+        sync_caps_on_uid_change(&mut id, prev_ruid, prev_euid, prev_suid);
+        Some(id.clone())
     } else {
         None
     };
     drop(id);
 
-    if let Some((euid, egid)) = synced {
-        sync_pid_map_creds(thread, euid, egid);
+    if let Some(ref snap) = snapshot {
+        sync_pid_map_identity(thread, snap);
         info!(new_uid, "Accepted virtual setuid");
         suppress_entry(thread, syscall, Ok(0))
     } else {
@@ -428,11 +523,11 @@ pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
-    let synced = success.then_some((id.euid, id.egid));
+    let snapshot = success.then(|| id.clone());
     drop(id);
 
-    if let Some((euid, egid)) = synced {
-        sync_pid_map_creds(thread, euid, egid);
+    if let Some(ref snap) = snapshot {
+        sync_pid_map_identity(thread, snap);
         info!(new_gid, "Accepted virtual setgid");
         suppress_entry(thread, syscall, Ok(0))
     } else {
@@ -738,7 +833,7 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     if success {
-        let prev_euid = id.euid;
+        let (prev_ruid, prev_euid, prev_suid) = (id.ruid, id.euid, id.suid);
         if ruid_arg != -1 {
             id.ruid = ruid_arg as u32;
             id.uid = ruid_arg as u32;
@@ -750,10 +845,10 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
             id.suid = suid_arg as u32;
         }
         id.fsuid = id.euid;
-        sync_caps_on_uid_change(&mut id, prev_euid);
-        let (euid, egid) = (id.euid, id.egid);
+        sync_caps_on_uid_change(&mut id, prev_ruid, prev_euid, prev_suid);
+        let snapshot = id.clone();
         drop(id);
-        sync_pid_map_creds(thread, euid, egid);
+        sync_pid_map_identity(thread, &snapshot);
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, suid_arg, "Accepted virtual setresuid");
     } else {
@@ -806,9 +901,9 @@ pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
             id.sgid = sgid_arg as u32;
         }
         id.fsgid = id.egid;
-        let (euid, egid) = (id.euid, id.egid);
+        let snapshot = id.clone();
         drop(id);
-        sync_pid_map_creds(thread, euid, egid);
+        sync_pid_map_identity(thread, &snapshot);
         syscall.suppress(Ok(0), &regs)?;
         trace!(rgid_arg, egid_arg, sgid_arg, "Accepted virtual setresgid");
     } else {
@@ -847,8 +942,7 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     if success {
-        let prev_ruid = id.ruid;
-        let prev_euid = id.euid;
+        let (prev_ruid, prev_euid, prev_suid) = (id.ruid, id.euid, id.suid);
         let mut changed_ruid = false;
 
         if ruid_arg != -1 {
@@ -867,10 +961,10 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
             id.suid = id.euid;
         }
         id.fsuid = id.euid;
-        sync_caps_on_uid_change(&mut id, prev_euid);
-        let (euid, egid) = (id.euid, id.egid);
+        sync_caps_on_uid_change(&mut id, prev_ruid, prev_euid, prev_suid);
+        let snapshot = id.clone();
         drop(id);
-        sync_pid_map_creds(thread, euid, egid);
+        sync_pid_map_identity(thread, &snapshot);
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, "Accepted virtual setreuid");
@@ -926,9 +1020,9 @@ pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
             id.sgid = id.egid;
         }
         id.fsgid = id.egid;
-        let (euid, egid) = (id.euid, id.egid);
+        let snapshot = id.clone();
         drop(id);
-        sync_pid_map_creds(thread, euid, egid);
+        sync_pid_map_identity(thread, &snapshot);
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(rgid_arg, egid_arg, "Accepted virtual setregid");
@@ -1006,16 +1100,33 @@ pub fn capget_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
         return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     }
 
-    if pid != 0 && pid != thread.pid.as_raw() && pid != thread.tgid {
-        // Non-self PID: return ESRCH if nonexistent, otherwise let kernel
-        // answer read-only query.
-        if !Path::new(&format!("/proc/{pid}")).exists() {
-            return suppress_entry(thread, syscall, Err(Errno::ESRCH));
+    let caps = if let Some(pid_map) = &thread.env.pid_map {
+        if pid == 0 {
+            thread.env.identity.lock().caps
+        } else {
+            let entry = pid_map.lock().get_by_guest(pid);
+            let Some(entry) =
+                entry.filter(|e| e.state != crate::tracer::pid_map::ThreadState::Reaped)
+            else {
+                return suppress_entry(thread, syscall, Err(Errno::ESRCH));
+            };
+            if entry.host_tid == thread.pid.as_raw() || entry.host_tgid == thread.tgid {
+                thread.env.identity.lock().caps
+            } else {
+                entry.creds.caps
+            }
         }
-        return Ok(());
-    }
-
-    let caps = thread.env.identity.lock().caps;
+    } else {
+        if pid != 0 && pid != thread.pid.as_raw() && pid != thread.tgid {
+            // Non-self PID: return ESRCH if nonexistent, otherwise let kernel
+            // answer read-only query.
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return suppress_entry(thread, syscall, Err(Errno::ESRCH));
+            }
+            return Ok(());
+        }
+        thread.env.identity.lock().caps
+    };
     let mut out = [0u8; 24];
     let write_word = |dst: &mut [u8], val: u32| dst.copy_from_slice(&val.to_ne_bytes());
     write_word(&mut out[0..4], caps.effective as u32);
@@ -1072,7 +1183,12 @@ pub fn capset_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
         return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     };
 
-    if pid != 0 && pid != thread.pid.as_raw() {
+    let is_self = if let Some(pid_map) = &thread.env.pid_map {
+        pid == 0 || pid_map.lock().guest_tid_of_host(thread.pid.as_raw()) == Some(pid)
+    } else {
+        pid == 0 || pid == thread.pid.as_raw()
+    };
+    if !is_self {
         return suppress_entry(thread, syscall, Err(Errno::EPERM));
     }
 
@@ -1119,11 +1235,174 @@ pub fn capset_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
         effective: eff,
         permitted: perm,
         inheritable: inh,
+        bounding: old.bounding,
+        ambient: old.ambient & perm & inh,
+        securebits: old.securebits,
     };
+    let snapshot = id.clone();
     drop(id);
+    sync_pid_map_identity(thread, &snapshot);
 
     trace!(eff, perm, inh, "Accepted virtual capset");
     suppress_entry(thread, syscall, Ok(0))
+}
+
+// --- Capability prctl(2) virtualization ---
+
+pub const PR_GET_KEEPCAPS_U64: u64 = 7;
+pub const PR_SET_KEEPCAPS_U64: u64 = 8;
+pub const PR_CAPBSET_READ_U64: u64 = 23;
+pub const PR_CAPBSET_DROP_U64: u64 = 24;
+pub const PR_GET_SECUREBITS_U64: u64 = 27;
+pub const PR_SET_SECUREBITS_U64: u64 = 28;
+pub const PR_CAP_AMBIENT_U64: u64 = 47;
+
+const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+const PR_CAP_AMBIENT_RAISE: u64 = 2;
+const PR_CAP_AMBIENT_LOWER: u64 = 3;
+const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
+
+/// Returns `true` when `opt` is a capability/securebits `prctl(2)` option
+/// virtualized by [`prctl_caps_entry`].
+pub fn is_cap_prctl_option(opt: u64) -> bool {
+    matches!(
+        opt,
+        PR_GET_KEEPCAPS_U64
+            | PR_SET_KEEPCAPS_U64
+            | PR_CAPBSET_READ_U64
+            | PR_CAPBSET_DROP_U64
+            | PR_GET_SECUREBITS_U64
+            | PR_SET_SECUREBITS_U64
+            | PR_CAP_AMBIENT_U64
+    )
+}
+
+/// Virtualizes capability-related `prctl(2)` operations against
+/// `VirtualIdentity::caps`, mirroring Linux `security/commoncap.c`.
+pub fn prctl_caps_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let opt = syscall.args[0];
+    let arg1 = syscall.args[1];
+    let arg2 = syscall.args[2];
+    let arg3 = syscall.args[3];
+    let arg4 = syscall.args[4];
+    let cap_valid = |c: u64| c <= CAP_LAST_CAP as u64;
+
+    let mut id = thread.env.identity.lock();
+    let mut mutated = false;
+    let res: SyscallResult = match opt {
+        PR_CAPBSET_READ_U64 => {
+            if !cap_valid(arg1) {
+                Err(Errno::EINVAL)
+            } else {
+                Ok((id.caps.bounding >> arg1) & 1)
+            }
+        }
+        PR_CAPBSET_DROP_U64 => {
+            if (id.caps.effective & (1u64 << CAP_SETPCAP)) == 0 {
+                Err(Errno::EPERM)
+            } else if !cap_valid(arg1) {
+                Err(Errno::EINVAL)
+            } else {
+                id.caps.bounding &= !(1u64 << arg1);
+                mutated = true;
+                Ok(0)
+            }
+        }
+        PR_GET_KEEPCAPS_U64 => Ok(u64::from((id.caps.securebits & SECBIT_KEEP_CAPS) != 0)),
+        PR_SET_KEEPCAPS_U64 => {
+            if arg1 > 1 {
+                Err(Errno::EINVAL)
+            } else if (id.caps.securebits & SECBIT_KEEP_CAPS_LOCKED) != 0 {
+                Err(Errno::EPERM)
+            } else {
+                if arg1 != 0 {
+                    id.caps.securebits |= SECBIT_KEEP_CAPS;
+                } else {
+                    id.caps.securebits &= !SECBIT_KEEP_CAPS;
+                }
+                mutated = true;
+                Ok(0)
+            }
+        }
+        PR_GET_SECUREBITS_U64 => Ok(id.caps.securebits as u64),
+        PR_SET_SECUREBITS_U64 => {
+            let allowed = (SECURE_ALL_BITS | SECURE_ALL_LOCKS) as u64;
+            if (id.caps.effective & (1u64 << CAP_SETPCAP)) == 0 || (arg1 & !allowed) != 0 {
+                Err(Errno::EPERM)
+            } else {
+                let new_sb = arg1 as u32;
+                let old_sb = id.caps.securebits;
+                let old_locks = old_sb & SECURE_ALL_LOCKS;
+                let new_locks = new_sb & SECURE_ALL_LOCKS;
+                if (old_locks & !new_locks) != 0 || ((old_locks >> 1) & (old_sb ^ new_sb)) != 0 {
+                    Err(Errno::EPERM)
+                } else {
+                    id.caps.securebits = new_sb;
+                    mutated = true;
+                    Ok(0)
+                }
+            }
+        }
+        PR_CAP_AMBIENT_U64 => {
+            if arg3 != 0 || arg4 != 0 {
+                Err(Errno::EINVAL)
+            } else {
+                match arg1 {
+                    PR_CAP_AMBIENT_IS_SET => {
+                        if !cap_valid(arg2) {
+                            Err(Errno::EINVAL)
+                        } else {
+                            Ok((id.caps.ambient >> arg2) & 1)
+                        }
+                    }
+                    PR_CAP_AMBIENT_RAISE => {
+                        if !cap_valid(arg2) {
+                            Err(Errno::EINVAL)
+                        } else if (id.caps.securebits & SECBIT_NO_CAP_AMBIENT_RAISE) != 0 {
+                            Err(Errno::EPERM)
+                        } else {
+                            let bit = 1u64 << arg2;
+                            if (id.caps.permitted & bit) == 0 || (id.caps.inheritable & bit) == 0 {
+                                Err(Errno::EPERM)
+                            } else {
+                                id.caps.ambient |= bit;
+                                mutated = true;
+                                Ok(0)
+                            }
+                        }
+                    }
+                    PR_CAP_AMBIENT_LOWER => {
+                        if !cap_valid(arg2) {
+                            Err(Errno::EINVAL)
+                        } else {
+                            id.caps.ambient &= !(1u64 << arg2);
+                            mutated = true;
+                            Ok(0)
+                        }
+                    }
+                    PR_CAP_AMBIENT_CLEAR_ALL => {
+                        if arg2 != 0 {
+                            Err(Errno::EINVAL)
+                        } else {
+                            id.caps.ambient = 0;
+                            mutated = true;
+                            Ok(0)
+                        }
+                    }
+                    _ => Err(Errno::EINVAL),
+                }
+            }
+        }
+        _ => unreachable!("prctl_caps_entry called with non-cap option: {opt}"),
+    };
+    let snapshot = mutated.then(|| id.clone());
+    drop(id);
+
+    if let Some(ref snap) = snapshot {
+        sync_pid_map_identity(thread, snap);
+    }
+    trace!(opt, arg1, arg2, ?res, "Handled virtual capability prctl");
+    suppress_entry(thread, syscall, res)
 }
 
 // --- unshare(2) namespace blocking + CLONE_FILES / CLONE_FS detaching ---

@@ -67,13 +67,19 @@ pub fn clone_fork_event_stop(
             child_thread.tgid = child_tgid;
             child_thread.env = child_env;
 
+            let pending_cgroup = thread.work.pending.clone_cgroup_target.take();
             let mut hold_parent = None;
             if let Some(pid_map) = &thread.env.pid_map {
-                let entry = pid_map.lock().register_clone(
-                    thread.pid.as_raw(),
-                    child_pid.as_raw(),
-                    is_thread,
-                );
+                let mut pm = pid_map.lock();
+                let entry = pm.register_clone(thread.pid.as_raw(), child_pid.as_raw(), is_thread);
+                if !is_thread {
+                    pm.fork_pending_loginuid_fds(thread.tgid, child_tgid);
+                }
+                if !is_thread && let Some((host_root, cg_rel)) = pending_cgroup {
+                    pm.set_cgroup_path(child_tgid, cg_rel.clone());
+                    pm.sync_cgroup_dir_files(&host_root, &cg_rel);
+                }
+                drop(pm);
                 let guest_tid = entry.guest_tid;
                 if (flags & libc::CLONE_PARENT_SETTID as u64) != 0
                     && let Some(ptr) = thread.work.pending.clone_parent_tidptr

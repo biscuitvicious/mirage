@@ -257,6 +257,50 @@ fn parse_overlay_options(data: &[u8]) -> std::result::Result<OverlayOptions, Err
     Ok(opts)
 }
 
+/// Expands `/proc/<self|thread-self|pid|tgid>[/task/<tid>]/fd/<n>[/rest]`,
+/// `cwd`, `root`, and `exe` magic links into their canonical guest path using
+/// `FdTable::fd_paths` before `VFS::resolve` inspects them.
+///
+/// Linux's `mount(2)` and `umount2(2)` (without `UMOUNT_NOFOLLOW`) resolve
+/// `/proc/self/fd/<n>` directly to the open directory inode, whereas
+/// `VFS::resolve` leaves `/proc/self/fd/<n>` as a terminal magic symlink.
+fn expand_self_proc_link_path(
+    thread: &TracedThread,
+    raw: &Path,
+    cwd: &Path,
+) -> std::result::Result<PathBuf, Errno> {
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    };
+    let (self_pid, self_tgid) = super::proc_fd::proc_self_ids(thread, &candidate);
+    match super::proc_fd::parse_self_proc_link(&candidate, self_pid, self_tgid) {
+        Some(super::proc_fd::SelfProcLink::Fd { fd, rest }) => {
+            let tracked = thread.env.files.lock().fd_paths.get(&fd).cloned();
+            let base = match tracked {
+                Some(p) => p,
+                None => super::fd::resolve_fd(thread, fd).map_err(|_| Errno::ENOENT)?,
+            };
+            let mut expanded = base;
+            for comp in rest {
+                expanded.push(comp);
+            }
+            Ok(expanded)
+        }
+        Some(super::proc_fd::SelfProcLink::Cwd) => Ok(cwd.to_path_buf()),
+        Some(super::proc_fd::SelfProcLink::Root) => Ok(PathBuf::from("/")),
+        Some(super::proc_fd::SelfProcLink::Exe) => Ok(thread
+            .env
+            .mm
+            .lock()
+            .exe_guest_path
+            .clone()
+            .unwrap_or_else(|| raw.to_path_buf())),
+        None => Ok(raw.to_path_buf()),
+    }
+}
+
 pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     if !has_cap_sys_admin(thread) {
         return super::suppress(thread, syscall, Err(Errno::EPERM));
@@ -293,14 +337,19 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
     let data = data_opt.as_deref().unwrap_or(b"");
 
     let cwd = thread.env.cwd();
-    let target_path = Path::new(OsStr::from_bytes(&target_bytes));
-    let target_res = match thread
-        .vfs_view()
-        .resolve(target_path, Intent::Read, Links::Follow, &cwd)
-    {
-        Ok(res) => res,
-        Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
+    let target_raw = Path::new(OsStr::from_bytes(&target_bytes));
+    let target_expanded = match expand_self_proc_link_path(thread, target_raw, &cwd) {
+        Ok(p) => p,
+        Err(e) => return super::suppress(thread, syscall, Err(e)),
     };
+    let target_res =
+        match thread
+            .vfs_view()
+            .resolve(&target_expanded, Intent::Read, Links::Follow, &cwd)
+        {
+            Ok(res) => res,
+            Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
+        };
     let target_guest = target_res.guest_path.clone();
     let target_is_dir = match resolved_exists_and_is_dir(&target_res) {
         Ok(is_dir) => is_dir,
@@ -349,11 +398,15 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         let Some(source_bytes) = source_opt.filter(|b| !b.is_empty()) else {
             return super::suppress(thread, syscall, Err(Errno::ENOENT));
         };
-        let source_path = Path::new(OsStr::from_bytes(&source_bytes));
+        let source_raw = Path::new(OsStr::from_bytes(&source_bytes));
+        let source_expanded = match expand_self_proc_link_path(thread, source_raw, &cwd) {
+            Ok(p) => p,
+            Err(e) => return super::suppress(thread, syscall, Err(e)),
+        };
         let source_res =
             match thread
                 .vfs_view()
-                .resolve(source_path, Intent::Read, Links::Follow, &cwd)
+                .resolve(&source_expanded, Intent::Read, Links::Follow, &cwd)
             {
                 Ok(res) => res,
                 Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
@@ -418,11 +471,15 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         let Some(source_bytes) = source_opt.filter(|b| !b.is_empty()) else {
             return super::suppress(thread, syscall, Err(Errno::ENOENT));
         };
-        let source_path = Path::new(OsStr::from_bytes(&source_bytes));
+        let source_raw = Path::new(OsStr::from_bytes(&source_bytes));
+        let source_expanded = match expand_self_proc_link_path(thread, source_raw, &cwd) {
+            Ok(p) => p,
+            Err(e) => return super::suppress(thread, syscall, Err(e)),
+        };
         let source_res =
             match thread
                 .vfs_view()
-                .resolve(source_path, Intent::Read, Links::Follow, &cwd)
+                .resolve(&source_expanded, Intent::Read, Links::Follow, &cwd)
             {
                 Ok(res) => res,
                 Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
@@ -499,7 +556,38 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             debug!(target = ?target_guest, "Mounted virtual proc");
             super::suppress(thread, syscall, Ok(0))
         }
+        b"cgroup2" => {
+            let ro = (flags & MS_RDONLY) != 0;
+            let fs = match VFS::make_cgroup2_mount(target_guest.clone(), ro, &host_cwd) {
+                Ok(fs) => fs,
+                Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
+            };
+            {
+                let mut vfs = thread.vfs.lock();
+                vfs.push_prepared_mount(fs);
+                if let Some(pid_map) = &thread.env.pid_map
+                    && let Some((_, host_root, _)) = vfs.cgroup2_info_for(&target_guest)
+                {
+                    pid_map
+                        .lock()
+                        .sync_cgroup_dir_files(&host_root, Path::new("/"));
+                }
+            }
+            debug!(target = ?target_guest, ro, "Mounted virtual cgroup2");
+            super::suppress(thread, syscall, Ok(0))
+        }
         b"sysfs" | b"devtmpfs" | b"devpts" => {
+            // In `--init` mode, Mirage already seeds a minimal `/dev` scratch
+            // mount (plus `/dev/console` and `/dev/tty1`). Do not overwrite it
+            // with raw host `/dev` when `systemd` calls `mount(devtmpfs, /dev)`.
+            if fstype_bytes.as_slice() == b"devtmpfs"
+                && thread.env.pid_map.is_some()
+                && target_guest == Path::new("/dev")
+                && thread.vfs.lock().is_path_mount_point(&target_guest)
+            {
+                debug!("Preserving minimal /dev mount in --init mode on devtmpfs mount");
+                return super::suppress(thread, syscall, Ok(0));
+            }
             let opts = match parse_tmpfs_options(data) {
                 Ok(o) => o,
                 Err(e) => return super::suppress(thread, syscall, Err(e)),
@@ -538,11 +626,15 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             // Linux lowerdir=a:b gives `a` higher precedence than `b`; Mirage
             // stores layers bottom-to-top, so push in reverse order.
             for raw_lo in opts.lowerdirs.iter().rev() {
-                let lo_path = Path::new(OsStr::from_bytes(raw_lo));
+                let lo_raw = Path::new(OsStr::from_bytes(raw_lo));
+                let lo_expanded = match expand_self_proc_link_path(thread, lo_raw, &cwd) {
+                    Ok(p) => p,
+                    Err(e) => return super::suppress(thread, syscall, Err(e)),
+                };
                 let res =
                     match thread
                         .vfs_view()
-                        .resolve(lo_path, Intent::Read, Links::Follow, &cwd)
+                        .resolve(&lo_expanded, Intent::Read, Links::Follow, &cwd)
                     {
                         Ok(r) => r,
                         Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
@@ -562,24 +654,34 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 });
             }
             if let (Some(raw_up), Some(raw_wk)) = (&opts.upperdir, &opts.workdir) {
-                let up_path = Path::new(OsStr::from_bytes(raw_up));
-                let wk_path = Path::new(OsStr::from_bytes(raw_wk));
-                let up_res =
-                    match thread
-                        .vfs_view()
-                        .resolve(up_path, Intent::Write, Links::Follow, &cwd)
-                    {
-                        Ok(r) => r,
-                        Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
-                    };
-                let wk_res =
-                    match thread
-                        .vfs_view()
-                        .resolve(wk_path, Intent::Write, Links::Follow, &cwd)
-                    {
-                        Ok(r) => r,
-                        Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
-                    };
+                let up_raw = Path::new(OsStr::from_bytes(raw_up));
+                let wk_raw = Path::new(OsStr::from_bytes(raw_wk));
+                let up_expanded = match expand_self_proc_link_path(thread, up_raw, &cwd) {
+                    Ok(p) => p,
+                    Err(e) => return super::suppress(thread, syscall, Err(e)),
+                };
+                let wk_expanded = match expand_self_proc_link_path(thread, wk_raw, &cwd) {
+                    Ok(p) => p,
+                    Err(e) => return super::suppress(thread, syscall, Err(e)),
+                };
+                let up_res = match thread.vfs_view().resolve(
+                    &up_expanded,
+                    Intent::Write,
+                    Links::Follow,
+                    &cwd,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
+                };
+                let wk_res = match thread.vfs_view().resolve(
+                    &wk_expanded,
+                    Intent::Write,
+                    Links::Follow,
+                    &cwd,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),
+                };
                 if up_res.is_virtual() || wk_res.is_virtual() {
                     return super::suppress(thread, syscall, Err(Errno::EINVAL));
                 }
@@ -708,12 +810,20 @@ pub fn umount2_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
     }
 
     let cwd = thread.env.cwd();
-    let target_path = Path::new(OsStr::from_bytes(&target_bytes));
+    let target_raw = Path::new(OsStr::from_bytes(&target_bytes));
     let nofollow = (flags & UMOUNT_NOFOLLOW) != 0;
+    let target_expanded = if nofollow {
+        target_raw.to_path_buf()
+    } else {
+        match expand_self_proc_link_path(thread, target_raw, &cwd) {
+            Ok(p) => p,
+            Err(e) => return super::suppress(thread, syscall, Err(e)),
+        }
+    };
     let links = if nofollow { Links::Stop } else { Links::Follow };
     let target_res = match thread
         .vfs_view()
-        .resolve(target_path, Intent::Read, links, &cwd)
+        .resolve(&target_expanded, Intent::Read, links, &cwd)
     {
         Ok(res) => res,
         Err(e) => return super::suppress(thread, syscall, Err(e.into_nix())),

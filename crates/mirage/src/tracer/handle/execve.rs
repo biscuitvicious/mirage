@@ -742,6 +742,7 @@ pub fn exec_event_stop(
             .lock()
             .on_exec(thread.tgid, exec_comm.as_deref(), exec_cmdline);
     }
+    super::identity::apply_exec_capabilities(thread);
 
     // Prune all FDs closed by execve (`O_CLOEXEC` / `FD_CLOEXEC`, reconciled
     // with `/proc/<pid>/fd`) so closed synthetic or real FDs can never shadow
@@ -757,6 +758,8 @@ pub fn exec_event_stop(
             let mut pm = pid_map.lock();
             for fd in pruned_fds {
                 pm.close_pending_comm_fd(thread.tgid, fd);
+                pm.close_pending_loginuid_fd(thread.tgid, fd);
+                pm.close_pending_cgroup_fd(thread.tgid, fd);
             }
         }
     }

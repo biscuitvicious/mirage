@@ -342,6 +342,13 @@ pub enum Mount {
         /// Guest mount point.
         mount_point: PathBuf,
     },
+    /// Purely virtual unified `cgroup2` hierarchy backed by an ephemeral host
+    /// directory seeded with `cgroup.*` control files (CLI syntax:
+    /// `/sys/fs/cgroup:cgroup2`).
+    Cgroup2 {
+        /// Guest mount point.
+        mount_point: PathBuf,
+    },
 }
 
 impl Mount {
@@ -355,7 +362,8 @@ impl Mount {
             | Self::Empty { mount_point }
             | Self::Absent { mount_point }
             | Self::Scratch { mount_point }
-            | Self::Proc { mount_point } => mount_point,
+            | Self::Proc { mount_point }
+            | Self::Cgroup2 { mount_point } => mount_point,
         }
     }
 
@@ -417,6 +425,7 @@ impl Mount {
             Mount::Absent { .. } => Mount::Absent { mount_point: new },
             Mount::Scratch { .. } => Mount::Scratch { mount_point: new },
             Mount::Proc { .. } => Mount::Proc { mount_point: new },
+            Mount::Cgroup2 { .. } => Mount::Cgroup2 { mount_point: new },
         }
     }
 }
@@ -618,6 +627,7 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
                 b"absent" => Ok(Mount::Absent { mount_point: first }),
                 b"scratch" => Ok(Mount::Scratch { mount_point: first }),
                 b"proc" => Ok(Mount::Proc { mount_point: first }),
+                b"cgroup2" => Ok(Mount::Cgroup2 { mount_point: first }),
                 other => {
                     // Bind without explicit mode (None)
                     Ok(Mount::Bind {
@@ -638,6 +648,11 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
             if parts[1] == b"proc" {
                 return Err(ParseMountError(
                     "proc mounts are virtual and do not accept a mode suffix (use './proc' to bind a relative directory named 'proc')".into(),
+                ));
+            }
+            if parts[1] == b"cgroup2" {
+                return Err(ParseMountError(
+                    "cgroup2 mounts do not accept a mode suffix (use './cgroup2' to bind a relative directory named 'cgroup2')".into(),
                 ));
             }
             let second = decoded_path(parts[1]);
@@ -828,6 +843,11 @@ impl Mount {
             Mount::Proc { mount_point } => {
                 let mut s = percent_encode_os(mount_point.as_os_str());
                 s.push(":proc");
+                s
+            }
+            Mount::Cgroup2 { mount_point } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":cgroup2");
                 s
             }
         }
@@ -1059,7 +1079,7 @@ impl Mount {
                 .iter()
                 .any(|l| matches!(l, OverlayLayer::Upper { .. })),
             Mount::Empty { .. } | Mount::Absent { .. } | Mount::Proc { .. } => false,
-            Mount::Scratch { .. } => true,
+            Mount::Scratch { .. } | Mount::Cgroup2 { .. } => true,
         }
     }
 
@@ -1099,7 +1119,8 @@ impl Mount {
             Mount::Empty { .. }
             | Mount::Absent { .. }
             | Mount::Scratch { .. }
-            | Mount::Proc { .. } => None,
+            | Mount::Proc { .. }
+            | Mount::Cgroup2 { .. } => None,
         }
     }
 }
@@ -1146,7 +1167,8 @@ impl VFS {
                     Mount::Empty { .. }
                     | Mount::Absent { .. }
                     | Mount::Scratch { .. }
-                    | Mount::Proc { .. },
+                    | Mount::Proc { .. }
+                    | Mount::Cgroup2 { .. },
                 )
                 | None => Vec::new(),
             };
@@ -1290,7 +1312,9 @@ impl VFS {
             {
                 return super::PROC_SUPER_MAGIC;
             }
-            if fs.fstype_override() == Some("cgroup2") {
+            if matches!(fs.origin(), Some(Mount::Cgroup2 { .. }))
+                || fs.fstype_override() == Some("cgroup2")
+            {
                 return super::CGROUP2_SUPER_MAGIC;
             }
         }
@@ -1464,6 +1488,75 @@ impl VFS {
             fs.set_pid_map(pm);
         }
         Box::new(fs)
+    }
+
+    /// Constructs and prepares a dynamic pure virtual `Cgroup2Filesystem`.
+    pub(in crate::tracer) fn make_cgroup2_mount(
+        mount_point: PathBuf,
+        read_only: bool,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let mut fs = super::filesystem::Cgroup2Filesystem::new(mount_point);
+        fs.prepare(host_cwd, false)?;
+        if read_only {
+            fs.set_mode(AccessMode::ReadOnly)?;
+        }
+        Ok(Box::new(fs))
+    }
+
+    /// Returns the canonical 1-based `mount_id` assigned to `guest_path`'s
+    /// active covering mount, matching `/proc/self/mountinfo` (`mount_id` and
+    /// `0:{mount_id}`). Returns `None` when `guest_path` is not covered by any
+    /// active visible mount (leaving host `st_dev` / `stx_mnt_id` untouched).
+    pub fn mount_id_for(&self, guest_path: &Path, cwd: &Path) -> Option<u32> {
+        let abs = if guest_path.is_absolute() {
+            super::normalize_path(guest_path)
+        } else {
+            super::normalize_path(cwd.join(guest_path))
+        };
+        let covering = self.find_mount(&abs)?;
+        if !covering.is_present() {
+            return None;
+        }
+        let target_ptr = covering as *const dyn Filesystem as *const ();
+        let visible: Vec<&dyn Filesystem> = self
+            .mount_stack
+            .active_filesystems()
+            .filter(|fs| {
+                fs.is_present()
+                    && fs.origin().is_some()
+                    && !matches!(fs.origin(), Some(Mount::Absent { .. }))
+            })
+            .map(|fs| fs.as_ref())
+            .collect();
+        let has_root = visible.iter().any(|fs| fs.mount_point() == Path::new("/"));
+        let offset: u32 = if has_root { 1 } else { 2 };
+        visible.iter().enumerate().find_map(|(idx, fs)| {
+            let ptr = *fs as *const dyn Filesystem as *const ();
+            (ptr == target_ptr).then_some(idx as u32 + offset)
+        })
+    }
+
+    /// Returns `true` if any active present `Mount::Cgroup2` mount exists.
+    pub fn has_cgroup2_mount(&self) -> bool {
+        self.mount_stack
+            .active_filesystems()
+            .any(|fs| fs.is_present() && matches!(fs.origin(), Some(Mount::Cgroup2 { .. })))
+    }
+
+    /// If `guest_path` lies inside an active `Cgroup2Filesystem`, returns
+    /// `(mount_point, host_root, relative_subpath)`.
+    pub fn cgroup2_info_for(&self, guest_path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        let fs = self.find_mount(guest_path)?;
+        let cg = fs
+            .as_any()
+            .downcast_ref::<super::filesystem::Cgroup2Filesystem>()?;
+        let rel = guest_path.strip_prefix(cg.mount_point()).ok()?;
+        Some((
+            cg.mount_point().to_path_buf(),
+            cg.host_target().to_path_buf(),
+            rel.to_path_buf(),
+        ))
     }
 
     /// Constructs and prepares a dynamic `sysfs` or `devtmpfs` mount backed by

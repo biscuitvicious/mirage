@@ -13,7 +13,10 @@ pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         thread.env.files.lock().close_fd(fd);
         thread.env.uts.lock().close_pending_fd(thread.tgid, fd);
         if let Some(pid_map) = &thread.env.pid_map {
-            pid_map.lock().close_pending_comm_fd(thread.tgid, fd);
+            let mut pm = pid_map.lock();
+            pm.close_pending_comm_fd(thread.tgid, fd);
+            pm.close_pending_loginuid_fd(thread.tgid, fd);
+            pm.close_pending_cgroup_fd(thread.tgid, fd);
         }
     }
 }
@@ -95,9 +98,10 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
                 .lock()
                 .close_pending_range(thread.tgid, first, last);
             if let Some(pid_map) = &thread.env.pid_map {
-                pid_map
-                    .lock()
-                    .close_pending_comm_range(thread.tgid, first, last);
+                let mut pm = pid_map.lock();
+                pm.close_pending_comm_range(thread.tgid, first, last);
+                pm.close_pending_loginuid_range(thread.tgid, first, last);
+                pm.close_pending_cgroup_range(thread.tgid, first, last);
             }
         }
     }

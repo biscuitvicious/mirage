@@ -18,12 +18,16 @@ use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter
 
 #[cfg(not(target_os = "android"))]
 use libc::{
-    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
-    SECCOMP_RET_TRACE,
+    BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ALLOW,
+    SECCOMP_RET_ERRNO, SECCOMP_RET_TRACE,
 };
 
 #[cfg(target_os = "android")]
 const BPF_ABS: u32 = 0x20;
+#[cfg(target_os = "android")]
+const BPF_ALU: u32 = 0x04;
+#[cfg(target_os = "android")]
+const BPF_AND: u32 = 0x50;
 #[cfg(target_os = "android")]
 const BPF_JEQ: u32 = 0x10;
 #[cfg(any(target_arch = "x86_64", test))]
@@ -70,17 +74,30 @@ const OFF_ARG1_HI: u32 = 28;
 const OFF_ARG2_LO: u32 = 32;
 const OFF_ARG2_HI: u32 = 36;
 
-// TTY foreground process group ioctl request codes (Linux UAPI, identical on x86_64/aarch64).
+// TTY foreground process group and pidfd ioctl request codes (Linux UAPI, identical on x86_64/aarch64).
 const TIOCGPGRP: u32 = 0x540F;
 const TIOCSPGRP: u32 = 0x5410;
+const PIDFD_GET_INFO_MASK: u32 = 0xC000_FFFF;
+const PIDFD_GET_INFO_BASE: u32 = 0xC000_FF0B;
 
 // Socket peer-credential option codes (Linux UAPI, identical on x86_64/aarch64).
 const SOL_SOCKET_U32: u32 = 1;
 const SO_PEERCRED_U32: u32 = 17;
 
-// prctl(2) thread-name option codes (Linux UAPI, identical on x86_64/aarch64).
+// prctl(2) option codes (Linux UAPI, identical on x86_64/aarch64).
+const PR_GET_KEEPCAPS_U32: u32 = 7;
+const PR_SET_KEEPCAPS_U32: u32 = 8;
 const PR_SET_NAME_U32: u32 = 15;
 const PR_GET_NAME_U32: u32 = 16;
+const PR_CAPBSET_READ_U32: u32 = 23;
+const PR_CAPBSET_DROP_U32: u32 = 24;
+const PR_GET_SECUREBITS_U32: u32 = 27;
+const PR_SET_SECUREBITS_U32: u32 = 28;
+const PR_CAP_AMBIENT_U32: u32 = 47;
+
+const fn alu_and(val: u32) -> sock_filter {
+    insn(BPF_ALU | BPF_AND | BPF_K, 0, 0, val)
+}
 
 const fn insn(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
     sock_filter {
@@ -507,15 +524,20 @@ pub fn bpf_program(init_mode: bool) -> Vec<sock_filter> {
             prog.push(ret_val(SECCOMP_RET_TRACE));
         }
 
-        // Only trap ioctl(fd, TIOCGPGRP | TIOCSPGRP, ...) in Init mode so
-        // unrelated terminal/device ioctls incur zero ptrace overhead.
+        // Only trap ioctl(fd, TIOCGPGRP | TIOCSPGRP | PIDFD_GET_INFO, ...) in
+        // Init mode so unrelated terminal/device ioctls incur zero ptrace overhead.
+        // PIDFD_GET_INFO also accepts musl's sign-extended upper word (0xFFFF_FFFF).
         // Accumulator still holds OFF_NR.
-        prog.push(jeq(Sysnr::ioctl.id() as u32, 0, 7));
+        prog.push(jeq(Sysnr::ioctl.id() as u32, 0, 11));
         prog.push(ld_abs(OFF_ARG1_HI));
-        prog.push(jeq(0, 0, 4));
+        prog.push(jeq(0, 1, 0));
+        prog.push(jeq(0xFFFF_FFFF, 3, 7));
         prog.push(ld_abs(OFF_ARG1_LO));
-        prog.push(jeq(TIOCGPGRP, 1, 0));
-        prog.push(jeq(TIOCSPGRP, 0, 1));
+        prog.push(jeq(TIOCGPGRP, 4, 0));
+        prog.push(jeq(TIOCSPGRP, 3, 0));
+        prog.push(ld_abs(OFF_ARG1_LO));
+        prog.push(alu_and(PIDFD_GET_INFO_MASK));
+        prog.push(jeq(PIDFD_GET_INFO_BASE, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
         prog.push(ret_val(SECCOMP_RET_ALLOW));
 
@@ -532,17 +554,44 @@ pub fn bpf_program(init_mode: bool) -> Vec<sock_filter> {
         prog.push(jeq(SO_PEERCRED_U32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
         prog.push(ret_val(SECCOMP_RET_ALLOW));
-
-        // Only trap prctl(PR_SET_NAME | PR_GET_NAME, ...) in Init mode.
-        // Accumulator still holds OFF_NR when skipped above.
-        prog.push(jeq(Sysnr::prctl.id() as u32, 0, 6));
-        prog.push(ld_abs(OFF_ARG0_HI));
-        prog.push(jeq(0, 0, 4));
-        prog.push(ld_abs(OFF_ARG0_LO));
-        prog.push(jeq(PR_SET_NAME_U32, 1, 0));
-        prog.push(jeq(PR_GET_NAME_U32, 0, 1));
-        prog.push(ret_val(SECCOMP_RET_TRACE));
     }
+
+    // Trap capability prctl options in both modes, plus PR_{GET,SET}_NAME in
+    // Init mode. Accumulator still holds OFF_NR when earlier blocks miss.
+    let prctl_opts: &[u32] = if init_mode {
+        &[
+            PR_GET_KEEPCAPS_U32,
+            PR_SET_KEEPCAPS_U32,
+            PR_SET_NAME_U32,
+            PR_GET_NAME_U32,
+            PR_CAPBSET_READ_U32,
+            PR_CAPBSET_DROP_U32,
+            PR_GET_SECUREBITS_U32,
+            PR_SET_SECUREBITS_U32,
+            PR_CAP_AMBIENT_U32,
+        ]
+    } else {
+        &[
+            PR_GET_KEEPCAPS_U32,
+            PR_SET_KEEPCAPS_U32,
+            PR_CAPBSET_READ_U32,
+            PR_CAPBSET_DROP_U32,
+            PR_GET_SECUREBITS_U32,
+            PR_SET_SECUREBITS_U32,
+            PR_CAP_AMBIENT_U32,
+        ]
+    };
+    let n_opts = prctl_opts.len();
+    prog.push(jeq(Sysnr::prctl.id() as u32, 0, (4 + n_opts) as u8));
+    prog.push(ld_abs(OFF_ARG0_HI));
+    prog.push(jeq(0, 0, (2 + n_opts) as u8));
+    prog.push(ld_abs(OFF_ARG0_LO));
+    for (i, &opt) in prctl_opts.iter().enumerate() {
+        let jt = (n_opts - 1 - i) as u8;
+        let jf = if i + 1 == n_opts { 1 } else { 0 };
+        prog.push(jeq(opt, jt, jf));
+    }
+    prog.push(ret_val(SECCOMP_RET_TRACE));
 
     prog.push(ret_val(SECCOMP_RET_ALLOW));
     prog
@@ -747,6 +796,12 @@ mod tests {
                 } else {
                     pc += 1 + inst.jf as usize;
                 }
+                continue;
+            }
+
+            if code == (BPF_ALU | BPF_AND | BPF_K) {
+                acc &= inst.k;
+                pc += 1;
                 continue;
             }
 
@@ -1117,6 +1172,45 @@ mod tests {
     }
 
     #[test]
+    fn test_init_mode_bpf_program_filters_ioctl_pidfd_get_info() {
+        use crate::registry::generated::Sysnr::ioctl;
+        const PIDFD_GET_INFO_VER0: u64 = 0xC040_FF0B;
+        const PIDFD_GET_INFO_EXT: u64 = 0xC058_FF0B;
+        const PIDFD_OTHER_IOCTL: u64 = 0xC040_FF01;
+
+        for cmd in [PIDFD_GET_INFO_VER0, PIDFD_GET_INFO_EXT] {
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, 0, false),
+                SECCOMP_RET_ALLOW,
+                "VFS mode must not trace PIDFD_GET_INFO({cmd:#x})"
+            );
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, 0, true),
+                SECCOMP_RET_TRACE,
+                "Init mode must trace PIDFD_GET_INFO({cmd:#x})"
+            );
+            let spoof = (1u64 << 32) | cmd;
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, spoof, 0, true),
+                SECCOMP_RET_ALLOW,
+                "Init mode must not trace spoofed PIDFD_GET_INFO({spoof:#x})"
+            );
+            // musl sign-extends 32-bit int ioctl requests with bit 31 set.
+            let sign_ext = (0xFFFF_FFFFu64 << 32) | cmd;
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, sign_ext, 0, true),
+                SECCOMP_RET_TRACE,
+                "Init mode must trace sign-extended PIDFD_GET_INFO({sign_ext:#x})"
+            );
+        }
+
+        assert_eq!(
+            simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, PIDFD_OTHER_IOCTL, 0, true),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[test]
     fn test_init_mode_bpf_program_filters_getsockopt_peercred_only() {
         use crate::registry::generated::Sysnr::getsockopt;
         let sol = SOL_SOCKET_U32 as u64;
@@ -1146,9 +1240,27 @@ mod tests {
     }
 
     #[test]
-    fn test_init_mode_bpf_program_filters_prctl_name_only() {
+    fn test_bpf_program_filters_prctl_caps_both_modes_and_name_init_only() {
         use crate::registry::generated::Sysnr::prctl;
+        const PR_GET_DUMPABLE: u64 = 3;
         const PR_SET_NO_NEW_PRIVS: u64 = 38;
+        const CAP_PRCTL_OPTS: [u64; 7] = [7, 8, 23, 24, 27, 28, 47];
+
+        for opt in CAP_PRCTL_OPTS {
+            for init in [false, true] {
+                assert_eq!(
+                    simulate_with_all_args(AUDIT_ARCH, prctl.id() as u32, opt, 0, 0, init),
+                    SECCOMP_RET_TRACE,
+                    "prctl({opt}) must be traced in init={init}"
+                );
+                let spoof = (1u64 << 32) | opt;
+                assert_eq!(
+                    simulate_with_all_args(AUDIT_ARCH, prctl.id() as u32, spoof, 0, 0, init),
+                    SECCOMP_RET_ALLOW,
+                    "spoofed prctl({spoof:#x}) must remain untraced in init={init}"
+                );
+            }
+        }
 
         for opt in [PR_SET_NAME_U32 as u64, PR_GET_NAME_U32 as u64] {
             assert_eq!(
@@ -1165,16 +1277,15 @@ mod tests {
                 SECCOMP_RET_ALLOW
             );
         }
-        assert_eq!(
-            simulate_with_all_args(
-                AUDIT_ARCH,
-                prctl.id() as u32,
-                PR_SET_NO_NEW_PRIVS,
-                0,
-                0,
-                true
-            ),
-            SECCOMP_RET_ALLOW
-        );
+
+        for opt in [PR_GET_DUMPABLE, PR_SET_NO_NEW_PRIVS] {
+            for init in [false, true] {
+                assert_eq!(
+                    simulate_with_all_args(AUDIT_ARCH, prctl.id() as u32, opt, 0, 0, init),
+                    SECCOMP_RET_ALLOW,
+                    "unrelated prctl({opt}) must remain untraced in init={init}"
+                );
+            }
+        }
     }
 }

@@ -631,7 +631,8 @@ impl MountExt for Mount {
             Mount::Empty { .. }
             | Mount::Absent { .. }
             | Mount::Scratch { .. }
-            | Mount::Proc { .. } => PathBuf::new(),
+            | Mount::Proc { .. }
+            | Mount::Cgroup2 { .. } => PathBuf::new(),
         }
     }
 

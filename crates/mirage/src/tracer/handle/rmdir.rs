@@ -117,6 +117,35 @@ pub fn handle_rmdir(
         return Ok(ControlFlow::Break(()));
     }
 
+    if let Some((_mp, _host_root, rel)) = thread.vfs_view().cgroup2_info_for(&resolved.guest_path)
+        && let Some(hp) = resolved.host_path()
+        && let Ok(meta) = std::fs::symlink_metadata(hp)
+        && meta.is_dir()
+    {
+        // Linux checks for child subdirectories (ENOTEMPTY) before checking
+        // whether processes still inhabit the cgroup (EBUSY).
+        let control_files = match crate::tracer::vfs::collect_cgroup_control_files_for_rmdir(hp) {
+            Ok(files) => files,
+            Err(e) => {
+                super::suppress(thread, syscall, Err(e.into_nix()))?;
+                return Ok(ControlFlow::Break(()));
+            }
+        };
+        if let Some(pid_map) = &thread.env.pid_map {
+            let mut pm = pid_map.lock();
+            pm.flush_pending_cgroup_writes();
+            let cg_rel = crate::tracer::vfs::canonical_cgroup_rel_path(&rel);
+            if pm.is_cgroup_populated(&cg_rel) {
+                super::suppress(thread, syscall, Err(Errno::EBUSY))?;
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        if let Err(e) = crate::tracer::vfs::remove_cgroup_control_files(&control_files) {
+            super::suppress(thread, syscall, Err(e.into_nix()))?;
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+
     if !thread.vfs_view().needs_virtual_rmdir(&resolved) {
         return Ok(ControlFlow::Continue(()));
     }

@@ -1202,6 +1202,7 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             Path::new("/"),
             Path::new("/proc"),
             Path::new("/sys"),
+            Path::new("/sys/fs/cgroup"),
             Path::new("/dev"),
             Path::new("/dev/null"),
             Path::new("/dev/zero"),
@@ -1228,12 +1229,18 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
     );
     assert_eq!(
         mounts[3],
+        Mount::Cgroup2 {
+            mount_point: PathBuf::from("/sys/fs/cgroup"),
+        }
+    );
+    assert_eq!(
+        mounts[4],
         Mount::Scratch {
             mount_point: PathBuf::from("/dev"),
         }
     );
     assert_eq!(
-        mounts[4],
+        mounts[5],
         Mount::Bind {
             mount_point: PathBuf::from("/dev/null"),
             host: fake_dev.join("null"),
@@ -1241,13 +1248,13 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         }
     );
     assert_eq!(
-        mounts[7],
+        mounts[8],
         Mount::Scratch {
             mount_point: PathBuf::from("/dev/shm"),
         }
     );
     assert_eq!(
-        mounts[8],
+        mounts[9],
         Mount::Scratch {
             mount_point: PathBuf::from("/tmp"),
         }
