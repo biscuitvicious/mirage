@@ -14,7 +14,7 @@
 | `done/VFS_DIET_PLAN.md` | Break `vfs/mod.rs` into submodules | **Complete** | All 5 steps done. `mod.rs` is now ~150 lines. |
 | `done/COLOCATE_SYSCALL_HANDLERS.md` | Break handlers out of `thread.rs` into `handle/` | **Complete** | All 18 steps implemented. `handle/` module tree exists with all planned submodules. Dispatcher uses explicit `match` instead of speculative `try_*` chain. |
 | `done/GUEST_MOUNT_VIRTUALIZATION.md` | Dynamic runtime mount operations | **Complete** | Migrated to `done/`. `CAP_SYS_ADMIN`-gated `mount(2)`/`umount2(2)` virtualization, `ENOSYS` fd-mount fallback, cross-process `EBUSY`/`MNT_DETACH`, and `--init` sealed vs. non-`--init` Phase 4 passthrough landed. |
-| `BOOTABLE_LINUX_ROOTFS.md` | Boot any Linux rootfs as PID 1 (Alpine/OpenRC first, then Ubuntu/Fedora/Arch/`systemd`) | **Open** | Steps 1–8: `--console` PTY + `devpts`, `reboot(2)` + PID 1 signal immunity, `statfs` `f_type` + minimal `/dev`, Alpine & `systemd` boot probes, and `cgroup2`/`chroot`/`SCM_CREDENTIALS`. |
+| `done/BOOTABLE_LINUX_ROOTFS.md` | Boot any Linux rootfs as PID 1 (Alpine, Ubuntu, Fedora, Arch, Void) | **Complete** | Migrated to `done/`. All 8 steps landed: `--console` PTY + `devpts`, `reboot(2)` + PID 1 signal immunity, `statfs` `f_type` + minimal `/dev`, `Mount::Cgroup2`, extended capabilities, `SCM_CREDENTIALS`, `/proc/*/loginuid`, and verified 5/5 distro boots (Alpine default CI; Ubuntu/Fedora/Arch/Void `#[ignore]`). |
 | `done/VFS_OVERLAY_REDESIGN.md` | VFS MountStack and reverse-lookup redesign | **Complete** | Migrated to `done/`. MountStack (`push_last`/`remove_last` + ancestor set) shipped in `vfs/mount.rs`. |
 | `done/VFS_OPTIMIZATIONS_TODO_2.md` | VFS perf phase 2 | **Complete** | Migrated to `done/`. All optimizations 4–10 landed (including `Gauntlet::with_workdir` and `vfs::resolve_guest_workdir`). |
 | `SYSCALL_KNOWLEDGE_REFACTOR.md` | TracedSyscall refactor | **Deferred / Superseded** | Auto-resolve DSL refactor addressed most goals. Enum-based dispatch remains a future idea. |
@@ -58,23 +58,23 @@
 | `getuid` / `geteuid` / `getgid` / `getegid` | **Done** | Configurable via `--uid`/`--gid`. Defaults to host UID/GID (transparent). |
 | `getresuid` / `getresgid` | **Done** | Return virtualized IDs (ruid, euid, suid). Suppressed at entry stop, writes directly to tracee memory. |
 | `getgroups` / `setgroups` | **Done** | Return / update virtualized groups list. Mutable via setgroups, stored on ProcessEnvironment. |
-| `setuid` / `setgid` | **Mocked** | SECCOMP_RET_ERRNO(0). Will be made mutable in Phase 2. |
-| `uname` | **Done** | `nodename` → "localhost" already implemented. |
+| `setuid` / `setgid` | **Done** | Mutable virtual identity and capabilities (`bounding`/`ambient`/`securebits` + `prctl`/`execve`/`capget`/`capset`). |
+| `uname` | **Done** | `nodename` → virtual hostname (default `localhost`). |
 
-### Process / PID Namespace (High Priority — DEFERRED)
-
-| Syscall | Status | Notes |
-|---------|--------|-------|
-| `getpid` | **DEFERRED** | Unchanged on host. PID virtualization deferred. |
-| `getppid` / `gettid` | **DEFERRED** | PID virtualization deferred. |
-| `wait4` / `waitid` | **DEFERRED** | PID virtualization deferred. |
-
-### Signals (High Priority — DEFERRED)
+### Process / PID Namespace (`--init` Mode — Complete)
 
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `kill` | **DEFERRED** | Signal virtualization deferred. |
-| `tkill` / `tgkill` | **DEFERRED** | Signal virtualization deferred. |
+| `getpid` | **Done** | Virtualized via `PidMap` in `--init` mode (root guest is PID 1). |
+| `getppid` / `gettid` | **Done** | Virtualized via `PidMap` in `--init` mode. |
+| `wait4` / `waitid` | **Done** | Virtualized via `PidMap` in `--init` mode with PID 1 orphan reparenting. |
+
+### Signals (`--init` Mode — Complete)
+
+| Syscall | Status | Notes |
+|---------|--------|-------|
+| `kill` | **Done** | Virtualized via `PidMap` with `siginfo_t.si_pid` translation and PID 1 immunity. |
+| `tkill` / `tgkill` | **Done** | Virtualized via `PidMap` in `--init` mode. |
 
 ### VFS / Filesystem (Medium Priority — Partially Started)
 
@@ -124,3 +124,4 @@
 - **Pure virtual filesystems & `Mount::Empty`** — `HostBacking` (`Host` | `Virtual`), `try_into_host_path`, `Filesystem` virtual emulation hooks, `/dev/null` kernel FD backing for virtual dirs, `-m /path:empty`, and zero-disk `EmptyFilesystem` (`EMPTY_MOUNT_DIR` deleted)
 - **Node hiding & path masking** — VFS-internal encapsulation (`same_mount`, `is_lower_overlay_backing`, `needs_virtual_rmdir`), `Filesystem::is_present`/`allows_root_unlink` hooks, `Mount::Absent` (`-m /path:absent` incl. `/:absent` root detachment), disk-backed `Mount::Shadow` (`:shadow`, `:rw,shadow`, `:ro,shadow`), and `OverlayLayer::Absent` (`:absent` overlay layers)
 - **Inherit host env by default (`-i` / `--clear-env`)** — flipped `BootstrapOptions.clear_env` / `Mirage::clear_env` to default `false` (replacing `keep_env`/`--keep-env`); `--clear-env` seeds only default `PATH` and virtual `HOSTNAME` (no `HOME`/`TERM`), and Gauntlet Alpine rootfs builders default to `clear_env = true`
+- **Bootable Linux Rootfs (PID 1)** — `--console` virtual PTY bridge + `devpts`, `reboot(2)` clean shutdown + PID 1 signal immunity, `statfs`/`fstatfs` `f_type` synthesis + minimal `/dev`, virtual `cgroup2` (`Mount::Cgroup2` at `/sys/fs/cgroup`), extended capabilities (`prctl`/`execve`/`capget`/`capset`), `ioctl(PIDFD_GET_INFO)`, `SCM_CREDENTIALS` rewriting (`sd_notify`), and virtual `/proc/*/loginuid` (`pam_loginuid.so`), verified across Alpine (BusyBox `init`), Ubuntu Noble (`systemd 255`), Fedora 43 (`systemd 258`), Arch Linux (`systemd 263`), and Void Linux (`runit`)

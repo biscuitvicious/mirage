@@ -8,8 +8,8 @@
 - [x] **Step 4 (Experiment)** — [Boot Real Alpine Linux (OpenRC + BusyBox `/sbin/init`) into Root Login Shell](#step-4-experiment--boot-real-alpine-linux-openrc--busybox-sbininit-into-root-login-shell)
 - [x] **Step 5 (Action)** — [Alpine/OpenRC Boot Hardening & Automated PTY Boot E2E Suite](#step-5-action--alpineopenrc-boot-hardening--automated-pty-boot-e2e-suite)
 - [x] **Step 6 (Experiment)** — [Empirical `systemd` Boot Probe Across Ubuntu/Debian, Fedora & Arch Rootfs](#step-6-experiment--empirical-systemd-boot-probe-across-ubuntudebian-fedora--arch-rootfs)
-- [ ] **Step 7 (Action)** — [`systemd` & glibc-Distro Primitives (`cgroup2` VFS, `chroot(2)`, `SCM_CREDENTIALS`, PAM/Audit)](#step-7-action--systemd--glibc-distro-primitives-cgroup2-vfs-chroot2-scm_credentials-pamaudit)
-- [ ] **Step 8 (Action)** — [Multi-Distro Boot Verification, Docs & Plan Archive](#step-8-action--multi-distro-boot-verification-docs--plan-archive)
+- [x] **Step 7 (Action)** — [`systemd` & glibc-Distro Primitives (`cgroup2` VFS, `chroot(2)`, `SCM_CREDENTIALS`, PAM/Audit)](#step-7-action--systemd--glibc-distro-primitives-cgroup2-vfs-chroot2-scm_credentials-pamaudit)
+- [x] **Step 8 (Action)** — [Multi-Distro Boot Verification, Docs & Plan Archive](#step-8-action--multi-distro-boot-verification-docs--plan-archive)
 
 ---
 
@@ -155,7 +155,7 @@ All images were pulled sequentially from `images.linuxcontainers.org` (`amd64;de
 
 ## Step 7 (Action) `[x]` — `systemd` & glibc-Distro Primitives (Empirically Prioritized)
 
-Strictly ordered from Step 6's findings and iterated empirically across 9 waves against real `ubuntu-noble`, `fedora-43`, `archlinux`, and `voidlinux` rootfs images (stored in `/home/daniel/lab/rootfs/`, always probed via disposable CoW overlays):
+Strictly ordered from Step 6's findings and iterated empirically across 9 waves against real `ubuntu-noble`, `fedora-43`, `archlinux`, and `voidlinux` rootfs images (probed via disposable CoW overlays under `$MIRAGE_ROOTFS_DIR`):
 1. **`mount(2)` `/proc/<me>/fd/<n>` expansion, `--init` `/dev` preservation, & `cgroup2`** (`handle/mount.rs`, `vfs/filesystem/cgroup2.rs`, `vfs/mount.rs`, `bootstrap.rs`, `pid_map.rs`, `proc.rs`):
    - `expand_self_proc_link_path()` resolves `/proc/<self|thread-self|pid|tgid>[/task/<tid>]/fd/<n>` (and `cwd`/`root`/`exe`) before `VFS::resolve`; preserves Mirage's minimal `/dev` on `mount(devtmpfs, /dev)` in `--init` mode; adds pure virtual `Mount::Cgroup2` (`Cgroup2Filesystem`, `CGROUP2_SUPER_MAGIC`, default `/sys/fs/cgroup` in `expand_rootfs_mounts`, seeded `cgroup.*` control files, `ENOTEMPTY`/`EBUSY` `rmdir` ordering, `/proc/<pid>/cgroup`, and inotify-safe `write_file_if_changed` sync on move and exit).
 2. **Virtual mount-point identity & `name_to_handle_at`** (`handle/stat.rs`, `handle/path.rs`, `vfs.rs`):
@@ -176,9 +176,9 @@ Strictly ordered from Step 6's findings and iterated empirically across 9 waves 
 
 *(Minor non-blocking observations deferred to Step 8 / follow-ups: Fedora/Arch `systemd-journald` and `dbus-broker` exit 1, Arch `pacman-init` triggers 4 transient `openat` `EIO` exit-stop logs, and optional kernel mounts `dev-mqueue`/`sys-fs-fuse-connections`/`sys-kernel-config`/`sys-kernel-debug`/`tmp.mount` fail without blocking `multi-user.target` or login.)*
 
-## Step 8 (Action) — Multi-Distro Boot Verification, Docs & Plan Archive
+## Step 8 (Action) `[x]` — Multi-Distro Boot Verification, Docs & Plan Archive
 
-- Add targeted unit tests and E2E tests (tagging large external-rootfs tests `#[ignore = "..."]` per `AGENTS.md` so default CI stays fast).
-- Verify Alpine (default CI E2E) plus at least one `systemd` distro (Ubuntu/Debian, Fedora, or Arch, per Step 6 availability) boot into a root shell, run core daemons, and shut down cleanly.
-- Sync `crates/mirage/src/tracer/AGENTS.md`, `crates/mirage/src/tracer/vfs/AGENTS.md`, `crates/gauntlet/AGENTS.md`, `README.md`, `ROADMAP.md`, and `TODO.md`.
-- Move `plan/BOOTABLE_LINUX_ROOTFS.md` → `plan/done/BOOTABLE_LINUX_ROOTFS.md` after final review and sign-off.
+- Added parameterized `#[ignore]` E2E test `test_external_distro_rootfs_boot_login_and_poweroff` in `crates/mirage/tests/e2e/boot.rs` covering `ubuntu-noble`, `fedora-43`, `archlinux`, and `voidlinux` over disposable CoW overlays (never mutating base rootfs images under `$MIRAGE_ROOTFS_DIR`), asserting `login:`, root shell (`id -u == 0`, hostname), `/proc/1/comm` (`systemd`/`runit`), `CGROUP2_SUPER_MAGIC` (`63677270`) on `/sys/fs/cgroup`, and clean `poweroff` (`rc=0`) with concurrent PTY draining.
+- Kept `test_alpine_busybox_init_getty_login_job_control_and_poweroff` (`seccomp_on` / `seccomp_off`) as the fast default CI boot test.
+- Synced `AGENTS.md`, `crates/gauntlet/AGENTS.md`, `README.md`, `ROADMAP.md`, and `TODO.md` (`crates/mirage/src/tracer/AGENTS.md` and `crates/mirage/src/tracer/vfs/AGENTS.md` synced in Step 7).
+- Archived `plan/BOOTABLE_LINUX_ROOTFS.md` → `plan/done/BOOTABLE_LINUX_ROOTFS.md`.

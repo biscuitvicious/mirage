@@ -1,11 +1,16 @@
 use std::{
     fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use crate::GAUNTLET_ENV;
 use gauntlet::{Result, *};
-use mirage::{ConsolePty, Mirage};
+use mirage::{ConsolePty, Mirage, Mount, tracer::vfs::mount::OverlayLayer};
 use rstest::rstest;
 
 fn read_pty_until(pty: &ConsolePty, acc: &mut String, needle: &str, timeout: Duration) -> bool {
@@ -142,6 +147,140 @@ tty1::respawn:/sbin/getty 38400 tty1
     assert!(
         out.contains("shutdown_hook_ran"),
         "expected shutdown hook output (seccomp={seccomp}), got:\n{out}"
+    );
+
+    Ok(())
+}
+
+/// Boots real external Linux rootfs images (Ubuntu Noble, Fedora 43, Arch Linux,
+/// Void Linux) as PID 1 via a disposable CoW overlay so the pre-extracted base
+/// images under `$MIRAGE_ROOTFS_DIR` are never mutated.
+#[rstest]
+#[case::ubuntu_noble(
+    "ubuntu-noble",
+    &["--log-target=console", "systemd.unit=multi-user.target"],
+    "systemd"
+)]
+#[case::fedora_43(
+    "fedora-43",
+    &["--log-target=console", "systemd.unit=multi-user.target"],
+    "systemd"
+)]
+#[case::archlinux(
+    "archlinux",
+    &["--log-target=console", "systemd.unit=multi-user.target"],
+    "systemd"
+)]
+#[case::voidlinux("voidlinux", &[], "runit")]
+#[ignore = "requires MIRAGE_ROOTFS_DIR pointing to pre-extracted distro rootfs images (run with --ignored)"]
+fn test_external_distro_rootfs_boot_login_and_poweroff(
+    #[case] distro: &str,
+    #[case] init_args: &[&str],
+    #[case] expected_pid1_substr: &str,
+) -> Result<()> {
+    let rootfs_root = PathBuf::from(std::env::var_os("MIRAGE_ROOTFS_DIR").expect(
+        "set MIRAGE_ROOTFS_DIR to a directory containing pre-extracted distro rootfs images",
+    ));
+    let rootfs_base = rootfs_root.join(distro);
+    assert!(
+        rootfs_base.is_dir(),
+        "missing rootfs directory for {distro}: {}",
+        rootfs_base.display()
+    );
+
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_library();
+    let upper_dir = base.tmp.create_dir("upper");
+    let root_overlay = Mount::Overlay {
+        mount_point: PathBuf::from("/"),
+        layers: vec![
+            OverlayLayer::Lower { path: rootfs_base },
+            OverlayLayer::Upper { path: upper_dir },
+        ],
+    };
+
+    let hostname = format!("{distro}-boot");
+    let pty = ConsolePty::open()?;
+    pty.set_winsize(30, 100)?;
+
+    let child = Mirage::new()
+        .rootfs_mount(root_overlay)
+        .uid(0)
+        .hostname(&hostname)
+        .env("container=lxc")
+        .seccomp(true)
+        .console_pty(&pty)?
+        .start("/sbin/init", init_args)?;
+
+    let mut out = String::new();
+    assert!(
+        read_pty_until(&pty, &mut out, "login:", Duration::from_secs(90)),
+        "expected login: prompt for {distro}, got:\n{out}"
+    );
+
+    pty.write_all_input(b"root\n")?;
+    assert!(
+        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(15)),
+        "expected root shell prompt for {distro}, got:\n{out}"
+    );
+
+    // Stock Incus/LXC images call sethostname(2) from /etc/hostname during boot
+    // (e.g. LXCNAME/LXC_NAME), so verify uid 0 and a non-empty virtual hostname.
+    pty.write_all_input(
+        b"test \"$(id -u)\" -eq 0 && test -n \"$(uname -n)\" && echo boot_id_\"\"ok\n",
+    )?;
+    assert!(
+        read_pty_until(&pty, &mut out, "boot_id_ok", Duration::from_secs(10)),
+        "expected boot_id_ok for {distro}, got:\n{out}"
+    );
+
+    pty.write_all_input(b"cat /proc/1/comm && echo pid1_\"\"ok\n")?;
+    assert!(
+        read_pty_until(&pty, &mut out, "pid1_ok", Duration::from_secs(10)),
+        "expected pid1_ok for {distro}, got:\n{out}"
+    );
+    assert!(
+        out.contains(expected_pid1_substr),
+        "expected PID 1 comm containing {expected_pid1_substr:?} for {distro}, got:\n{out}"
+    );
+
+    pty.write_all_input(b"echo CGROUP_\"\"$(stat -f -c '%t' /sys/fs/cgroup)\n")?;
+    assert!(
+        read_pty_until(&pty, &mut out, "CGROUP_63677270", Duration::from_secs(10)),
+        "expected CGROUP2_SUPER_MAGIC (63677270) on /sys/fs/cgroup for {distro}, got:\n{out}"
+    );
+
+    // Drain PTY output continuously while waiting for poweroff so shutdown logs
+    // cannot fill the kernel PTY buffer and stall the guest.
+    let stop_drain = Arc::new(AtomicBool::new(false));
+    let status = std::thread::scope(|scope| {
+        let stop = Arc::clone(&stop_drain);
+        let pty_ref = &pty;
+        let drain_handle = scope.spawn(move || {
+            let mut drained = String::new();
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Acquire) {
+                match pty_ref.read_timeout(&mut buf, Duration::from_millis(50)) {
+                    Ok(0) => continue,
+                    Ok(n) => drained.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Err(_) => break,
+                }
+            }
+            drained
+        });
+
+        let send_res = pty.write_all_input(b"poweroff\n");
+        let wait_res = child.wait();
+        stop_drain.store(true, Ordering::Release);
+        let shutdown_out = drain_handle.join().unwrap_or_default();
+        out.push_str(&shutdown_out);
+        send_res?;
+        Ok::<_, TestError>(wait_res?)
+    })?;
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected poweroff exit 0 for {distro}, got {status:?}\n{out}"
     );
 
     Ok(())

@@ -36,8 +36,11 @@ Mirage ships as both a CLI binary and an embeddable Rust library.
 ## Quick Start
 
 ```bash
-# Run a shell inside an Alpine rootfs (wires /proc, /sys:ro, /dev, ephemeral /tmp, clean env, and --init PID 1; pass --no-init to keep host PIDs)
+# Run a shell inside an Alpine rootfs (wires /proc, /sys:ro, /sys/fs/cgroup, /dev, ephemeral /tmp, clean env, and --init PID 1; pass --no-init to keep host PIDs)
 mirage --rootfs ./alpine -- /bin/ash
+
+# Boot a Linux rootfs as PID 1 into an interactive login console (Alpine, Ubuntu, Fedora, Arch, Void)
+mirage --rootfs ./alpine --console --uid 0 -- /sbin/init
 
 # Mount a host directory read-only into the guest
 mirage -m ./data:/data:ro -- ls /data
@@ -106,8 +109,8 @@ Process creation uses `posix_spawn` and an ELF `.init_array` trampoline (`__mira
 Mirage uses `ptrace` in **SEIZE mode** with `TRACESYSGOOD` and `TRACESECCOMP`. The BPF filter (generated in `crates/mirage/src/tracer/seccomp.rs`) optimizes which syscalls cause stops:
 
 - **Allowed syscalls** pass through with zero overhead
-- **Trace syscalls** trigger a seccomp stop; Mirage inspects arguments and decides what to do
-- **Mocked syscalls** (setuid/setgid) return `EPERM` immediately without a stop
+- **Trace syscalls** trigger a seccomp stop; Mirage inspects arguments and handles virtual paths, identity/capabilities, `--init` PID/signal/wait/`cgroup2`/`SCM_CREDENTIALS` virtualization, and guest `mount(2)`/`umount2(2)`
+- **Mode-aware filtering** keeps `--init` PID/signal/mount/cgroup syscalls out of the stop path when not needed in non-`--init` mode
 
 The key insight: **the BPF filter is purely an optimization**. If you remove it (or pass `--no-seccomp`), every syscall triggers a ptrace stop and the handlers process them the same way. Handlers never rely on filtering for correctness.
 
@@ -123,7 +126,7 @@ When a traced syscall fires:
 
 The Virtual File System (VFS) provides the mount stack and path resolution:
 
-- **Mount stack** — Ordered `MountStack` of `Mount` variants (`Identity`, `Bind`, `Overlay`). Later mounts shadow earlier ones.
+- **Mount stack** — Ordered `MountStack` of `Mount` variants (`Identity`, `Bind`, `Shadow`, `Overlay`, `Empty`, `Absent`, `Scratch`, `Proc`, `Cgroup2`). Later mounts shadow earlier ones.
 - **Overlay mode** — Lower (read-only) + upper (read-write). First write to a lower-layer file triggers atomic copy-up to the upper layer (staged in-directory).
 - **Whiteout files** — `.wh.<name>` in upper layer marks a file as deleted (visible in union mounts)
 - **Opaque directories** — `.wh..wh..opq` in a directory hides all lower-layer entries
@@ -143,7 +146,9 @@ crates/mirage/
 
   src/tracer/
     bootstrap.rs       VFS construction + posix_spawn/seize/execve (BootstrapOptions)
+    console.rs         Virtual console PTY bridge (ConsolePty / ConsoleRelay)
     hypervisor.rs      Ptrace event loop (poll + AsyncFd/Tokio reactor support)
+    pid_map.rs         --init PID/PGID/SID/cgroup/loginuid namespace tracking
     thread.rs          TracedThread: per-thread state (pid, tracee, env, work)
     process_env.rs     ProcessEnvironment: shared across threads (CWD, FD table, scratch)
     work_state.rs      WorkState: pending syscalls, path rewrites, mmap injections
@@ -163,15 +168,20 @@ crates/mirage/
     e2e.rs             Single integration test root (shared helpers, rstest templates)
     e2e/
       bench.rs         Benchmarks (ignored by default)
+      boot.rs          Full-rootfs PID 1 boot tests (Alpine default; Ubuntu/Fedora/Arch/Void ignored)
       bootstrap.rs     Shell/execve/shebang, root-jail, inherited-fd, scratch growth
+      console.rs       Virtual console PTY allocation, relay, and /dev/console bridge
       fds_and_ipc.rs   close_range, dup2/dup3, synthetic FDs, AF_UNIX, SCM_RIGHTS
       fs_metadata.rs   stat/statx/statfs, xattr, chmod/chown/utimens/truncate/link/mknod/fallocate
       fs_paths.rs      open/openat2/O_TMPFILE, readdir/lseek/getdents, symlinks, chdir/getcwd
-      identity.rs      UID/GID, UTS/hostname, /proc/sys/kernel/*, rlimits, seccomp bypass
+      identity.rs      UID/GID, capabilities/prctl, UTS/hostname, /proc/sys/kernel/*, rlimits
+      mount.rs         Dynamic guest mount(2)/umount2(2) and cgroup2 virtualization
       mounts.rs        Identity, bind, file bind, empty/absent/shadow/scratch/proc, rootfs
       overlay.rs       CoW, whiteout, opaque dirs, snapshots, NAME_MAX, rename, :absent layers
+      pid_namespace.rs --init PID/signal/wait/PGID/SID/pidfd/SO_PEERCRED/SCM_CREDENTIALS/loginuid
       process.rs       Process API, Stdio, pipelines, start_many, async, closures, EFAULT
       real_world.rs    Real-world Alpine scenario tests
+      reboot.rs        reboot(2) interception, clean shutdown, and PID 1 signal immunity
       stress.rs        Deep nesting, batch operations, concurrency stress
       threading.rs     Multi-threaded fork/clone/clone3/execve/signals
 
@@ -193,7 +203,7 @@ unicat/                Unicode formatting, truncation, rope, and CString FFI uti
 | `TraceeThread` | `crates/mirage/src/tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
 | `VFS` | `crates/mirage/src/tracer/vfs.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
 | `MountStack` | `crates/mirage/src/tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
-| `Mount` | `crates/mirage/src/tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, `Shadow`, `Overlay`, `Empty`, or `Absent` mount definitions. |
+| `Mount` | `crates/mirage/src/tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, `Shadow`, `Overlay`, `Empty`, `Absent`, `Scratch`, `Proc`, or `Cgroup2` mount definitions. |
 
 `Shared<T>` is `Arc<Mutex<T>>` (thread-safe shared interior mutability used across per-guest hypervisors and Tokio reactor integration).
 
@@ -209,13 +219,27 @@ Arguments:
 
 Options:
   -m, --mount <MOUNT_SPEC>  Mount specification (see "Mount Syntax" below)
+      --rootfs <SPEC>       Root filesystem layout macro: mount SPEC (directory
+                            bind or overlay) at `/`, wire `/proc`, `/sys:ro`
+                            (if present), `/sys/fs/cgroup`, `/dev`, and
+                            ephemeral RW `/tmp`, default `workdir` to `/`, and
+                            imply `--clear-env` and `--init` (override with
+                            `--no-init`). User `-m` mounts apply after macro
+                            mounts so overrides always win
   -p, --mkdir               Create host mount directories if they don't exist
   -i, --clear-env           Start with a clean environment (only default PATH
                             and virtual HOSTNAME)
   -e, --env <KEY[=VALUE]>   Pass through/set specific environment variables
-  -q, --quiet               Suppress output
+  -q, --quiet               Suppress output (conflicts with `--console`)
+      --console             Allocate a virtual console PTY, bind-mount it onto
+                            `/dev/console` and `/dev/tty1`, and bridge host
+                            stdin/stdout/`SIGWINCH` in raw terminal mode
       --no-seccomp          Disable seccomp-bpf syscall filtering (intercept all
                             syscalls via ptrace stops)
+      --init                Enable coherent PID namespace virtualization (implied
+                            by `--rootfs` unless `--no-init` is passed)
+      --no-init             Disable `--init` mode (keep host PIDs) even when
+                            `--rootfs` is set
   -v, --verbose             Verbose output
   -w, --work-dir <DIR>      Working directory inside the guest
       --uid <UID>           Virtual UID (default: host UID)
@@ -251,6 +275,16 @@ single guest path:
 -m /mnt:/lower:lo                          single lower (RO overlay)
 -m /mnt:/lower:lo,/upper:up                lower + upper
 -m /mnt:/lower_a:lo,/lower_b:lo,/upper:up  multi-layer stacked lowers
+```
+
+**Special / virtual mounts:**
+```
+-m /tmp:scratch         ephemeral RW scratch directory (deleted on exit)
+-m /proc:proc           pure virtual read-only /proc filesystem
+-m /sys/fs/cgroup:cgroup2  pure virtual cgroup2 filesystem
+-m /mnt:empty           pure virtual empty directory
+-m /path:absent         hide a path (returns ENOENT)
+-m /guest:/host:shadow  disk-backed shadow bind mount
 ```
 
 Layer tokens:
