@@ -5,7 +5,7 @@
 - [x] **Step 1 (Action)** — [Virtual Console / PTY Bridge, `devpts` Mount & Library PTY API](#step-1-action--virtual-console--pty-bridge-devpts-mount--library-pty-api)
 - [x] **Step 2 (Action)** — [`reboot(2)` Interception, Clean Shutdown & PID 1 Signal Immunity](#step-2-action--reboot2-interception-clean-shutdown--pid-1-signal-immunity)
 - [x] **Step 3 (Action)** — [`statfs`/`fstatfs` `f_type` Synthesis & Minimal Container `/dev` Layout](#step-3-action--statfsfstatfs-f_type-synthesis--minimal-container-dev-layout)
-- [ ] **Step 4 (Experiment)** — [Boot Real Alpine Linux (OpenRC + BusyBox `/sbin/init`) into Root Login Shell](#step-4-experiment--boot-real-alpine-linux-openrc--busybox-sbininit-into-root-login-shell)
+- [x] **Step 4 (Experiment)** — [Boot Real Alpine Linux (OpenRC + BusyBox `/sbin/init`) into Root Login Shell](#step-4-experiment--boot-real-alpine-linux-openrc--busybox-sbininit-into-root-login-shell)
 - [ ] **Step 5 (Action)** — [Alpine/OpenRC Boot Hardening & Automated PTY Boot E2E Suite](#step-5-action--alpineopenrc-boot-hardening--automated-pty-boot-e2e-suite)
 - [ ] **Step 6 (Experiment)** — [Empirical `systemd` Boot Probe Across Ubuntu/Debian, Fedora & Arch Rootfs](#step-6-experiment--empirical-systemd-boot-probe-across-ubuntudebian-fedora--arch-rootfs)
 - [ ] **Step 7 (Action)** — [`systemd` & glibc-Distro Primitives (`cgroup2` VFS, `chroot(2)`, `SCM_CREDENTIALS`, PAM/Audit)](#step-7-action--systemd--glibc-distro-primitives-cgroup2-vfs-chroot2-scm_credentials-pamaudit)
@@ -89,12 +89,34 @@ Governing principles:
   - Variant C: `openrc` with `console`/`syslog`/`crond`/`dbus` enabled to surface daemon-level gaps.
 - **Probe:** Boot a freshly unpacked Alpine rootfs via an uncommitted scratch harness driving the Step 1 library PTY handle with tracing logs enabled (`RUST_LOG=debug`); record every failed syscall, missing `/dev`/`/sys`/`/proc` node, errno, and boot timing. Fold concrete findings into Step 5.
 
+### Step 4 Empirical Findings (Alpine 3.25.1 `x86_64` + OpenRC 0.64.3)
+
+All probes ran `target/debug/mirage` (built at `b161257`) with `--rootfs <dir> --uid 0 --hostname alpine-mirage --console -- /sbin/init` and `root::0:::::` in `etc/shadow` (stock minirootfs ships `root:*::0:::::` locked).
+
+| Variant | Setup | Outcome | Timing |
+|---------|-------|---------|--------|
+| **Variant B** (seccomp on & off) | Offline minirootfs, minimal `inittab` (`syslogd` + `getty 38400 tty1`) | Blocked at `getty: tty1: TIOCSCTTY: Operation not permitted` (identical with `--no-seccomp`) | timed out (20s) |
+| **Variant B** (`::askfirst:/bin/sh`) | Minimal `inittab` | Reached `Please press Enter to activate this console.` cleanly | < 1s |
+| **Variant A** (stock OpenRC) | `apk add --no-cache openrc` (worked inside Mirage in < 10s!), stock `inittab`, default `rc_sys=""` | OpenRC booted cleanly (`* /proc is already mounted`, `* Mounting /run ... [ ok ]`, `* Caching service dependencies ... [ ok ]`); blocked at `getty: tty1: TIOCSCTTY: Operation not permitted` + respawn spam `can't open /dev/tty2..tty6` | timed out (20s) |
+| **Variant C** (OpenRC + daemons) | `apk add busybox-openrc`, `rc_sys="lxc"`, `container=lxc`, services `devfs`, `sysfs`, `cgroups`, `bootmisc`, `hostname`, `syslog`, `localmount`, `crond`, `killprocs`, `mount-ro`, `savecache`, `::respawn:` using `/bin/login` on `/dev/console` | **Full boot to root login shell + daemons + clean `poweroff` (`rc=0`)**; `ps` showed PID 1 `/sbin/init`, `/sbin/syslogd -t -n`, `/usr/sbin/crond -c /etc/crontabs -f`, `/bin/login`, `-sh`; `stat -f` matched all expected magics (`/proc` `0x9fa0`, `/dev`/`/dev/shm`/`/tmp`/`/run` `0x1021994`, `/dev/pts` `0x1cd1`) | `login:` **2.618s**, root shell **2.639s**, `poweroff` shutdown **2.323s**, total **8.911s** |
+
+**Exact blockers & observations cataloged from `RUST_LOG=debug`:**
+1. **Controlling TTY collision (primary blocker — hits ALL `getty` variants):** `attach_console_ctty()` called `setsid()` + `ioctl(STDIN_FILENO, TIOCSCTTY, 0)` on **PID 1**, making the console PTY slave the controlling TTY of PID 1's session. When BusyBox `init` forks `getty 38400 tty1`, `getty` calls `setsid()` (new session) then `ioctl(fd, TIOCSCTTY, 0)` and fails with **`EPERM`** because PID 1 already owns the PTY slave. For the same reason, Variant C printed `-sh: can't access tty; job control turned off`, recorded 3x `open(/dev/tty) -> ENXIO`, and **`Ctrl+C` (`\x03`) delivered `SIGINT` to PID 1's session** (triggering OpenRC shutdown early instead of only interrupting `sleep 30`).
+2. **`/sys/fs/cgroup` & `mqueue` (non-fatal OpenRC noise):** `mount(cgroup2)` and `mount(mqueue)` returned `ENODEV` (`3x`), `mkdir /sys/fs/` returned `EROFS` (`1x`), and `open /sys/fs/cgroup/cgroup.subtree_control` returned `EROFS` (`9x`). `cgroup2` belongs to Step 7; `mqueue` only caused `Mounting /dev/mqueue ... [ !! ]` in `devfs`.
+3. **Stock `/etc/inittab` `tty2..tty6` respawn spam:** Benign `can't open /dev/tty2..6: No such file or directory` because stock Alpine configures 6 hardware VTs.
+4. **Already working cleanly (no Step 5 changes needed):** `mount -t tmpfs /run`, `mount` table rendering, `stat -f` `f_type` magics, `syslogd`, `crond`, `/bin/login`, `/etc/hostname`, `openrc shutdown`, `killprocs`, `savecache`, and `poweroff` → `reboot(POWER_OFF)` (`rc=0`).
+5. **Log-level noise:** `handle/open.rs:36` logs ordinary guest `ENOENT` (2,187x in Variant C) and `ENXIO` opens at `ERROR` level.
+
 ## Step 5 (Action) — Alpine/OpenRC Boot Hardening & Automated PTY Boot E2E Suite
 
-- Implement only the minimal, kernel-faithful fixes surfaced by Step 4's probe (e.g., any missing `ioctl`/`termios`, `/run`/`/dev/shm` default flags, `/etc/mtab` → `/proc/mounts` behavior, `vhangup(2)` no-op or `CAP_SYS_TTY_CONFIG`, or `openrc` `/sys` read compatibility).
-- Add automated Gauntlet E2E tests in `crates/mirage/tests/e2e/boot.rs` (using the Step 1 library PTY handle):
-  - Boot Alpine rootfs as PID 1, wait for `login:` prompt, log in as `root`, verify `echo $$` / `ps` / `mount` / running daemon, execute `poweroff`, and assert clean exit status `0` with zero leaked host mounts.
-  - Cover `reboot(2)` (`EPERM`, `EINVAL`, `CAD_ON`/`CAD_OFF`, `POWER_OFF`), PID 1 signal immunity, `devpts`, and `statfs`/`fstatfs` `f_type` across seccomp-on/off and `x86_64`/`aarch64` constraints.
+Scoped strictly from Step 4's empirical findings:
+- **Fix PID 1 vs. `getty` controlling TTY handoff** (`crates/mirage/src/tracer/bootstrap.rs`, `crates/mirage/src/tracer/console.rs`, `crates/mirage/src/tracer/handle/pgid.rs` if needed):
+  - Ensure `attach_console_ctty()` detaches from any host controlling terminal (`setsid()`) **without** permanently locking the console PTY slave onto PID 1 when booting an init/multi-session process (so `getty 38400 tty1` succeeds on `setsid()` + `TIOCSCTTY(0)`, `-sh` gets full job control with `/dev/tty`, and `Ctrl+C` interrupts only foreground `sleep 30` instead of signaling `/sbin/init`), while keeping direct interactive `/bin/sh` (`test_console_pty_interactive_shell_winsize_and_ctrl_c`) working identically.
+- **Demote routine guest `open` failures** (`crates/mirage/src/tracer/handle/open.rs`): log `ENOENT`/`ENXIO` at `debug!` instead of `error!` so `RUST_LOG=debug` boot traces remain readable.
+- *(Note: `cgroup2` stays in Step 7; `tty2..tty6` are documented as stock VT entries rather than fabricating fake VTs; `mqueue` is optional unless needed by Step 6/7.)*
+- **Add automated Gauntlet PTY boot E2E tests** in `crates/mirage/tests/e2e/boot.rs` (using `ConsolePty`, no network required for CI):
+  - Boot Alpine minirootfs with BusyBox `/sbin/init` + `syslogd` + `getty 38400 tty1` + `login`, wait for `login:`, log in as `root`, verify `id`, `ps` (PID 1 `/sbin/init` + `syslogd`), `mount`, `stat -f` magics, **job control & `Ctrl+C` interrupts `sleep 30` without killing `/sbin/init`**, execute `poweroff`, and assert clean exit status `0` with zero leaked host mounts.
+  - Keep existing `test_console_pty_interactive_shell_winsize_and_ctrl_c` green alongside the new `/sbin/init` → `getty` test.
 
 ## Step 6 (Experiment) — Empirical `systemd` Boot Probe Across Ubuntu/Debian, Fedora & Arch Rootfs
 
