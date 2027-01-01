@@ -1627,11 +1627,16 @@ fn test_fchmodat2_opath_and_proc_fdinfo_pid_translation(#[case] gauntlet: Gauntl
     std::fs::write(&target, b"x")?;
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
 
+    let host_has_pid_ns = std::fs::read_to_string("/proc/self/status")
+        .map(|s| s.lines().any(|l| l.starts_with("NSpid:")))
+        .unwrap_or(false);
+
     let g = gauntlet
         .with_uid(0)
         .with_init(true)
         .with_mount(MountSpec::proc("/proc"))
-        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+        .with_mount(MountSpec::bind("/test_mnt").host(&base))
+        .with_env("HOST_HAS_PID_NS", if host_has_pid_ns { "1" } else { "0" });
 
     gauntlet_probe!(&g, |p| {
         // Part A: fchmodat2(opath_fd, "", 0o644, AT_EMPTY_PATH) succeeds (or ENOSYS on < 6.6).
@@ -1704,11 +1709,18 @@ fn test_fchmodat2_opath_and_proc_fdinfo_pid_translation(#[case] gauntlet: Gauntl
                     got_pid.as_deref(),
                     Some(want.as_str()),
                 );
-                p.expect_eq(
-                    "fdinfo NSpid matches guest pid",
-                    got_nspid.as_deref(),
-                    Some(want.as_str()),
-                );
+                let host_has_pid_ns = std::env::var("HOST_HAS_PID_NS").as_deref() == Ok("1");
+                if host_has_pid_ns {
+                    p.expect_eq(
+                        "fdinfo NSpid matches guest pid",
+                        got_nspid.as_deref(),
+                        Some(want.as_str()),
+                    );
+                } else if let Some(nspid) = got_nspid.as_deref() {
+                    // Android GKI kernels without CONFIG_PID_NS omit NSpid:
+                    // from pidfd_show_fdinfo; verify it only when emitted.
+                    p.expect_eq("fdinfo NSpid matches guest pid", nspid, want.as_str());
+                }
                 unsafe { libc::close(pfd as libc::c_int) };
             }
             Err(e) => p.check("pidfd_open", false, format!("got {e:?}")),

@@ -133,11 +133,13 @@ tty1::respawn:/sbin/getty 38400 tty1
     let shutdown_start = Instant::now();
     pty.write_all_input(b"poweroff\n")?;
     let status = child.wait()?;
+    let shutdown_elapsed = shutdown_start.elapsed();
     let _ = read_pty_until(&pty, &mut out, "shutdown_hook_ran", Duration::from_secs(2));
+    // BusyBox init calls sync() + sleep(1) twice during shutdown, which can
+    // exceed 5s under parallel CI I/O on ARM64 runners.
     assert!(
-        shutdown_start.elapsed() < Duration::from_secs(5),
-        "poweroff took too long (seccomp={seccomp}): {:?}\n{out}",
-        shutdown_start.elapsed()
+        shutdown_elapsed < Duration::from_secs(15),
+        "poweroff took too long (seccomp={seccomp}): {shutdown_elapsed:?}\n{out}",
     );
     assert_eq!(
         status.code(),

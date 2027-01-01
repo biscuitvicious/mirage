@@ -1834,6 +1834,16 @@ fn test_statfs_fstatfs_f_type_synthesis(#[case] gauntlet: Gauntlet) -> Result<()
         unsafe { hsfs.assume_init().f_type }
     };
 
+    let host_can_open_devpts = unsafe {
+        let fd = libc::open(c"/dev/pts".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::close(fd);
+            true
+        } else {
+            false
+        }
+    };
+
     let gauntlet = gauntlet
         .with_uid(0)
         .with_init(true)
@@ -1846,7 +1856,11 @@ fn test_statfs_fstatfs_f_type_synthesis(#[case] gauntlet: Gauntlet) -> Result<()
                 .upper_empty(),
         )
         .with_mount(MountSpec::bind("/test_bind").host(&base))
-        .with_env("HOST_BIND_FTYPE", host_bind_ftype.to_string());
+        .with_env("HOST_BIND_FTYPE", host_bind_ftype.to_string())
+        .with_env(
+            "HOST_CAN_OPEN_DEVPTS",
+            if host_can_open_devpts { "1" } else { "0" },
+        );
 
     gauntlet_probe!(&gauntlet, |probe| {
         use std::ffi::CString;
@@ -1861,6 +1875,7 @@ fn test_statfs_fstatfs_f_type_synthesis(#[case] gauntlet: Gauntlet) -> Result<()
         const MS_RDONLY: libc::c_ulong = 1;
 
         let host_bind_ftype: i64 = std::env::var("HOST_BIND_FTYPE").unwrap().parse().unwrap();
+        let host_can_open_devpts = std::env::var("HOST_CAN_OPEN_DEVPTS").as_deref() == Ok("1");
 
         let do_mount =
             |src: &str, tgt: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>| {
@@ -1948,10 +1963,16 @@ fn test_statfs_fstatfs_f_type_synthesis(#[case] gauntlet: Gauntlet) -> Result<()
 
             let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if fd < 0 {
-                probe.fail(format!(
-                    "open({path}) failed: {}",
-                    std::io::Error::last_os_error()
-                ));
+                let err = std::io::Error::last_os_error();
+                // Android SELinux denies shell open() on host /dev/pts while
+                // statfs() above still verifies DEVPTS_SUPER_MAGIC.
+                if path == "/test_bind/m_devpts"
+                    && !host_can_open_devpts
+                    && err.raw_os_error() == Some(libc::EACCES)
+                {
+                    return;
+                }
+                probe.fail(format!("open({path}) failed: {err}"));
                 return;
             }
             let mut fsfs = mirage::registry::ffi::statfs::default();
