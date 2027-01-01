@@ -26,7 +26,14 @@ VFS Mode `--rootfs` + pure virtual `/proc` (`Mount::Proc`) ([done/ROOTFS_AND_PRO
 
 ---
 
-## Stage 3: Low-Priority Hardening & Diagnostics
+## Stage 3: Bootable Linux Rootfs (Next Focus)
+
+*   **Boot Any Linux Rootfs as PID 1** (See [BOOTABLE_LINUX_ROOTFS.md](plan/BOOTABLE_LINUX_ROOTFS.md))
+    *   Start with Alpine Linux (BusyBox `/sbin/init` + OpenRC) and expand empirically to `systemd` distros (Ubuntu/Debian, Fedora, Arch): virtual console PTY bridge (`--console`), `devpts`, `reboot(2)` + PID 1 signal immunity, `statfs`/`fstatfs` `f_type`, minimal `/dev`, and follow-on `cgroup2`/`chroot(2)`/`SCM_CREDENTIALS` primitives.
+
+---
+
+## Stage 4: Low-Priority Hardening & Diagnostics
 
 *   **Memory Collision Guard**
     *   Ensure tracee `mmap(MAP_FIXED)` calls cannot collide with `TracerScratchArea`.
