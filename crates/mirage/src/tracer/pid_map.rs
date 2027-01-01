@@ -699,6 +699,22 @@ impl PidMap {
             .map(|e| e.guest_pgid)
     }
 
+    /// Returns the real host PGID of any non-reaped member belonging to
+    /// `guest_pgid` (used to forward `setpgid`/`TIOCSPGRP` inside detached
+    /// guest sessions).
+    pub fn host_pgid_for_guest_pgid(&self, guest_pgid: i32) -> Option<i32> {
+        for entry in self.by_host.values() {
+            if entry.state != ThreadState::Reaped && entry.guest_pgid == guest_pgid {
+                // SAFETY: `getpgid` is a side-effect-free query.
+                let pgid = unsafe { libc::getpgid(entry.host_tgid) };
+                if pgid > 0 {
+                    return Some(pgid);
+                }
+            }
+        }
+        None
+    }
+
     /// Returns deduplicated, sorted `guest_tgid`s of all processes that have at
     /// least one [`ThreadState::Alive`] thread (for `/proc` readdir filtering).
     pub fn live_guest_tgids(&self) -> Vec<i32> {
@@ -1131,6 +1147,7 @@ mod tests {
         );
         assert_eq!(map.guest_pgid_for_host_pgid(200), Some(55));
         assert_eq!(map.guest_pgid_for_host_pgid(9999), None);
+        assert_eq!(map.host_pgid_for_guest_pgid(9999), None);
 
         // Zombie leader stays visible while sibling worker is alive.
         map.mark_exited(200);

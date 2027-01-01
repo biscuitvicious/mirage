@@ -1371,6 +1371,46 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
 }
 
 #[test]
+fn test_console_session_mode_and_is_init_command() {
+    assert_eq!(ConsoleSessionMode::from_u8(0), ConsoleSessionMode::Inherit);
+    assert_eq!(
+        ConsoleSessionMode::from_u8(1),
+        ConsoleSessionMode::DetachedSession
+    );
+    assert_eq!(
+        ConsoleSessionMode::from_u8(2),
+        ConsoleSessionMode::ControllingTty
+    );
+    assert_eq!(ConsoleSessionMode::from_u8(99), ConsoleSessionMode::Inherit);
+
+    for name in [
+        &b"init"[..],
+        b"systemd",
+        b"openrc-init",
+        b"runit",
+        b"runit-init",
+        b"s6-svscan",
+        b"sysvinit",
+        b"tini",
+        b"dumb-init",
+    ] {
+        assert!(is_init_command(Some(name)), "expected init: {name:?}");
+    }
+    assert!(!is_init_command(Some(b"sh")));
+    assert!(!is_init_command(Some(b"bash")));
+    assert!(!is_init_command(None));
+
+    let opts = Mirage::new()
+        .console_claim_ctty(false)
+        .into_options("sh".into(), vec![]);
+    assert_eq!(opts.console_claim_ctty, Some(false));
+    let opts = Mirage::new()
+        .console_claim_ctty(true)
+        .into_options("init".into(), vec![]);
+    assert_eq!(opts.console_claim_ctty, Some(true));
+}
+
+#[test]
 fn test_mirage_rootfs_clear_env_matrix() {
     assert!(!Mirage::new().into_options("c".into(), vec![]).clear_env);
     assert!(

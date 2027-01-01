@@ -117,6 +117,53 @@ pub struct ClosureSpec {
 
 pub type EnvEntry = (OsString, OsString);
 
+/// Controls how a newly spawned guest configures its session and controlling
+/// TTY before installing seccomp and exec'ing the target program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ConsoleSessionMode {
+    /// Inherit the parent's session and controlling TTY unchanged.
+    #[default]
+    Inherit = 0,
+    /// Call `setsid()` to detach from any host controlling terminal without
+    /// claiming the console PTY as PID 1's controlling TTY (so `getty` can
+    /// acquire it later via `setsid()` + `TIOCSCTTY`).
+    DetachedSession = 1,
+    /// Call `setsid()` and `ioctl(STDIN_FILENO, TIOCSCTTY, 0)` so `/dev/tty`
+    /// and job control bind directly to the console PTY (interactive shells).
+    ControllingTty = 2,
+}
+
+impl ConsoleSessionMode {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::DetachedSession,
+            2 => Self::ControllingTty,
+            _ => Self::Inherit,
+        }
+    }
+}
+
+/// Returns `true` when `comm` names a multi-session init/supervisor binary
+/// that spawns its own `getty`/session leaders and should therefore not claim
+/// the console PTY as PID 1's controlling TTY by default.
+pub(crate) fn is_init_command(comm: Option<&[u8]>) -> bool {
+    matches!(
+        comm,
+        Some(
+            b"init"
+                | b"systemd"
+                | b"openrc-init"
+                | b"runit"
+                | b"runit-init"
+                | b"s6-svscan"
+                | b"sysvinit"
+                | b"tini"
+                | b"dumb-init"
+        )
+    )
+}
+
 #[derive(Debug)]
 pub struct BootstrapInit {
     pub vfs: Shared<VFS>,
@@ -138,10 +185,9 @@ pub struct BootstrapInit {
     pub stderr: Stdio,
     pub seccomp: bool,
     pub init_mode: bool,
-    /// When `true`, detach from any host controlling terminal (`setsid`) and
-    /// bind fd 0 as the guest session's controlling TTY (`TIOCSCTTY`) before
+    /// Session/controlling-TTY setup performed by the trampoline before
     /// installing seccomp and exec'ing the guest.
-    pub console_ctty: bool,
+    pub console_mode: ConsoleSessionMode,
     pub identity: IdentityConfig,
     /// Optional FD overrides applied in the child via posix_spawn file actions.
     pub stdin_fd: Option<RawFd>,
@@ -166,7 +212,7 @@ pub struct BootstrapForkChild {
     pub envp: Vec<CString>,
     pub seccomp: bool,
     pub init_mode: bool,
-    pub console_ctty: bool,
+    pub console_mode: ConsoleSessionMode,
 }
 
 #[derive(Debug)]
@@ -236,10 +282,13 @@ pub struct BootstrapOptions {
     pub stderr: Stdio,
     pub seccomp: bool,
     pub init_mode: bool,
-    /// When `true`, the trampoline calls `setsid()` and
-    /// `ioctl(STDIN_FILENO, TIOCSCTTY, 0)` before seccomp/execve so `/dev/tty`
-    /// and job control bind to the guest console PTY instead of the host TTY.
-    pub console_ctty: bool,
+    /// When `true`, the trampoline detaches from any host controlling terminal
+    /// (`setsid()`). Whether it also claims fd 0 with `TIOCSCTTY` is governed
+    /// by `console_claim_ctty`.
+    pub console_session: bool,
+    /// Overrides whether the trampoline binds fd 0 via `TIOCSCTTY` when
+    /// `console_session` is `true`. `None` auto-selects `!is_init_command`.
+    pub console_claim_ctty: Option<bool>,
     pub identity: IdentityConfig,
     pub host_env: HashMap<OsString, OsString>,
     /// Override stdio FDs in the spawned child (via posix_spawn file actions).
@@ -274,7 +323,8 @@ impl Default for BootstrapOptions {
             stderr: Stdio::Inherit,
             seccomp: true,
             init_mode: false,
-            console_ctty: false,
+            console_session: false,
+            console_claim_ctty: None,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
             stdout_fd: None,
@@ -330,6 +380,7 @@ pub struct Mirage {
     stdout_fd: Option<RawFd>,
     stderr_fd: Option<RawFd>,
     console_slave: Option<Arc<OwnedFd>>,
+    console_claim_ctty: Option<bool>,
 }
 
 impl Mirage {
@@ -352,6 +403,7 @@ impl Mirage {
             stdout_fd: None,
             stderr_fd: None,
             console_slave: None,
+            console_claim_ctty: None,
             inherit_fds: Vec::new(),
         }
     }
@@ -498,6 +550,16 @@ impl Mirage {
                 .context("failed to duplicate console PTY slave fd")?,
         ));
         Ok(self)
+    }
+
+    /// Explicitly control whether a guest attached via [`Mirage::console_pty`]
+    /// claims fd 0 as its controlling TTY (`TIOCSCTTY`) in the trampoline.
+    /// When unset (default), init binaries (e.g. `/sbin/init`, `systemd`)
+    /// detach via `setsid()` only so `getty` can acquire the PTY cleanly,
+    /// while interactive shells claim it directly.
+    pub fn console_claim_ctty(mut self, claim: bool) -> Self {
+        self.console_claim_ctty = Some(claim);
+        self
     }
 
     /// Pass an already-open fd into the guest's inherited fd table for this
@@ -782,7 +844,8 @@ impl Mirage {
             stderr: self.stderr,
             seccomp: self.seccomp,
             init_mode,
-            console_ctty: self.console_slave.is_some(),
+            console_session: self.console_slave.is_some(),
+            console_claim_ctty: self.console_claim_ctty,
             identity: self.identity,
             stdin_fd,
             stdout_fd,
@@ -1472,7 +1535,8 @@ impl Bootstrap {
             stderr,
             seccomp,
             init_mode,
-            console_ctty,
+            console_session,
+            console_claim_ctty,
             identity,
             stdin_fd,
             stdout_fd,
@@ -1511,6 +1575,14 @@ impl Bootstrap {
             guest_cmdline,
         } = Self::resolve_root_command(&vfs, &guest_workdir, cmd, argv)?;
 
+        let console_mode = if !console_session {
+            ConsoleSessionMode::Inherit
+        } else if console_claim_ctty.unwrap_or(!is_init_command(guest_comm.as_deref())) {
+            ConsoleSessionMode::ControllingTty
+        } else {
+            ConsoleSessionMode::DetachedSession
+        };
+
         Ok(Bootstrap::Init(BootstrapInit {
             vfs: Shared::new(vfs),
             stats,
@@ -1528,7 +1600,7 @@ impl Bootstrap {
             identity,
             seccomp,
             init_mode,
-            console_ctty,
+            console_mode,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -1749,7 +1821,7 @@ fn serialize_trampoline_payload(
     sync_pipe_read: libc::c_int,
     seccomp: bool,
     init_mode: bool,
-    console_ctty: bool,
+    console_mode: ConsoleSessionMode,
     host_workdir: &Path,
     host_cmd: &OsStr,
     argv: &[OsString],
@@ -1760,7 +1832,7 @@ fn serialize_trampoline_payload(
     buf.extend_from_slice(&sync_pipe_read.to_le_bytes());
     buf.push(seccomp as u8);
     buf.push(init_mode as u8);
-    buf.push(console_ctty as u8);
+    buf.push(console_mode as u8);
 
     let workdir_bytes = host_workdir.as_os_str().as_bytes();
     buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
@@ -1808,7 +1880,7 @@ struct TrampolinePayload {
     envp: Vec<CString>,
     seccomp: bool,
     init_mode: bool,
-    console_ctty: bool,
+    console_mode: ConsoleSessionMode,
 }
 
 impl TrampolinePayload {
@@ -1860,7 +1932,7 @@ impl TrampolinePayload {
         let sync_pipe_read = read_i32(&mut cursor)?;
         let seccomp = read_u8(&mut cursor)? != 0;
         let init_mode = read_u8(&mut cursor)? != 0;
-        let console_ctty = read_u8(&mut cursor)? != 0;
+        let console_mode = ConsoleSessionMode::from_u8(read_u8(&mut cursor)?);
 
         let workdir_len = read_u32(&mut cursor)? as usize;
         if cursor + workdir_len > data.len() {
@@ -1909,7 +1981,7 @@ impl TrampolinePayload {
             envp,
             seccomp,
             init_mode,
-            console_ctty,
+            console_mode,
         })
     }
 }
@@ -1949,7 +2021,7 @@ pub fn check_trampoline() -> bool {
                 envp: payload.envp,
                 seccomp: payload.seccomp,
                 init_mode: payload.init_mode,
-                console_ctty: payload.console_ctty,
+                console_mode: payload.console_mode,
             };
             let _ = fork_child.dispatch();
         }
@@ -2233,7 +2305,7 @@ impl BootstrapInit {
 
         let seccomp = self.seccomp;
         let init_mode = self.init_mode;
-        let console_ctty = self.console_ctty;
+        let console_mode = self.console_mode;
         info!(
             "Seccomp: {}, Init mode: {}",
             if seccomp { "enabled" } else { "disabled" },
@@ -2260,7 +2332,7 @@ impl BootstrapInit {
                 sync_pipe_read.as_raw_fd(),
                 seccomp,
                 init_mode,
-                console_ctty,
+                console_mode,
                 &self.host_workdir,
                 &self.host_cmd,
                 &self.argv,
@@ -2608,7 +2680,7 @@ impl Bootstrap {
             identity,
             seccomp,
             init_mode,
-            console_ctty: false,
+            console_mode: ConsoleSessionMode::Inherit,
             stdin_fd,
             stdout_fd,
             stderr_fd,
@@ -2649,9 +2721,7 @@ impl BootstrapForkChild {
                 enable_child_subreaper();
             }
 
-            if self.console_ctty {
-                attach_console_ctty();
-            }
+            attach_console_ctty(self.console_mode);
 
             if self.seccomp {
                 // Install seccomp-bpf filter to reduce ptrace stops.
@@ -2701,15 +2771,23 @@ pub(crate) fn enable_child_subreaper() {
     }
 }
 
-/// Detaches the guest from any host controlling terminal and binds the console
-/// PTY slave on fd 0 as the guest session's controlling TTY so `/dev/tty` and
-/// job control target the virtual console instead of the host terminal.
-pub(crate) fn attach_console_ctty() {
+/// Configures the guest session and controlling TTY before seccomp/execve:
+/// - `Inherit`: leave parent session/CTTY unchanged.
+/// - `DetachedSession`: call `setsid()` to detach from any host CTTY without
+///   claiming the console PTY as PID 1's CTTY (so `getty` can acquire it).
+/// - `ControllingTty`: call `setsid()` and `TIOCSCTTY` on fd 0.
+pub(crate) fn attach_console_ctty(mode: ConsoleSessionMode) {
     // SAFETY: `setsid` and `ioctl(STDIN_FILENO, TIOCSCTTY, 0)` only affect the
     // newly spawned child session before seccomp/execve.
-    unsafe {
-        let _ = libc::setsid();
-        let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0 as libc::c_int);
+    match mode {
+        ConsoleSessionMode::Inherit => {}
+        ConsoleSessionMode::DetachedSession => unsafe {
+            let _ = libc::setsid();
+        },
+        ConsoleSessionMode::ControllingTty => unsafe {
+            let _ = libc::setsid();
+            let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0 as libc::c_int);
+        },
     }
 }
 

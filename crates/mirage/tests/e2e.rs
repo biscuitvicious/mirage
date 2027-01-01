@@ -9,6 +9,8 @@ define_alpine_test_template!();
 
 #[path = "e2e/bench.rs"]
 mod bench;
+#[path = "e2e/boot.rs"]
+mod boot;
 #[path = "e2e/bootstrap.rs"]
 mod bootstrap;
 #[path = "e2e/console.rs"]

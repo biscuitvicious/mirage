@@ -64,6 +64,46 @@ fn read_proc_sig_masks(host_tid: i32) -> Option<ProcSigMasks> {
     parse_proc_status_sig_masks(&contents)
 }
 
+fn parse_proc_syscall_sigtimedwait_ptr(contents: &str) -> Option<u64> {
+    let mut parts = contents.split_whitespace();
+    let nr: i64 = parts.next()?.parse().ok()?;
+    if nr != Sysnr::rt_sigtimedwait.id() as i64 {
+        return None;
+    }
+    let arg0_hex = parts.next()?.strip_prefix("0x")?;
+    u64::from_str_radix(arg0_hex, 16).ok()
+}
+
+/// Returns `true` when `host_tid` is currently blocked inside
+/// `rt_sigtimedwait(these, ...)` waiting on a sigset that includes `sig`
+/// (BusyBox 1.38 `/sbin/init` receives `SIGUSR1`/`SIGUSR2`/`SIGTERM` this way
+/// without installing `rt_sigaction` handlers or leaving `SigBlk` set).
+fn is_waiting_for_sig_in_sigtimedwait(host_tid: i32, sig: i32) -> bool {
+    if !(1..=64).contains(&sig) {
+        return false;
+    }
+    let Ok(contents) = std::fs::read_to_string(format!("/proc/{host_tid}/syscall")) else {
+        return false;
+    };
+    let Some(arg0) = parse_proc_syscall_sigtimedwait_ptr(&contents) else {
+        return false;
+    };
+    let mut buf = [0u8; 8];
+    let n = nix::sys::uio::process_vm_readv(
+        Pid::from_raw(host_tid),
+        &mut [std::io::IoSliceMut::new(&mut buf)],
+        &[nix::sys::uio::RemoteIoVec {
+            base: arg0 as usize,
+            len: 8,
+        }],
+    );
+    if !matches!(n, Ok(8)) {
+        return false;
+    }
+    let mask = u64::from_ne_bytes(buf);
+    (mask & (1u64 << (sig - 1))) != 0
+}
+
 fn is_harmless_default_signal(sig: i32) -> bool {
     matches!(
         sig,
@@ -108,12 +148,15 @@ fn should_suppress_pid1_kill(
         return false;
     }
     if specific_host_tid.is_some() {
-        return !masks.is_blocked(sig);
+        return !masks.is_blocked(sig) && !is_waiting_for_sig_in_sigtimedwait(query_tid, sig);
     }
     // Process-directed kill(1, sig): if any alive thread in PID 1 has `sig`
-    // blocked, let the kernel queue it for sigwait/signalfd.
+    // blocked or is waiting for `sig` in `rt_sigtimedwait(2)`, let the kernel
+    // queue/deliver it for sigwait/signalfd (including BusyBox `/sbin/init`).
     for tid in pid_map.alive_host_tids_for_guest_tgid(1) {
-        if read_proc_sig_masks(tid).is_some_and(|m| m.is_blocked(sig)) {
+        if read_proc_sig_masks(tid).is_some_and(|m| m.is_blocked(sig))
+            || is_waiting_for_sig_in_sigtimedwait(tid, sig)
+        {
             return false;
         }
     }
@@ -503,5 +546,23 @@ SigCgt:\t8000000000000004
             Some(caught_term)
         ));
         assert!(!should_drop_stopped_pid1_inner(libc::SIGTERM, None, None));
+    }
+
+    #[test]
+    fn test_parse_proc_syscall_sigtimedwait_ptr() {
+        let nr = Sysnr::rt_sigtimedwait.id();
+        assert_eq!(
+            parse_proc_syscall_sigtimedwait_ptr(&format!("{nr} 0x7f439f897628 0x0 0x0 0x8")),
+            Some(0x7f43_9f89_7628)
+        );
+        assert_eq!(
+            parse_proc_syscall_sigtimedwait_ptr(&format!("{} 0x1000 0x0", nr + 1)),
+            None
+        );
+        assert_eq!(parse_proc_syscall_sigtimedwait_ptr("running"), None);
+        assert_eq!(
+            parse_proc_syscall_sigtimedwait_ptr(&format!("{nr} not_hex")),
+            None
+        );
     }
 }

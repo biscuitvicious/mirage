@@ -1,4 +1,4 @@
-use tracing::{debug, error};
+use tracing::debug;
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
@@ -33,7 +33,7 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     };
 
     let Ok(fd) = syscall.result else {
-        error!(
+        debug!(
             errno = %syscall.result.unwrap_err(),
             open_guest_path = %open_guest_path.display(),
             "open failed"

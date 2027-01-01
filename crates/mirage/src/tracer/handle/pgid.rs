@@ -29,6 +29,16 @@ fn tty_key_for_fd(host_tid: i32, fd: i32) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.rdev()))
 }
 
+/// Returns `true` when `host_tgid` runs in its own session distinct from the
+/// tracer's session (e.g. created by `--console` `setsid()`), meaning real
+/// `setpgid` and `TIOCSPGRP` updates cannot affect the host terminal.
+fn is_detached_guest_session(host_tgid: i32) -> bool {
+    // SAFETY: `getsid` is a side-effect-free query.
+    let guest_sid = unsafe { libc::getsid(host_tgid) };
+    let tracer_sid = unsafe { libc::getsid(0) };
+    guest_sid > 0 && tracer_sid > 0 && guest_sid != tracer_sid
+}
+
 /// Handles `getpgrp`, `getpgid`, `getsid`, `setpgid`, and `setsid` entry in
 /// `--init` mode.
 ///
@@ -62,9 +72,35 @@ pub fn pgid_sid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
         Sysnr::setpgid => {
             let pid = syscall.args[0] as i32;
             let pgid = syscall.args[1] as i32;
-            let res = pid_map.lock().setpgid(host_tid, pid, pgid).map(|()| 0u64);
+            let (res, forward_target) = {
+                let mut map = pid_map.lock();
+                // Compute host target IDs BEFORE `map.setpgid` updates `guest_pgid`.
+                let forward_target = map.get_by_host(host_tid).and_then(|caller| {
+                    let target_guest_pid = if pid == 0 { caller.guest_tgid } else { pid };
+                    let target_host_tgid = map.alive_host_tgid_for_guest(target_guest_pid)?;
+                    let new_guest_pgid = if pgid == 0 { target_guest_pid } else { pgid };
+                    let target_host_pgid = if new_guest_pgid == target_guest_pid {
+                        target_host_tgid
+                    } else {
+                        map.host_pgid_for_guest_pgid(new_guest_pgid)?
+                    };
+                    Some((target_host_tgid, target_host_pgid))
+                });
+                let res = map.setpgid(host_tid, pid, pgid).map(|()| 0u64);
+                (res, forward_target)
+            };
             trace!(host_tid, pid, pgid, ?res, "Handled virtual setpgid");
-            super::suppress(thread, syscall, res)
+            if res.is_ok()
+                && is_detached_guest_session(thread.tgid)
+                && let Some((ht, hp)) = forward_target
+            {
+                super::rewrite_entry_args(thread, syscall, |args| {
+                    args[0] = ht as u64;
+                    args[1] = hp as u64;
+                })
+            } else {
+                super::suppress(thread, syscall, res)
+            }
         }
         Sysnr::setsid => {
             let check = pid_map.lock().can_setsid(host_tid);
@@ -126,19 +162,33 @@ pub fn ioctl_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 return Ok(());
             };
             let guest_pgid = i32::from_ne_bytes(bytes.try_into().unwrap());
-            if let Err(e) = pid_map
-                .lock()
-                .validate_tiocspgrp(thread.pid.as_raw(), guest_pgid)
-            {
-                return super::suppress(thread, syscall, Err(e));
-            }
+            let detached = is_detached_guest_session(thread.tgid);
+            let host_pgid = {
+                let map = pid_map.lock();
+                if let Err(e) = map.validate_tiocspgrp(thread.pid.as_raw(), guest_pgid) {
+                    return super::suppress(thread, syscall, Err(e));
+                }
+                detached
+                    .then(|| map.host_pgid_for_guest_pgid(guest_pgid))
+                    .flatten()
+            };
             let scratch = super::scratch::allocate_scratch_memory(thread, syscall, 4)?;
             syscall.tracked.tiocspgrp =
                 tty_key_for_fd(thread.pid.as_raw(), fd).map(|key| (key, guest_pgid));
-            super::rewrite_entry_args(thread, syscall, |args| {
-                args[1] = TIOCGPGRP_U64;
-                args[2] = scratch.addr();
-            })
+            if detached && let Some(hpgid) = host_pgid {
+                thread
+                    .tracee
+                    .memory
+                    .write_bytes(scratch.addr(), &hpgid.to_ne_bytes())?;
+                super::rewrite_entry_args(thread, syscall, |args| {
+                    args[2] = scratch.addr();
+                })
+            } else {
+                super::rewrite_entry_args(thread, syscall, |args| {
+                    args[1] = TIOCGPGRP_U64;
+                    args[2] = scratch.addr();
+                })
+            }
         }
         _ => Ok(()),
     }
@@ -203,5 +253,11 @@ mod tests {
     fn test_tty_key_for_fd_negative_and_invalid() {
         assert_eq!(tty_key_for_fd(std::process::id() as i32, -1), None);
         assert_eq!(tty_key_for_fd(std::process::id() as i32, 99999), None);
+    }
+
+    #[test]
+    fn test_is_detached_guest_session_self_and_invalid() {
+        assert!(!is_detached_guest_session(std::process::id() as i32));
+        assert!(!is_detached_guest_session(-1));
     }
 }
