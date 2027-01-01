@@ -715,6 +715,7 @@ pub fn exec_event_stop(
     let reified_base = syscall.tracked.reified_proc_fd_base.take();
 
     syscall.reset();
+    thread.work.pending.aarch64_restart_arg0s.clear();
 
     if let Some(base) = reified_base {
         let drop_len = base.min(thread.work.reified_proc_fds.len());

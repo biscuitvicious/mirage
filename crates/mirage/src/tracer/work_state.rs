@@ -107,9 +107,12 @@ pub struct WorkState {
 ///
 /// Modern `arm64` kernels sync `pt_regs.orig_x0 = regs[0]` after entry stop and
 /// do not expose `orig_x0` to `PTRACE_SETREGSET`, so `do_signal()` restarts the
-/// syscall with `x0 = rewritten_arg0`. When the next entry stop matches
-/// `(nr, state, rewritten_arg0)`, `handle.rs` restores `original_arg0` before
-/// decoding or running handlers.
+/// syscall with `x0 = rewritten_arg0`. Because a signal handler and
+/// `rt_sigreturn` may run intervening syscalls before the restart re-enters,
+/// entries are kept on a bounded per-thread stack until a subsequent entry stop
+/// matches `(nr, state, rewritten_arg0)` (restoring `original_arg0` and
+/// truncating inner frames), hits the same `(nr, state)` with a different
+/// `arg0` (pruning the stale entry), or `execve` clears the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Aarch64RestartArg0 {
     /// Syscall number whose `arg0` was rewritten.
@@ -149,9 +152,11 @@ pub struct PendingWorkState {
     /// `schedule_tail()` wrote `host_tid`, before any child user instruction).
     pub child_settid: Option<(u64, i32)>,
 
-    /// Saved `arg0` recovery state for an `aarch64` syscall returning a kernel
-    /// restart errno (`-ERESTARTSYS`..`-ERESTART_RESTARTBLOCK`).
-    pub aarch64_restart_arg0: Option<Aarch64RestartArg0>,
+    /// Bounded stack of saved `arg0` recovery entries for `aarch64` syscalls
+    /// returning a kernel restart errno (`-ERESTARTSYS`..`-ERESTART_RESTARTBLOCK`).
+    /// Preserved across intervening signal-handler syscalls and `rt_sigreturn`,
+    /// pruned on same-`(nr, state)` mismatches, and cleared on `execve`.
+    pub aarch64_restart_arg0s: Vec<Aarch64RestartArg0>,
 
     /// Exit status captured when exit_group() is called.
     pub exit_group_status: Option<i32>,

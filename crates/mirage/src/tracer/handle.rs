@@ -73,7 +73,7 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     let _ = span.enter();
 
     if let Some(restored_arg0) =
-        apply_aarch64_restart_arg0(&mut thread.work.pending.aarch64_restart_arg0, syscall)
+        apply_aarch64_restart_arg0(&mut thread.work.pending.aarch64_restart_arg0s, syscall)
     {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         regs.with(|r| r.syscall.args[0] = restored_arg0)?;
@@ -386,22 +386,55 @@ fn rewritten_arg0_of(syscall: &CurrentSyscall) -> Option<u64> {
     })
 }
 
-/// Consumes any pending `aarch64` restart `arg0` snapshot; if the current
-/// entry stop matches `(nr, state, rewritten_arg0)`, restores `syscall.args[0]`
-/// to the guest's original value and returns it so `EntryStop` registers are
-/// updated too.
+/// Maximum number of pending `aarch64` restart `arg0` recovery entries kept
+/// per thread. Prevents unbounded growth if non-`SA_RESTART` `EINTR`s or
+/// `siglongjmp`s leave entries unmatched across many distinct call sites.
+#[cfg(any(target_arch = "aarch64", test))]
+const MAX_AARCH64_RESTART_ARG0S: usize = 1024;
+
+/// Pushes an `aarch64` restart `arg0` recovery entry onto the per-thread stack,
+/// deduplicating any existing entry for the same `(nr, state)` and evicting the
+/// oldest entry when the stack reaches [`MAX_AARCH64_RESTART_ARG0S`].
+#[cfg(any(target_arch = "aarch64", test))]
+fn record_aarch64_restart_arg0(
+    pending: &mut Vec<super::work_state::Aarch64RestartArg0>,
+    entry: super::work_state::Aarch64RestartArg0,
+) {
+    pending.retain(|e| !(e.nr == entry.nr && e.state == entry.state));
+    if pending.len() >= MAX_AARCH64_RESTART_ARG0S {
+        pending.remove(0);
+    }
+    pending.push(entry);
+}
+
+/// Checks the pending `aarch64` restart `arg0` stack from top to bottom for a
+/// matching `(nr, state)`:
+/// - If `rewritten_arg0` matches `syscall.args[0]`, restores `original_arg0`,
+///   truncates that entry and any inner entries above it, and returns
+///   `Some(original_arg0)` so `EntryStop` registers are updated too.
+/// - If `syscall.args[0]` differs, the interrupted syscall did not restart
+///   (e.g. non-`SA_RESTART` `EINTR` or `siglongjmp`), so truncates the stale
+///   entry (and any inner entries above it) without mutating `syscall.args[0]`.
+/// - If no entry matches `(nr, state)`, leaves the stack untouched so
+///   intervening signal-handler syscalls and `rt_sigreturn` cannot discard an
+///   outer restart entry.
 fn apply_aarch64_restart_arg0(
-    pending: &mut Option<super::work_state::Aarch64RestartArg0>,
+    pending: &mut Vec<super::work_state::Aarch64RestartArg0>,
     syscall: &mut CurrentSyscall,
 ) -> Option<u64> {
-    let restart = pending.take()?;
-    if syscall.nr == restart.nr
-        && syscall.state == restart.state
-        && syscall.args[0] == restart.rewritten_arg0
-    {
-        syscall.args[0] = restart.original_arg0;
-        Some(restart.original_arg0)
+    if pending.is_empty() {
+        return None;
+    }
+    let idx = pending
+        .iter()
+        .rposition(|e| e.nr == syscall.nr && e.state == syscall.state)?;
+    if pending[idx].rewritten_arg0 == syscall.args[0] {
+        let original = pending[idx].original_arg0;
+        syscall.args[0] = original;
+        pending.truncate(idx);
+        Some(original)
     } else {
+        pending.truncate(idx);
         None
     }
 }
@@ -438,13 +471,15 @@ fn restore_syscall_arg_registers(
         if is_kernel_restart_rval(native.regs[0] as i64)
             && let Some(rewritten_arg0) = rewritten_arg0_of(syscall)
         {
-            thread.work.pending.aarch64_restart_arg0 =
-                Some(super::work_state::Aarch64RestartArg0 {
+            record_aarch64_restart_arg0(
+                &mut thread.work.pending.aarch64_restart_arg0s,
+                super::work_state::Aarch64RestartArg0 {
                     nr: syscall.nr,
                     state: syscall.state,
                     rewritten_arg0,
                     original_arg0: syscall.args[0],
-                });
+                },
+            );
         }
         // On aarch64, x0 carries the syscall return value and MUST NOT be
         // overwritten; x1..x5 are callee-preserved across syscalls.
@@ -606,38 +641,122 @@ mod tests {
             pc: 0x100,
             sp: 0x200,
         };
-        let restart = Aarch64RestartArg0 {
+        let other_state = ProgramState {
+            pc: 0x104,
+            sp: 0x200,
+        };
+        let outer = Aarch64RestartArg0 {
             nr: wait4,
             state,
             rewritten_arg0: 12345,
             original_arg0: 4,
         };
+        let inner = Aarch64RestartArg0 {
+            nr: openat,
+            state: ProgramState {
+                pc: 0x300,
+                sp: 0x180,
+            },
+            rewritten_arg0: 0x7000,
+            original_arg0: 0x4000,
+        };
 
-        // Matching restart restores original arg0 and consumes pending state.
-        let mut pending = Some(restart);
+        // Empty stack fast path.
+        let mut pending = Vec::new();
         let mut sc = CurrentSyscall::new(wait4, [12345, 0, 0, 0, 0, 0], state);
-        assert_eq!(apply_aarch64_restart_arg0(&mut pending, &mut sc), Some(4));
-        assert_eq!(sc.args[0], 4);
-        assert!(pending.is_none());
+        assert_eq!(apply_aarch64_restart_arg0(&mut pending, &mut sc), None);
+        assert_eq!(sc.args[0], 12345);
 
-        // Mismatched nr, state, or arg0 discards pending without mutating args[0].
+        // Intervening rt_sigreturn and unrelated syscalls (or same nr at a
+        // different call site) preserve the outer restart entry until wait4
+        // actually re-enters.
+        let mut pending = vec![outer];
         for (nr, st, a0) in [
+            (rt_sigreturn, other_state, 0),
+            (getpid, other_state, 0),
             (waitid, state, 12345),
-            (
-                wait4,
-                ProgramState {
-                    pc: 0x104,
-                    sp: 0x200,
-                },
-                12345,
-            ),
-            (wait4, state, 777),
+            (wait4, other_state, 12345),
         ] {
-            let mut pending = Some(restart);
             let mut sc = CurrentSyscall::new(nr, [a0, 0, 0, 0, 0, 0], st);
             assert_eq!(apply_aarch64_restart_arg0(&mut pending, &mut sc), None);
             assert_eq!(sc.args[0], a0);
-            assert!(pending.is_none());
+            assert_eq!(pending, vec![outer]);
         }
+        let mut sc = CurrentSyscall::new(wait4, [12345, 0, 0, 0, 0, 0], state);
+        assert_eq!(apply_aarch64_restart_arg0(&mut pending, &mut sc), Some(4));
+        assert_eq!(sc.args[0], 4);
+        assert!(pending.is_empty());
+
+        // Nested signal restarts: inner pops first, outer survives and pops second.
+        let mut pending = vec![outer, inner];
+        let mut sc_inner = CurrentSyscall::new(openat, [0x7000, 0, 0, 0, 0, 0], inner.state);
+        assert_eq!(
+            apply_aarch64_restart_arg0(&mut pending, &mut sc_inner),
+            Some(0x4000)
+        );
+        assert_eq!(pending, vec![outer]);
+        let mut sc_outer = CurrentSyscall::new(wait4, [12345, 0, 0, 0, 0, 0], state);
+        assert_eq!(
+            apply_aarch64_restart_arg0(&mut pending, &mut sc_outer),
+            Some(4)
+        );
+        assert!(pending.is_empty());
+
+        // Outer match after inner frame unwind (e.g. siglongjmp) truncates inner.
+        let mut pending = vec![outer, inner];
+        let mut sc_outer = CurrentSyscall::new(wait4, [12345, 0, 0, 0, 0, 0], state);
+        assert_eq!(
+            apply_aarch64_restart_arg0(&mut pending, &mut sc_outer),
+            Some(4)
+        );
+        assert!(pending.is_empty());
+
+        // Same (nr, state) with a fresh arg0 prunes the stale entry (and any
+        // inner entries above it) without mutating args[0].
+        let mut pending = vec![outer, inner];
+        let mut sc_fresh = CurrentSyscall::new(wait4, [777, 0, 0, 0, 0, 0], state);
+        assert_eq!(
+            apply_aarch64_restart_arg0(&mut pending, &mut sc_fresh),
+            None
+        );
+        assert_eq!(sc_fresh.args[0], 777);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn test_record_aarch64_restart_arg0_dedups_and_caps() {
+        let mut pending = Vec::new();
+        let make = |i: u64| Aarch64RestartArg0 {
+            nr: wait4,
+            state: ProgramState {
+                pc: 0x100 + i * 4,
+                sp: 0x200,
+            },
+            rewritten_arg0: 10_000 + i,
+            original_arg0: i,
+        };
+
+        // Deduplicates an existing (nr, state) entry and moves it to the top.
+        let e0 = make(0);
+        let e1 = make(1);
+        let mut e0_new = e0;
+        e0_new.rewritten_arg0 = 99_999;
+        e0_new.original_arg0 = 42;
+        record_aarch64_restart_arg0(&mut pending, e0);
+        record_aarch64_restart_arg0(&mut pending, e1);
+        record_aarch64_restart_arg0(&mut pending, e0_new);
+        assert_eq!(pending, vec![e1, e0_new]);
+
+        // Enforces MAX_AARCH64_RESTART_ARG0S by evicting the oldest entry.
+        pending.clear();
+        for i in 0..=(MAX_AARCH64_RESTART_ARG0S as u64) {
+            record_aarch64_restart_arg0(&mut pending, make(i));
+        }
+        assert_eq!(pending.len(), MAX_AARCH64_RESTART_ARG0S);
+        assert_eq!(pending[0].original_arg0, 1);
+        assert_eq!(
+            pending.last().unwrap().original_arg0,
+            MAX_AARCH64_RESTART_ARG0S as u64
+        );
     }
 }

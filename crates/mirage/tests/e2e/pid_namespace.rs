@@ -367,6 +367,9 @@ extern "C" fn sigchld_handler(
     info: *mut libc::siginfo_t,
     _ucontext: *mut libc::c_void,
 ) {
+    // Exercise an intervening seccomp-traced syscall inside an SA_RESTART
+    // handler (guards against clobbering pending aarch64 orig_x0 restarts).
+    let _ = unsafe { sys::getpid() };
     if !info.is_null() {
         let info = unsafe { &*info };
         SIG_CHLD_PID.store(unsafe { info.si_pid() }, Ordering::Release);
@@ -671,11 +674,12 @@ fn test_init_mode_kill_tkill_tgkill_and_siginfo_si_pid(#[case] gauntlet: Gauntle
         p.expect_sys_ok("kill(-1, SIGTERM)", unsafe { sys::kill(-1, libc::SIGTERM) });
         for k in kids {
             let mut st = 0i32;
-            unsafe { libc::waitpid(k, &mut st, 0) };
+            let waited = unsafe { libc::waitpid(k, &mut st, 0) };
+            let wait_err = io::Error::last_os_error();
             p.check(
                 "broadcast child killed by SIGTERM",
-                libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGTERM,
-                format!("child host_pid={k} raw_status={st:#x}"),
+                waited == k && libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGTERM,
+                format!("child guest_pid={k} waited={waited} errno={wait_err} raw_status={st:#x}"),
             );
         }
     })?;
