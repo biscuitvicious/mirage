@@ -1155,16 +1155,31 @@ fn test_resolve_host_workdir_branches() {
 
 #[test]
 fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
+    use std::os::unix::fs::PermissionsExt;
+
     let tmp = tempfile::tempdir().unwrap();
     let root_dir = tmp.path().join("root");
     let fake_sys = tmp.path().join("sys");
+    let fake_dev = tmp.path().join("dev");
     let user_data = tmp.path().join("data");
     let user_tmp = tmp.path().join("user_tmp");
-    for d in [&root_dir, &fake_sys, &user_data, &user_tmp] {
+    for d in [
+        &root_dir,
+        &fake_sys,
+        &fake_dev,
+        &fake_dev.join("pts"),
+        &user_data,
+        &user_tmp,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
+    for f in ["null", "zero", "sda"] {
+        std::fs::write(fake_dev.join(f), b"").unwrap();
+    }
 
-    // 1. With /sys present and no user /tmp override: root, /proc, /sys:ro, /dev, Mount::Scratch at /tmp, then user mounts.
+    // 1. With /sys present and no user /dev or /tmp override: root, /proc,
+    //    /sys:ro, minimal /dev (excluding non-allowlisted `sda`), /dev/shm,
+    //    Mount::Scratch at /tmp, then user mounts.
     let mounts = expand_rootfs_mounts(
         Mount::Bind {
             mount_point: PathBuf::from("/"),
@@ -1177,6 +1192,7 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             mode: Some(super::super::vfs::AccessMode::ReadOnly),
         }],
         &fake_sys,
+        &fake_dev,
     )
     .unwrap();
     let mount_points: Vec<&Path> = mounts.iter().map(|m| m.mount_point()).collect();
@@ -1187,10 +1203,15 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             Path::new("/proc"),
             Path::new("/sys"),
             Path::new("/dev"),
+            Path::new("/dev/null"),
+            Path::new("/dev/zero"),
+            Path::new("/dev/pts"),
+            Path::new("/dev/shm"),
             Path::new("/tmp"),
             Path::new("/data"),
         ]
     );
+    assert!(!mount_points.contains(&Path::new("/dev/sda")));
     assert_eq!(
         mounts[1],
         Mount::Proc {
@@ -1206,13 +1227,34 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         }
     );
     assert_eq!(
+        mounts[3],
+        Mount::Scratch {
+            mount_point: PathBuf::from("/dev"),
+        }
+    );
+    assert_eq!(
         mounts[4],
+        Mount::Bind {
+            mount_point: PathBuf::from("/dev/null"),
+            host: fake_dev.join("null"),
+            mode: Some(super::super::vfs::AccessMode::ReadWrite),
+        }
+    );
+    assert_eq!(
+        mounts[7],
+        Mount::Scratch {
+            mount_point: PathBuf::from("/dev/shm"),
+        }
+    );
+    assert_eq!(
+        mounts[8],
         Mount::Scratch {
             mount_point: PathBuf::from("/tmp"),
         }
     );
 
-    // Building VFS from expanded mounts creates and owns the scratch tempdir; dropping VFS deletes it.
+    // Building VFS + seed_minimal_dev sets mode 0755 and creates standard symlinks;
+    // dropping VFS deletes all scratch tempdirs.
     let vfs = VFS::from_mounts(
         mounts,
         Shared::new(ProgramStats::default()),
@@ -1220,6 +1262,34 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         false,
     )
     .unwrap();
+    seed_minimal_dev(&vfs).unwrap();
+    let dev_host = vfs
+        .resolve(
+            Path::new("/dev"),
+            super::super::vfs::Intent::Read,
+            super::super::vfs::Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap()
+        .host_path()
+        .unwrap()
+        .to_path_buf();
+    assert_eq!(
+        std::fs::metadata(&dev_host).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        assert_eq!(
+            std::fs::read_link(dev_host.join(name)).unwrap(),
+            Path::new(target)
+        );
+    }
+
     let tmp_host = vfs
         .resolve(
             Path::new("/tmp"),
@@ -1233,9 +1303,11 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         .to_path_buf();
     assert!(tmp_host.is_dir());
     drop(vfs);
+    assert!(!dev_host.exists());
     assert!(!tmp_host.exists());
 
-    // 2. With /sys missing and user /tmp override: omits /sys and skips Mount::Scratch.
+    // 2. With /sys missing and user /dev + /tmp overrides: omits /sys, skips
+    //    minimal /dev and Mount::Scratch at /tmp.
     let missing_sys = tmp.path().join("no_such_sys");
     let mounts = expand_rootfs_mounts(
         Mount::Bind {
@@ -1243,12 +1315,20 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             host: root_dir.clone(),
             mode: None,
         },
-        vec![Mount::Bind {
-            mount_point: PathBuf::from("/tmp"),
-            host: user_tmp,
-            mode: None,
-        }],
+        vec![
+            Mount::Identity {
+                mount_point: PathBuf::from("/dev"),
+                host: fake_dev.clone(),
+                mode: None,
+            },
+            Mount::Bind {
+                mount_point: PathBuf::from("/tmp"),
+                host: user_tmp,
+                mode: None,
+            },
+        ],
         &missing_sys,
+        &fake_dev,
     )
     .unwrap();
     let mount_points: Vec<&Path> = mounts.iter().map(|m| m.mount_point()).collect();
@@ -1271,6 +1351,7 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             },
             vec![],
             &missing_sys,
+            &fake_dev,
         )
         .is_err()
     );
@@ -1283,6 +1364,7 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             },
             vec![],
             &missing_sys,
+            &fake_dev,
         )
         .is_err()
     );

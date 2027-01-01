@@ -297,6 +297,11 @@ pub struct TrackedSyscallState {
     /// so the exit handler can OR `ST_RDONLY` into `f_flags`.
     pub statfs_is_ro: bool,
 
+    /// Set at `statfs` entry when the resolved target's mount specifies a
+    /// synthesized Linux `f_type` magic value (preserving host `f_type` when
+    /// `None`).
+    pub statfs_f_type: Option<i64>,
+
     /// Guest path of the binary being exec'd, saved at execve entry. Moved to
     /// `MmState::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
     pub exec_guest_path: Option<PathBuf>,

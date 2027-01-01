@@ -184,17 +184,19 @@ pub fn fstat_synthetic_entry(
     Ok(ControlFlow::Break(()))
 }
 
-/// Writes a synthetic `tmpfs` `struct statfs` to `buf_ptr` and suppresses the
-/// syscall with `Ok(0)` (or `Err(EFAULT)` if `buf_ptr` is unmapped/null).
+/// Writes a synthetic `struct statfs` with the given `f_type` magic to
+/// `buf_ptr` and suppresses the syscall with `Ok(0)` (or `Err(EFAULT)` if
+/// `buf_ptr` is unmapped/null).
 pub(super) fn write_synthetic_statfs_entry(
     thread: &TracedThread,
     syscall: &mut CurrentSyscall,
     buf_ptr: u64,
     is_read_only: bool,
+    f_type: i64,
 ) -> Result<()> {
     let f_flags = ST_VALID | if is_read_only { ST_RDONLY } else { 0 };
     let sfs = statfs {
-        f_type: 0x0102_1994, // TMPFS_MAGIC
+        f_type,
         f_bsize: 4096,
         f_blocks: 1_048_576,
         f_bfree: 1_048_576,
@@ -219,7 +221,8 @@ pub(super) fn write_synthetic_statfs_entry(
         syscall = %syscall.nr,
         buf_ptr = %util::fmt::Hex(buf_ptr),
         is_read_only,
-        "STATFS: Returning synthetic tmpfs statfs"
+        f_type = %util::fmt::Hex(f_type as u64),
+        "STATFS: Returning synthetic statfs"
     );
     super::suppress(thread, syscall, Ok(0))?;
     Ok(())
@@ -242,61 +245,80 @@ pub fn fstatfs_synthetic_entry(
     }
 
     let cwd = thread.env.cwd();
-    let is_read_only = virtual_path.as_deref().is_none_or(|p| {
-        let vfs = thread.vfs_view();
-        let entry_writable = vfs
-            .resolve(
-                p,
-                crate::tracer::vfs::Intent::Read,
-                crate::tracer::vfs::Links::Stop,
-                &cwd,
+    let (is_read_only, f_type) = match virtual_path.as_deref() {
+        Some(p) => {
+            let vfs = thread.vfs_view();
+            let entry_writable = vfs
+                .resolve(
+                    p,
+                    crate::tracer::vfs::Intent::Read,
+                    crate::tracer::vfs::Links::Stop,
+                    &cwd,
+                )
+                .ok()
+                .and_then(|r| r.virtual_entry().map(|v| v.writable))
+                .unwrap_or(false);
+            (
+                !entry_writable && !vfs.has_writable_mount_below(p),
+                vfs.synthetic_statfs_f_type(p, &cwd),
             )
-            .ok()
-            .and_then(|r| r.virtual_entry().map(|v| v.writable))
-            .unwrap_or(false);
-        !entry_writable && !vfs.has_writable_mount_below(p)
-    });
-    write_synthetic_statfs_entry(thread, syscall, syscall.args[1], is_read_only)?;
+        }
+        None => (true, crate::tracer::vfs::TMPFS_MAGIC),
+    };
+    write_synthetic_statfs_entry(thread, syscall, syscall.args[1], is_read_only, f_type)?;
     Ok(ControlFlow::Break(()))
 }
 
-/// Ensures `ST_RDONLY` is set in `struct statfs.f_flags` for `statfs`/`fstatfs`
-/// calls targeting read-only virtual mounts.
+/// Ensures `f_type` reflects virtual/`fstype_override` mount semantics and
+/// `ST_RDONLY` is set in `struct statfs.f_flags` for `statfs`/`fstatfs` calls
+/// targeting read-only virtual mounts.
 pub fn statfs_flags_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let Ok(0) = syscall.result else {
         return;
     };
 
-    let is_ro = match syscall.nr {
-        statfs => syscall.tracked.statfs_is_ro,
+    let (is_ro, f_type) = match syscall.nr {
+        statfs => (syscall.tracked.statfs_is_ro, syscall.tracked.statfs_f_type),
         fstatfs => {
             let fd = syscall.args[0];
             let files = thread.env.files.lock();
             match files.fd_paths.get(&fd) {
                 Some(path) => {
                     let cwd = thread.env.cwd();
-                    thread.vfs_view().is_read_only(path, &cwd).unwrap_or(false)
+                    let vfs = thread.vfs_view();
+                    (
+                        vfs.is_read_only(path, &cwd).unwrap_or(false),
+                        vfs.statfs_f_type(path, &cwd),
+                    )
                 }
-                None => false,
+                None => (false, None),
             }
         }
-        _ => false,
+        _ => (false, None),
     };
 
-    if !is_ro {
+    if !is_ro && f_type.is_none() {
         return;
     }
 
     let buf_ptr = syscall.args[1];
-    let flags_addr = buf_ptr + mem::offset_of!(statfs, f_flags) as u64;
-    match thread.tracee.memory.read_word(flags_addr) {
-        Ok(flags) => {
-            let updated = flags | (ST_RDONLY | ST_VALID) as u64;
-            if let Err(e) = thread.tracee.memory.write_word(flags_addr, updated) {
-                warn!(?e, "statfs ST_RDONLY rewrite failed");
-            }
+    if let Some(magic) = f_type {
+        let type_addr = buf_ptr + mem::offset_of!(statfs, f_type) as u64;
+        if let Err(e) = thread.tracee.memory.write_word(type_addr, magic as u64) {
+            warn!(?e, "statfs f_type rewrite failed");
         }
-        Err(e) => warn!(?e, "statfs f_flags read failed"),
+    }
+    if is_ro {
+        let flags_addr = buf_ptr + mem::offset_of!(statfs, f_flags) as u64;
+        match thread.tracee.memory.read_word(flags_addr) {
+            Ok(flags) => {
+                let updated = flags | (ST_RDONLY | ST_VALID) as u64;
+                if let Err(e) = thread.tracee.memory.write_word(flags_addr, updated) {
+                    warn!(?e, "statfs ST_RDONLY rewrite failed");
+                }
+            }
+            Err(e) => warn!(?e, "statfs f_flags read failed"),
+        }
     }
 }
 

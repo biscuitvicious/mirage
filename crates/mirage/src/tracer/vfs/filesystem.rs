@@ -39,6 +39,31 @@ use super::{
     resolve::{ResolveContext, is_in_upper},
 };
 
+// ── Linux statfs.f_type magic constants ────────────────────────────────────
+
+pub const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+pub const RAMFS_MAGIC: i64 = 0x8584_58f6;
+pub const SYSFS_MAGIC: i64 = 0x6265_6572;
+pub const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
+pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+pub const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// Maps a Linux filesystem type name (as stored in `fstype_override`) to its
+/// canonical `statfs.f_type` magic number.
+pub fn fstype_magic(fstype: &str) -> Option<i64> {
+    match fstype {
+        "proc" => Some(PROC_SUPER_MAGIC),
+        "tmpfs" | "devtmpfs" => Some(TMPFS_MAGIC),
+        "ramfs" => Some(RAMFS_MAGIC),
+        "sysfs" => Some(SYSFS_MAGIC),
+        "devpts" => Some(DEVPTS_SUPER_MAGIC),
+        "overlay" => Some(OVERLAYFS_SUPER_MAGIC),
+        "cgroup2" => Some(CGROUP2_SUPER_MAGIC),
+        _ => None,
+    }
+}
+
 // ── Trait ──────────────────────────────────────────────────────────────────
 
 /// Per-open dynamic context supplied to [`Filesystem::virtual_open_content`].
@@ -66,6 +91,29 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// mount points).
     fn fstype_override(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Synthesized Linux `statfs.f_type` magic value for this mount, or `None`
+    /// to preserve the underlying host filesystem's `f_type`.
+    fn statfs_f_type(&self) -> Option<i64> {
+        if let Some(ft) = self.fstype_override() {
+            return fstype_magic(ft);
+        }
+        match self.origin()? {
+            Mount::Proc { .. } => Some(PROC_SUPER_MAGIC),
+            Mount::Scratch { .. } | Mount::Empty { .. } => Some(TMPFS_MAGIC),
+            Mount::Overlay { .. } => Some(OVERLAYFS_SUPER_MAGIC),
+            Mount::Identity { mount_point, .. } => {
+                match mount_point.as_os_str().as_encoded_bytes() {
+                    b"/proc" => Some(PROC_SUPER_MAGIC),
+                    b"/sys" => Some(SYSFS_MAGIC),
+                    b"/dev" => Some(TMPFS_MAGIC),
+                    b"/dev/pts" => Some(DEVPTS_SUPER_MAGIC),
+                    _ => None,
+                }
+            }
+            Mount::Bind { .. } | Mount::Shadow { .. } | Mount::Absent { .. } => None,
+        }
     }
 
     /// Downcast support: lets callers `match` on the concrete filesystem type

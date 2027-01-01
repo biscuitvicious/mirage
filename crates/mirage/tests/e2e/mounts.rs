@@ -2182,3 +2182,139 @@ done
 
     Ok(())
 }
+
+/// Verifies `--rootfs` exposes a minimal container `/dev` baseline instead of
+/// the full host `/dev`: standard char devices, `/dev/pts`, isolated writable
+/// `/dev/shm`, `/dev/{fd,stdin,stdout,stderr}` symlinks, writable mode-755
+/// `/dev`, `--console` `/dev/{console,tty1}`, and explicit user `-m /dev:/dev`
+/// override precedence.
+#[test]
+fn test_rootfs_minimal_dev_layout_e2e() -> Result<()> {
+    const ALLOWED: &[&str] = &[
+        "null", "zero", "full", "random", "urandom", "tty", "pts", "ptmx", "shm", "fd", "stdin",
+        "stdout", "stderr", "console", "tty1",
+    ];
+    let extra_dev = fs::read_dir("/dev")?
+        .flatten()
+        .find_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            if !s.starts_with('.') && !ALLOWED.contains(&s) {
+                Some(s.to_string())
+            } else {
+                None
+            }
+        })
+        .expect("host /dev must contain at least one entry outside minimal allowlist");
+
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+
+    let shm_marker = format!("mirage_shm_iso_{}", std::process::id());
+    let custom_marker = format!("mirage_dev_custom_{}", std::process::id());
+
+    let script = format!(
+        r#"set -e
+# Standard char devices
+test -c /dev/null
+echo ok > /dev/null
+test -c /dev/zero
+test "$(head -c 8 /dev/zero | wc -c)" -eq 8
+test -c /dev/full
+! (echo x > /dev/full 2>/dev/null)
+test -c /dev/random
+test -r /dev/random
+test -c /dev/urandom
+test -r /dev/urandom
+test -c /dev/tty
+test -c /dev/ptmx
+
+# Directories
+test -d /dev/pts
+test -d /dev/shm
+printf 'iso' > /dev/shm/{shm_marker}
+
+# Symlinks
+test "$(readlink /dev/fd)" = /proc/self/fd
+test "$(readlink /dev/stdin)" = /proc/self/fd/0
+test "$(readlink /dev/stdout)" = /proc/self/fd/1
+test "$(readlink /dev/stderr)" = /proc/self/fd/2
+echo stdout_ok > /dev/stdout
+echo fd1_ok > /dev/fd/1
+
+# /dev itself is writable and mode 755
+test "$(stat -c '%a' /dev)" = 755
+printf 'x' > /dev/{custom_marker}
+rm -f /dev/{custom_marker}
+
+# Host extra device must NOT leak into minimal /dev
+! test -e /dev/{extra_dev}
+for name in $(ls -A /dev); do
+    case "$name" in
+        null|zero|full|random|urandom|tty|pts|ptmx|shm|fd|stdin|stdout|stderr) ;;
+        *) echo "UNEXPECTED_DEV:$name"; exit 1 ;;
+    esac
+done
+"#
+    );
+
+    let rootfs_g = base.with_rootfs(&alpine_path);
+    rootfs_g
+        .run_sh(&script)
+        .ok()
+        .stdout(|o| o.has_line("stdout_ok").has_line("fd1_ok"));
+
+    // Verify guest /dev/shm and /dev writes did not leak to host.
+    assert!(
+        !std::path::Path::new("/dev/shm").join(&shm_marker).exists(),
+        "/dev/shm write leaked to host"
+    );
+    assert!(
+        !std::path::Path::new("/dev").join(&custom_marker).exists(),
+        "/dev write leaked to host"
+    );
+
+    // Library `--rootfs` + ConsolePty exposes /dev/console and /dev/tty1.
+    let pty = mirage::ConsolePty::open()?;
+    let child = mirage::Mirage::new()
+        .rootfs(&alpine_path)
+        .uid(0)
+        .console_pty(&pty)?
+        .start(
+            "/bin/sh",
+            [
+                "-c",
+                &format!(
+                    "test -c /dev/console && test -c /dev/tty1 && test -c /dev/null && ! test -e /dev/{extra_dev} && echo console_dev_ok"
+                ),
+            ],
+        )?;
+    let mut pty_out = String::new();
+    let mut buf = [0u8; 4096];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !pty_out.contains("console_dev_ok") {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        match pty.read_timeout(&mut buf, rem.min(std::time::Duration::from_millis(50))) {
+            Ok(0) => continue,
+            Ok(n) => pty_out.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    let status = child.wait()?;
+    assert!(
+        status.success() && pty_out.contains("console_dev_ok"),
+        "console+minimal /dev check failed: status={status:?} pty_out={pty_out}"
+    );
+
+    // Explicit user -m /dev:/dev override wins and exposes host /dev/<extra>.
+    rootfs_g
+        .with_mount(MountSpec::identity("/dev"))
+        .run_sh(format!("test -e /dev/{extra_dev} && echo override_ok"))
+        .ok()
+        .stdout(|o| o.has_line("override_ok"));
+
+    Ok(())
+}

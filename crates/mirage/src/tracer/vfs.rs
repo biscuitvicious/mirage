@@ -7,7 +7,10 @@ pub mod readdir;
 pub mod resolve;
 mod view;
 
-pub use filesystem::{Filesystem, VirtualOpenContext};
+pub use filesystem::{
+    CGROUP2_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, Filesystem, OVERLAYFS_SUPER_MAGIC, PROC_SUPER_MAGIC,
+    RAMFS_MAGIC, SYSFS_MAGIC, TMPFS_MAGIC, VirtualOpenContext, fstype_magic,
+};
 pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind};
 pub use view::{VfsCaller, VfsView};
 

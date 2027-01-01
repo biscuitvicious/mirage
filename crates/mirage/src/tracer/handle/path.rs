@@ -1071,16 +1071,19 @@ fn auto_resolve_path_arg(
                     return Ok(());
                 }
                 statfs => {
-                    let is_ro = {
+                    let (is_ro, f_type) = {
                         let vfs = thread.vfs_view();
                         let entry_writable = resolved.virtual_entry().is_some_and(|v| v.writable);
-                        !entry_writable && !vfs.has_writable_mount_below(&guest_path)
+                        let is_ro = !entry_writable && !vfs.has_writable_mount_below(&guest_path);
+                        let f_type = vfs.synthetic_statfs_f_type(&resolved.guest_path, &cwd);
+                        (is_ro, f_type)
                     };
                     super::stat::write_synthetic_statfs_entry(
                         thread,
                         syscall,
                         syscall.args[1],
                         is_ro,
+                        f_type,
                     )?;
                     return Ok(());
                 }
@@ -1276,10 +1279,11 @@ fn auto_resolve_path_arg(
         }
 
         if syscall.nr == crate::registry::generated::Sysnr::statfs {
-            syscall.tracked.statfs_is_ro = thread
-                .vfs_view()
-                .is_read_only(&guest_path, &cwd)
+            let vfs = thread.vfs_view();
+            syscall.tracked.statfs_is_ro = vfs
+                .is_read_only(&resolved.guest_path, &cwd)
                 .unwrap_or(false);
+            syscall.tracked.statfs_f_type = vfs.statfs_f_type(&resolved.guest_path, &cwd);
         }
 
         if !resolved.post_mutations.is_empty() {

@@ -1806,6 +1806,205 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
     Ok(())
 }
 
+/// Verifies `statfs` and `fstatfs` synthesize accurate Linux `f_type` magic
+/// values across virtual, overlay, and `fstype_override` mounts while
+/// preserving host `f_type` on plain binds and `ST_RDONLY` on read-only mounts.
+#[apply(gauntlet_lib_test)]
+fn test_statfs_fstatfs_f_type_synthesis(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("statfs_ftype");
+    for sub in [
+        "m_tmpfs",
+        "m_ramfs",
+        "m_sysfs",
+        "m_devtmpfs",
+        "m_devpts",
+        "m_ovl",
+        "m_ro_tmpfs",
+        "ovl_lo",
+        "ovl_up",
+        "ovl_wk",
+    ] {
+        fs::create_dir_all(base.join(sub))?;
+    }
+    let host_bind_ftype = {
+        let mut hsfs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        let c_base = std::ffi::CString::new(base.to_string_lossy().as_bytes()).unwrap();
+        let rc = unsafe { libc::statfs(c_base.as_ptr(), hsfs.as_mut_ptr()) };
+        assert_eq!(rc, 0, "host statfs failed");
+        unsafe { hsfs.assume_init().f_type }
+    };
+
+    let gauntlet = gauntlet
+        .with_uid(0)
+        .with_init(true)
+        .with_mount(MountSpec::proc("/test_proc"))
+        .with_mount(MountSpec::scratch("/test_scratch"))
+        .with_mount(MountSpec::empty("/test_empty"))
+        .with_mount(
+            MountSpec::overlay("/test_ovl")
+                .lower(FsTree::new().file("hello.txt", "hi"))
+                .upper_empty(),
+        )
+        .with_mount(MountSpec::bind("/test_bind").host(&base))
+        .with_env("HOST_BIND_FTYPE", host_bind_ftype.to_string());
+
+    gauntlet_probe!(&gauntlet, |probe| {
+        use std::ffi::CString;
+
+        const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        const SYSFS_MAGIC: i64 = 0x6265_6572;
+        const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
+        const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+        const ST_RDONLY: i64 = 0x0001;
+        const MS_RDONLY: libc::c_ulong = 1;
+
+        let host_bind_ftype: i64 = std::env::var("HOST_BIND_FTYPE").unwrap().parse().unwrap();
+
+        let do_mount =
+            |src: &str, tgt: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>| {
+                let src_c = CString::new(src).unwrap();
+                let tgt_c = CString::new(tgt).unwrap();
+                let fst_c = CString::new(fstype).unwrap();
+                let dat_c = data.map(|s| CString::new(s).unwrap());
+                let rc = unsafe {
+                    libc::mount(
+                        src_c.as_ptr(),
+                        tgt_c.as_ptr(),
+                        fst_c.as_ptr(),
+                        flags,
+                        dat_c
+                            .as_ref()
+                            .map_or(std::ptr::null(), |s| s.as_ptr().cast()),
+                    )
+                };
+                if rc == 0 { Ok(()) } else { Err(Errno::last()) }
+            };
+
+        probe.expect_eq(
+            "mount tmpfs",
+            do_mount("tmpfs", "/test_bind/m_tmpfs", "tmpfs", 0, None),
+            Ok(()),
+        );
+        probe.expect_eq(
+            "mount ro tmpfs",
+            do_mount("tmpfs", "/test_bind/m_ro_tmpfs", "tmpfs", MS_RDONLY, None),
+            Ok(()),
+        );
+        probe.expect_eq(
+            "mount ramfs",
+            do_mount("ramfs", "/test_bind/m_ramfs", "ramfs", 0, None),
+            Ok(()),
+        );
+        probe.expect_eq(
+            "mount sysfs",
+            do_mount("sysfs", "/test_bind/m_sysfs", "sysfs", 0, None),
+            Ok(()),
+        );
+        probe.expect_eq(
+            "mount devtmpfs",
+            do_mount("devtmpfs", "/test_bind/m_devtmpfs", "devtmpfs", 0, None),
+            Ok(()),
+        );
+        probe.expect_eq(
+            "mount devpts",
+            do_mount("devpts", "/test_bind/m_devpts", "devpts", 0, None),
+            Ok(()),
+        );
+        probe.expect_eq(
+            "mount overlay",
+            do_mount(
+                "overlay",
+                "/test_bind/m_ovl",
+                "overlay",
+                0,
+                Some("lowerdir=/test_bind/ovl_lo,upperdir=/test_bind/ovl_up,workdir=/test_bind/ovl_wk"),
+            ),
+            Ok(()),
+        );
+
+        let mut check_pair = |path: &str, expected_type: i64, expect_ro: Option<bool>| {
+            let c_path = CString::new(path).unwrap();
+            let mut sfs = mirage::registry::ffi::statfs::default();
+            if let Err(e) = unsafe { sys::statfs(&c_path, &mut sfs) } {
+                probe.fail(format!("statfs({path}) failed: {e:?}"));
+                return;
+            }
+            if sfs.f_type != expected_type {
+                probe.fail(format!(
+                    "statfs({path}): expected f_type={expected_type:#x}, got {:#x}",
+                    sfs.f_type
+                ));
+            }
+            if let Some(ro) = expect_ro
+                && ((sfs.f_flags & ST_RDONLY) != 0) != ro
+            {
+                probe.fail(format!(
+                    "statfs({path}): expected ST_RDONLY={ro}, got f_flags={:#x}",
+                    sfs.f_flags
+                ));
+            }
+
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                probe.fail(format!(
+                    "open({path}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+                return;
+            }
+            let mut fsfs = mirage::registry::ffi::statfs::default();
+            let fres = unsafe { sys::fstatfs(fd, &mut fsfs) };
+            unsafe { libc::close(fd) };
+            if let Err(e) = fres {
+                probe.fail(format!("fstatfs({path}) failed: {e:?}"));
+                return;
+            }
+            if fsfs.f_type != expected_type {
+                probe.fail(format!(
+                    "fstatfs({path}): expected f_type={expected_type:#x}, got {:#x}",
+                    fsfs.f_type
+                ));
+            }
+            if let Some(ro) = expect_ro
+                && ((fsfs.f_flags & ST_RDONLY) != 0) != ro
+            {
+                probe.fail(format!(
+                    "fstatfs({path}): expected ST_RDONLY={ro}, got f_flags={:#x}",
+                    fsfs.f_flags
+                ));
+            }
+        };
+
+        for (path, magic, ro) in [
+            ("/test_proc", PROC_SUPER_MAGIC, Some(true)),
+            ("/test_proc/mounts", PROC_SUPER_MAGIC, Some(true)),
+            ("/test_scratch", TMPFS_MAGIC, Some(false)),
+            ("/test_empty", TMPFS_MAGIC, Some(true)),
+            ("/test_bind/m_tmpfs", TMPFS_MAGIC, Some(false)),
+            ("/test_bind/m_ro_tmpfs", TMPFS_MAGIC, Some(true)),
+            ("/test_bind/m_devtmpfs", TMPFS_MAGIC, Some(false)),
+            ("/test_bind/m_ramfs", RAMFS_MAGIC, Some(false)),
+            ("/test_bind/m_sysfs", SYSFS_MAGIC, Some(false)),
+            ("/test_bind/m_devpts", DEVPTS_SUPER_MAGIC, Some(false)),
+            ("/test_ovl", OVERLAYFS_SUPER_MAGIC, Some(false)),
+            ("/test_bind/m_ovl", OVERLAYFS_SUPER_MAGIC, Some(false)),
+            ("/test_bind", host_bind_ftype, Some(false)),
+        ] {
+            check_pair(path, magic, ro);
+        }
+
+        // Symlink resolution: statfs follows symlinks to the target mount.
+        let _ = std::os::unix::fs::symlink("/test_proc/mounts", "/test_bind/link_to_proc");
+        let _ = std::os::unix::fs::symlink("/test_bind/m_ramfs", "/test_bind/link_to_ramfs");
+        check_pair("/test_bind/link_to_proc", PROC_SUPER_MAGIC, None);
+        check_pair("/test_bind/link_to_ramfs", RAMFS_MAGIC, None);
+    })?;
+
+    Ok(())
+}
+
 /// `fchmodat2` must be registered and virtualized through VFS (CoW on writable
 /// overlays, `EROFS` on read-only mounts, `AT_SYMLINK_NOFOLLOW` via `Links::Stop`,
 /// and `AT_EMPTY_PATH` enforcing RO/synthetic FD policies).

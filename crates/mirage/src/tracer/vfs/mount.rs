@@ -1252,6 +1252,51 @@ impl VFS {
             .is_read_only(guest_path, cwd)
     }
 
+    /// Returns the synthesized Linux `statfs.f_type` magic value for the active
+    /// mount covering `guest_path` (resolved relative to `cwd`), or `None` to
+    /// preserve the host filesystem's `f_type`.
+    pub fn statfs_f_type(
+        &self,
+        guest_path: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> Option<i64> {
+        let p = guest_path.as_ref();
+        let abs = if p.is_absolute() {
+            super::normalize_path(p)
+        } else {
+            super::normalize_path(cwd.as_ref().join(p))
+        };
+        self.find_mount(&abs).and_then(|fs| fs.statfs_f_type())
+    }
+
+    /// Returns the synthesized Linux `statfs.f_type` magic value for a
+    /// host-less virtual entry or virtual ancestor directory at `guest_path`.
+    /// Virtual ancestors default to `TMPFS_MAGIC` so an `Overlay` root never
+    /// mislabels synthesized ancestors as `OVERLAYFS_SUPER_MAGIC`.
+    pub fn synthetic_statfs_f_type(
+        &self,
+        guest_path: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> i64 {
+        let p = guest_path.as_ref();
+        let abs = if p.is_absolute() {
+            super::normalize_path(p)
+        } else {
+            super::normalize_path(cwd.as_ref().join(p))
+        };
+        if let Some(fs) = self.find_mount(&abs) {
+            if matches!(fs.origin(), Some(Mount::Proc { .. }))
+                || fs.fstype_override() == Some("proc")
+            {
+                return super::PROC_SUPER_MAGIC;
+            }
+            if fs.fstype_override() == Some("cgroup2") {
+                return super::CGROUP2_SUPER_MAGIC;
+            }
+        }
+        super::TMPFS_MAGIC
+    }
+
     /// Check if a guest path IS an active, currently present mount point
     /// (exact match). Non-present mounts (e.g. `:absent` or an unmaterialized
     /// `:shadow` bind) return `false`.

@@ -1897,6 +1897,155 @@ fn test_clone_at_all_backends_and_fstype_override() {
 }
 
 #[test]
+fn test_fstype_magic_and_statfs_f_type_all_backends() {
+    use crate::tracer::vfs::{
+        CGROUP2_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, PROC_SUPER_MAGIC,
+        RAMFS_MAGIC, SYSFS_MAGIC, TMPFS_MAGIC, fstype_magic,
+    };
+
+    assert_eq!(fstype_magic("proc"), Some(PROC_SUPER_MAGIC));
+    assert_eq!(fstype_magic("tmpfs"), Some(TMPFS_MAGIC));
+    assert_eq!(fstype_magic("devtmpfs"), Some(TMPFS_MAGIC));
+    assert_eq!(fstype_magic("ramfs"), Some(RAMFS_MAGIC));
+    assert_eq!(fstype_magic("sysfs"), Some(SYSFS_MAGIC));
+    assert_eq!(fstype_magic("devpts"), Some(DEVPTS_SUPER_MAGIC));
+    assert_eq!(fstype_magic("overlay"), Some(OVERLAYFS_SUPER_MAGIC));
+    assert_eq!(fstype_magic("cgroup2"), Some(CGROUP2_SUPER_MAGIC));
+    assert_eq!(fstype_magic("ext4"), None);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("d");
+    let lower = tmp.path().join("lo");
+    let upper = tmp.path().join("up");
+    for d in [&dir, &lower, &upper] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cwd = tmp.path();
+
+    let mut vfs = VFS::default();
+    let proc_fs = Mount::Proc {
+        mount_point: PathBuf::from("/proc"),
+    }
+    .into_filesystem();
+    assert_eq!(proc_fs.statfs_f_type(), Some(PROC_SUPER_MAGIC));
+
+    let scratch_fs = Mount::Scratch {
+        mount_point: PathBuf::from("/scratch"),
+    }
+    .into_filesystem();
+    assert_eq!(scratch_fs.statfs_f_type(), Some(TMPFS_MAGIC));
+
+    let empty_fs = Mount::Empty {
+        mount_point: PathBuf::from("/empty"),
+    }
+    .into_filesystem();
+    assert_eq!(empty_fs.statfs_f_type(), Some(TMPFS_MAGIC));
+
+    let absent_fs = Mount::Absent {
+        mount_point: PathBuf::from("/absent"),
+    }
+    .into_filesystem();
+    assert_eq!(absent_fs.statfs_f_type(), None);
+
+    let mut ovl_fs = Mount::Overlay {
+        mount_point: PathBuf::from("/ovl"),
+        layers: vec![
+            OverlayLayer::Lower { path: lower },
+            OverlayLayer::Upper { path: upper },
+        ],
+    }
+    .into_filesystem();
+    ovl_fs.prepare(cwd, false).unwrap();
+    assert_eq!(ovl_fs.statfs_f_type(), Some(OVERLAYFS_SUPER_MAGIC));
+
+    let mut bind_fs = Mount::Bind {
+        mount_point: PathBuf::from("/bind"),
+        host: dir.clone(),
+        mode: Some(AccessMode::ReadWrite),
+    }
+    .into_filesystem();
+    bind_fs.prepare(cwd, false).unwrap();
+    assert_eq!(bind_fs.statfs_f_type(), None);
+
+    let mut shadow_fs = Mount::Shadow {
+        mount_point: PathBuf::from("/shadow"),
+        host: dir.join("missing"),
+        mode: Some(AccessMode::ReadWrite),
+    }
+    .into_filesystem();
+    shadow_fs.prepare(cwd, false).unwrap();
+    assert_eq!(shadow_fs.statfs_f_type(), None);
+
+    let id_sys = Mount::Identity {
+        mount_point: PathBuf::from("/sys"),
+        host: PathBuf::from("/sys"),
+        mode: Some(AccessMode::ReadOnly),
+    }
+    .into_filesystem();
+    assert_eq!(id_sys.statfs_f_type(), Some(SYSFS_MAGIC));
+    let id_dev = Mount::Identity {
+        mount_point: PathBuf::from("/dev"),
+        host: PathBuf::from("/dev"),
+        mode: None,
+    }
+    .into_filesystem();
+    assert_eq!(id_dev.statfs_f_type(), Some(TMPFS_MAGIC));
+    let id_pts = Mount::Identity {
+        mount_point: PathBuf::from("/dev/pts"),
+        host: PathBuf::from("/dev/pts"),
+        mode: None,
+    }
+    .into_filesystem();
+    assert_eq!(id_pts.statfs_f_type(), Some(DEVPTS_SUPER_MAGIC));
+    let id_proc = Mount::Identity {
+        mount_point: PathBuf::from("/proc"),
+        host: PathBuf::from("/proc"),
+        mode: None,
+    }
+    .into_filesystem();
+    assert_eq!(id_proc.statfs_f_type(), Some(PROC_SUPER_MAGIC));
+    let id_other = Mount::Identity {
+        mount_point: dir.clone(),
+        host: dir.clone(),
+        mode: None,
+    }
+    .into_filesystem();
+    assert_eq!(id_other.statfs_f_type(), None);
+
+    let ram_fs =
+        VFS::make_tmpfs_mount(PathBuf::from("/ram"), Some("ramfs"), None, false, cwd).unwrap();
+    assert_eq!(ram_fs.statfs_f_type(), Some(RAMFS_MAGIC));
+    let cg2_fs = crate::tracer::vfs::filesystem::BindFilesystem::with_resolved(
+        PathBuf::from("/cg2"),
+        crate::tracer::vfs::AnchoredPath::new(dir),
+        AccessMode::ReadWrite,
+        Some("cgroup2"),
+    );
+    assert_eq!(cg2_fs.statfs_f_type(), Some(CGROUP2_SUPER_MAGIC));
+
+    vfs.push_prepared_mount(ovl_fs);
+    vfs.push_prepared_mount(proc_fs);
+    vfs.push_prepared_mount(Box::new(cg2_fs));
+    assert_eq!(
+        vfs.statfs_f_type("/ovl/sub", "/"),
+        Some(OVERLAYFS_SUPER_MAGIC)
+    );
+    assert_eq!(
+        vfs.statfs_f_type("sub", "/ovl"),
+        Some(OVERLAYFS_SUPER_MAGIC)
+    );
+    assert_eq!(vfs.synthetic_statfs_f_type("/ovl", "/"), TMPFS_MAGIC);
+    assert_eq!(
+        vfs.synthetic_statfs_f_type("mounts", "/proc"),
+        PROC_SUPER_MAGIC
+    );
+    assert_eq!(
+        vfs.synthetic_statfs_f_type("/cg2/sub", "/"),
+        CGROUP2_SUPER_MAGIC
+    );
+}
+
+#[test]
 fn test_mount_stack_subtree_helpers_and_sole_root() {
     let tmp = tempfile::tempdir().unwrap();
     let d1 = tmp.path().join("d1");

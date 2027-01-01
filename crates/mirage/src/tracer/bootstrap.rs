@@ -937,16 +937,59 @@ pub(super) fn resolve_host_workdir(
 }
 
 /// Expands a `--rootfs` root mount into the ordered mount stack:
+const MINIMAL_DEV_NODES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty", "ptmx"];
+const MINIMAL_DEV_SYMLINKS: &[(&str, &str)] = &[
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+];
+
+fn has_user_mount(user_mounts: &[Mount], target: &Path) -> bool {
+    user_mounts
+        .iter()
+        .any(|m| vfs::normalize_path(m.mount_point()) == target)
+}
+
+/// Seeds the scratch `/dev` directory created by [`expand_rootfs_mounts`] with
+/// mode `0o755` and the standard `/dev/{fd,stdin,stdout,stderr}` symlinks.
+pub(super) fn seed_minimal_dev(vfs: &VFS) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let res = vfs
+        .resolve(
+            Path::new("/dev"),
+            vfs::Intent::Read,
+            vfs::Links::Stop,
+            Path::new("/"),
+        )
+        .context("Failed to resolve minimal /dev scratch directory")?;
+    let Some(dev_host) = res.host_path() else {
+        return Ok(());
+    };
+    let _ = fs::set_permissions(dev_host, fs::Permissions::from_mode(0o755));
+    for (name, target) in MINIMAL_DEV_SYMLINKS {
+        let link_path = dev_host.join(name);
+        if link_path.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(target, &link_path)
+                .with_context(|| format!("Failed to create minimal /dev/{name} symlink"))?;
+        }
+    }
+    Ok(())
+}
+
 /// 1. `rootfs` (must be `Mount::Bind` or `Mount::Overlay` at `/`)
 /// 2. `/proc` (`Mount::Proc` pure virtual procfs)
 /// 3. `/sys:ro` (only when `sys_dir` exists on the host)
-/// 4. `/dev` (identity mount)
+/// 4. Minimal `/dev` (scratch `/dev` + standard char nodes + `/dev/pts` +
+///    scratch `/dev/shm`, unless `user_mounts` already mounts `/dev`)
 /// 5. `Mount::Scratch` at `/tmp` (unless `user_mounts` already mounts `/tmp`)
 /// 6. `user_mounts` appended last so explicit overrides always win.
 pub(super) fn expand_rootfs_mounts(
     rootfs: Mount,
     user_mounts: Vec<Mount>,
     sys_dir: &Path,
+    dev_dir: &Path,
 ) -> Result<Vec<Mount>> {
     if !matches!(rootfs, Mount::Bind { .. } | Mount::Overlay { .. }) {
         bail!(
@@ -961,11 +1004,10 @@ pub(super) fn expand_rootfs_mounts(
         );
     }
 
-    let has_user_tmp = user_mounts
-        .iter()
-        .any(|m| vfs::normalize_path(m.mount_point()) == Path::new("/tmp"));
+    let has_user_dev = has_user_mount(&user_mounts, Path::new("/dev"));
+    let has_user_tmp = has_user_mount(&user_mounts, Path::new("/tmp"));
 
-    let mut mounts = Vec::with_capacity(5 + user_mounts.len());
+    let mut mounts = Vec::with_capacity(14 + user_mounts.len());
     mounts.push(rootfs);
     mounts.push(Mount::Proc {
         mount_point: PathBuf::from("/proc"),
@@ -977,11 +1019,43 @@ pub(super) fn expand_rootfs_mounts(
             mode: Some(vfs::AccessMode::ReadOnly),
         });
     }
-    mounts.push(Mount::Identity {
-        mount_point: PathBuf::from("/dev"),
-        host: PathBuf::from("/dev"),
-        mode: None,
-    });
+    if !has_user_dev {
+        mounts.push(Mount::Scratch {
+            mount_point: PathBuf::from("/dev"),
+        });
+        for name in MINIMAL_DEV_NODES {
+            let mp = PathBuf::from(format!("/dev/{name}"));
+            let host_node = dev_dir.join(name);
+            if !has_user_mount(&user_mounts, &mp) && host_node.exists() {
+                mounts.push(Mount::Bind {
+                    mount_point: mp,
+                    host: host_node,
+                    mode: Some(vfs::AccessMode::ReadWrite),
+                });
+            }
+        }
+        let host_pts = dev_dir.join("pts");
+        if !has_user_mount(&user_mounts, Path::new("/dev/pts")) && host_pts.is_dir() {
+            if dev_dir == Path::new("/dev") {
+                mounts.push(Mount::Identity {
+                    mount_point: PathBuf::from("/dev/pts"),
+                    host: host_pts,
+                    mode: Some(vfs::AccessMode::ReadWrite),
+                });
+            } else {
+                mounts.push(Mount::Bind {
+                    mount_point: PathBuf::from("/dev/pts"),
+                    host: host_pts,
+                    mode: Some(vfs::AccessMode::ReadWrite),
+                });
+            }
+        }
+        if !has_user_mount(&user_mounts, Path::new("/dev/shm")) {
+            mounts.push(Mount::Scratch {
+                mount_point: PathBuf::from("/dev/shm"),
+            });
+        }
+    }
     if !has_user_tmp {
         mounts.push(Mount::Scratch {
             mount_point: PathBuf::from("/tmp"),
@@ -1001,8 +1075,9 @@ fn build_vfs_and_workdir(
     host_cwd: &Path,
     mkdir: bool,
 ) -> Result<(VFS, Option<OsString>)> {
+    let seed_dev = rootfs.is_some() && !has_user_mount(&mounts, Path::new("/dev"));
     let (effective_mounts, effective_work_dir) = if let Some(root) = rootfs {
-        let expanded = expand_rootfs_mounts(root, mounts, Path::new("/sys"))?;
+        let expanded = expand_rootfs_mounts(root, mounts, Path::new("/sys"), Path::new("/dev"))?;
         (expanded, work_dir.or_else(|| Some(OsString::from("/"))))
     } else {
         (mounts, work_dir)
@@ -1010,6 +1085,9 @@ fn build_vfs_and_workdir(
 
     let vfs = VFS::from_mounts(effective_mounts, stats, host_cwd, mkdir)
         .context("Failed to build VFS mount stack")?;
+    if seed_dev {
+        seed_minimal_dev(&vfs)?;
+    }
     Ok((vfs, effective_work_dir))
 }
 
