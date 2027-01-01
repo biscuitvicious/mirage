@@ -622,6 +622,7 @@ fn test_ptrace_event_exit_clears_group_stop_flag() {
             seccomp: true,
             identity: id,
             exit_status: None,
+            rebooting: false,
         }],
         root_index,
         root_by_stats,

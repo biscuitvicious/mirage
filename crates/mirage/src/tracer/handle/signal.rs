@@ -4,13 +4,157 @@
 //! `-1` or negative guest PGID to the host `kill(2)` syscall.
 
 use anyhow::Result;
-use nix::errno::Errno;
+use linux::signal::Signal;
+use nix::{errno::Errno, unistd::Pid};
 use tracing::trace;
 
 use crate::{
     registry::generated::Sysnr,
-    tracer::{thread::TracedThread, work_state::CurrentSyscall},
+    tracer::{pid_map::PidMap, thread::TracedThread, work_state::CurrentSyscall},
 };
+
+/// Signal bitmasks parsed from `/proc/<tid>/status` (`SigBlk`, `SigIgn`, `SigCgt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcSigMasks {
+    pub blocked: u64,
+    pub ignored: u64,
+    pub caught: u64,
+}
+
+impl ProcSigMasks {
+    fn bit(sig: i32) -> u64 {
+        if (1..=64).contains(&sig) {
+            1u64 << (sig - 1)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn is_blocked(self, sig: i32) -> bool {
+        (self.blocked & Self::bit(sig)) != 0
+    }
+
+    pub(crate) fn is_caught(self, sig: i32) -> bool {
+        (self.caught & Self::bit(sig)) != 0
+    }
+}
+
+pub(crate) fn parse_proc_status_sig_masks(contents: &str) -> Option<ProcSigMasks> {
+    let mut blocked = None;
+    let mut ignored = None;
+    let mut caught = None;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("SigBlk:") {
+            blocked = u64::from_str_radix(rest.trim(), 16).ok();
+        } else if let Some(rest) = line.strip_prefix("SigIgn:") {
+            ignored = u64::from_str_radix(rest.trim(), 16).ok();
+        } else if let Some(rest) = line.strip_prefix("SigCgt:") {
+            caught = u64::from_str_radix(rest.trim(), 16).ok();
+        }
+    }
+    Some(ProcSigMasks {
+        blocked: blocked?,
+        ignored: ignored?,
+        caught: caught?,
+    })
+}
+
+fn read_proc_sig_masks(host_tid: i32) -> Option<ProcSigMasks> {
+    let contents = std::fs::read_to_string(format!("/proc/{host_tid}/status")).ok()?;
+    parse_proc_status_sig_masks(&contents)
+}
+
+fn is_harmless_default_signal(sig: i32) -> bool {
+    matches!(
+        sig,
+        libc::SIGCHLD | libc::SIGURG | libc::SIGWINCH | libc::SIGCONT
+    )
+}
+
+fn is_sync_fault_signal(sig: i32) -> bool {
+    matches!(
+        sig,
+        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE | libc::SIGTRAP | libc::SIGSYS
+    )
+}
+
+/// Returns `true` when Linux `SIGNAL_UNKILLABLE` should silently suppress a
+/// signal targeting guest PID 1 at `kill`/`tkill`/`tgkill` entry.
+///
+/// Blocked non-`SIGKILL`/non-`SIGSTOP` signals are intentionally allowed to
+/// queue so `sigwait`/`signalfd` inside PID 1 still observe them; if later
+/// unblocked while still `SIG_DFL`, [`should_drop_stopped_pid1_signal`] drops
+/// them at the delivery stop.
+fn should_suppress_pid1_kill(
+    pid_map: &PidMap,
+    target_host_tgid: i32,
+    specific_host_tid: Option<i32>,
+    sig: i32,
+) -> bool {
+    if sig <= 0 || is_harmless_default_signal(sig) {
+        return false;
+    }
+    if pid_map.host_to_guest_tgid(target_host_tgid) != Some(1) {
+        return false;
+    }
+    if sig == libc::SIGKILL || sig == libc::SIGSTOP {
+        return true;
+    }
+    let query_tid = specific_host_tid.unwrap_or(target_host_tgid);
+    let Some(masks) = read_proc_sig_masks(query_tid) else {
+        return false;
+    };
+    if masks.is_caught(sig) {
+        return false;
+    }
+    if specific_host_tid.is_some() {
+        return !masks.is_blocked(sig);
+    }
+    // Process-directed kill(1, sig): if any alive thread in PID 1 has `sig`
+    // blocked, let the kernel queue it for sigwait/signalfd.
+    for tid in pid_map.alive_host_tids_for_guest_tgid(1) {
+        if read_proc_sig_masks(tid).is_some_and(|m| m.is_blocked(sig)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn should_drop_stopped_pid1_inner(
+    signo: i32,
+    si_code: Option<i32>,
+    masks: Option<ProcSigMasks>,
+) -> bool {
+    if signo <= 0 || is_harmless_default_signal(signo) {
+        return false;
+    }
+    if signo == libc::SIGKILL || signo == libc::SIGSTOP {
+        return true;
+    }
+    if is_sync_fault_signal(signo) && si_code.is_some_and(|code| code > 0) {
+        return false;
+    }
+    masks.is_some_and(|m| !m.is_caught(signo))
+}
+
+/// Returns `true` when an uncaught signal stopped at PID 1 delivery should be
+/// dropped under Linux `SIGNAL_UNKILLABLE` semantics.
+pub(crate) fn should_drop_stopped_pid1_signal(pid: Pid, sig: Signal) -> bool {
+    let signo = sig.raw();
+    if signo <= 0 || is_harmless_default_signal(signo) {
+        return false;
+    }
+    if signo == libc::SIGKILL || signo == libc::SIGSTOP {
+        return true;
+    }
+    let si_code = if is_sync_fault_signal(signo) {
+        linux::ptrace::getsiginfo(pid).ok().map(|info| info.si_code)
+    } else {
+        None
+    };
+    let masks = read_proc_sig_masks(pid.as_raw());
+    should_drop_stopped_pid1_inner(signo, si_code, masks)
+}
 
 /// Returns `true` for valid Linux signal numbers (`0` probe through `SIGRTMAX = 64`).
 fn valid_signal(sig: i32) -> bool {
@@ -42,10 +186,18 @@ fn kill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result
     }
 
     if pid > 0 {
-        let Some(host_tgid) = pid_map.lock().alive_host_tgid_for_guest(pid) else {
+        let map = pid_map.lock();
+        let Some(host_tgid) = map.alive_host_tgid_for_guest(pid) else {
             trace!(pid, sig, "kill target not found/alive in PidMap -> ESRCH");
             return super::suppress(thread, syscall, Err(Errno::ESRCH));
         };
+        if should_suppress_pid1_kill(&map, host_tgid, None, sig) {
+            trace!(
+                pid,
+                host_tgid, sig, "Suppressing uncaught signal to PID 1 (SIGNAL_UNKILLABLE)"
+            );
+            return super::suppress(thread, syscall, Ok(0));
+        }
         trace!(guest_pid = pid, host_tgid, sig, "Translating kill target");
         return super::rewrite_entry_args(thread, syscall, |args| args[0] = host_tgid as u64);
     }
@@ -75,18 +227,34 @@ fn kill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result
 fn dispatch_fanout(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
-    targets: Vec<i32>,
+    mut targets: Vec<i32>,
     sig: i32,
     sender_guest_tgid: i32,
 ) -> Result<()> {
     let Some(pid_map) = thread.env.pid_map.clone() else {
         return Ok(());
     };
+    let mut suppressed_pid1 = false;
+    {
+        let map = pid_map.lock();
+        targets.retain(|&t| {
+            if should_suppress_pid1_kill(&map, t, None, sig) {
+                suppressed_pid1 = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
     if targets.is_empty() {
-        return super::suppress(thread, syscall, Err(Errno::ESRCH));
+        return if suppressed_pid1 {
+            super::suppress(thread, syscall, Ok(0))
+        } else {
+            super::suppress(thread, syscall, Err(Errno::ESRCH))
+        };
     }
 
-    if targets.len() == 1 {
+    if targets.len() == 1 && !suppressed_pid1 {
         let target = targets[0];
         trace!(
             target,
@@ -96,7 +264,7 @@ fn dispatch_fanout(
     }
 
     let includes_self = targets.contains(&thread.tgid);
-    let mut any_ok = false;
+    let mut any_ok = suppressed_pid1;
     let mut last_err = Errno::ESRCH;
     for target in targets {
         if includes_self && target == thread.tgid {
@@ -144,13 +312,33 @@ fn tkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resul
         return super::suppress(thread, syscall, Err(Errno::EINVAL));
     }
 
-    let Some(host_tid) = pid_map.lock().guest_to_host_alive(tid) else {
+    let map = pid_map.lock();
+    let Some(entry) = map
+        .get_by_guest(tid)
+        .filter(|e| e.state == crate::tracer::pid_map::ThreadState::Alive)
+    else {
         trace!(tid, sig, "tkill target not found/alive in PidMap -> ESRCH");
         return super::suppress(thread, syscall, Err(Errno::ESRCH));
     };
+    if entry.guest_tgid == 1
+        && should_suppress_pid1_kill(&map, entry.host_tgid, Some(entry.host_tid), sig)
+    {
+        trace!(
+            tid,
+            host_tid = entry.host_tid,
+            sig,
+            "Suppressing uncaught tkill signal to PID 1 (SIGNAL_UNKILLABLE)"
+        );
+        return super::suppress(thread, syscall, Ok(0));
+    }
 
-    trace!(guest_tid = tid, host_tid, sig, "Translating tkill target");
-    super::rewrite_entry_args(thread, syscall, |args| args[0] = host_tid as u64)
+    trace!(
+        guest_tid = tid,
+        host_tid = entry.host_tid,
+        sig,
+        "Translating tkill target"
+    );
+    super::rewrite_entry_args(thread, syscall, |args| args[0] = entry.host_tid as u64)
 }
 
 fn tgkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
@@ -165,7 +353,8 @@ fn tgkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
         return super::suppress(thread, syscall, Err(Errno::EINVAL));
     }
 
-    let entry = pid_map.lock().get_by_guest(tid);
+    let map = pid_map.lock();
+    let entry = map.get_by_guest(tid);
     let Some(entry) = entry
         .filter(|e| e.state == crate::tracer::pid_map::ThreadState::Alive && e.guest_tgid == tgid)
     else {
@@ -175,6 +364,18 @@ fn tgkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
         );
         return super::suppress(thread, syscall, Err(Errno::ESRCH));
     };
+    if entry.guest_tgid == 1
+        && should_suppress_pid1_kill(&map, entry.host_tgid, Some(entry.host_tid), sig)
+    {
+        trace!(
+            tgid,
+            tid,
+            host_tid = entry.host_tid,
+            sig,
+            "Suppressing uncaught tgkill signal to PID 1 (SIGNAL_UNKILLABLE)"
+        );
+        return super::suppress(thread, syscall, Ok(0));
+    }
 
     trace!(
         guest_tgid = tgid,
@@ -202,5 +403,105 @@ mod tests {
         assert!(!valid_signal(-1));
         assert!(!valid_signal(65));
         assert!(!valid_signal(i32::MIN));
+    }
+
+    #[test]
+    fn test_parse_proc_status_sig_masks() {
+        let sample = "\
+Name:\tinit
+SigQ:\t1/30969
+SigBlk:\t0000000000000001
+SigIgn:\t0000000000000002
+SigCgt:\t8000000000000004
+";
+        let m = parse_proc_status_sig_masks(sample).unwrap();
+        assert_eq!(
+            m,
+            ProcSigMasks {
+                blocked: 0x1,
+                ignored: 0x2,
+                caught: 0x8000_0000_0000_0004,
+            }
+        );
+        assert!(m.is_blocked(1));
+        assert!(!m.is_blocked(2));
+        assert!(m.is_caught(3));
+        assert!(m.is_caught(64));
+        assert!(!m.is_caught(0));
+        assert!(!m.is_caught(65));
+
+        assert_eq!(
+            parse_proc_status_sig_masks("SigBlk:\t0\nSigIgn:\t0\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_sig_masks("SigBlk:\tzz\nSigIgn:\t0\nSigCgt:\t0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_should_drop_stopped_pid1_inner_all_branches() {
+        let default_masks = ProcSigMasks::default();
+        let caught_term = ProcSigMasks {
+            caught: 1u64 << (libc::SIGTERM - 1),
+            ..Default::default()
+        };
+        let caught_segv = ProcSigMasks {
+            caught: 1u64 << (libc::SIGSEGV - 1),
+            ..Default::default()
+        };
+
+        assert!(!should_drop_stopped_pid1_inner(
+            0,
+            None,
+            Some(default_masks)
+        ));
+        assert!(!should_drop_stopped_pid1_inner(
+            libc::SIGCHLD,
+            None,
+            Some(default_masks)
+        ));
+        assert!(!should_drop_stopped_pid1_inner(
+            libc::SIGCONT,
+            None,
+            Some(default_masks)
+        ));
+        assert!(should_drop_stopped_pid1_inner(
+            libc::SIGKILL,
+            None,
+            Some(default_masks)
+        ));
+        assert!(should_drop_stopped_pid1_inner(libc::SIGSTOP, None, None));
+
+        // Sync fault: si_code > 0 (hardware fault) must be delivered; si_code <= 0 dropped if uncaught.
+        assert!(!should_drop_stopped_pid1_inner(
+            libc::SIGSEGV,
+            Some(1),
+            Some(default_masks)
+        ));
+        assert!(should_drop_stopped_pid1_inner(
+            libc::SIGSEGV,
+            Some(0),
+            Some(default_masks)
+        ));
+        assert!(!should_drop_stopped_pid1_inner(
+            libc::SIGSEGV,
+            Some(0),
+            Some(caught_segv)
+        ));
+
+        // Caught vs uncaught vs missing /proc masks.
+        assert!(should_drop_stopped_pid1_inner(
+            libc::SIGTERM,
+            None,
+            Some(default_masks)
+        ));
+        assert!(!should_drop_stopped_pid1_inner(
+            libc::SIGTERM,
+            None,
+            Some(caught_term)
+        ));
+        assert!(!should_drop_stopped_pid1_inner(libc::SIGTERM, None, None));
     }
 }

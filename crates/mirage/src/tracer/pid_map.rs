@@ -284,6 +284,15 @@ impl PidMap {
             .collect()
     }
 
+    /// Returns all alive `host_tid`s belonging to `guest_tgid`.
+    pub fn alive_host_tids_for_guest_tgid(&self, guest_tgid: i32) -> Vec<i32> {
+        self.by_host
+            .values()
+            .filter(|e| e.state == ThreadState::Alive && e.guest_tgid == guest_tgid)
+            .map(|e| e.host_tid)
+            .collect()
+    }
+
     /// Returns deduplicated, sorted `host_tgid`s of all alive processes for a
     /// `kill(-1, sig)` broadcast: excludes guest PID `1` and the caller's own
     /// `guest_tgid` (mirroring Linux PID namespace rules).

@@ -165,6 +165,10 @@ struct RootState {
     /// signaled → low bits = signal, bit 7 = core). Preserved so the final
     /// [`ExitStatus`] can distinguish "exited 137" from "killed by SIGKILL".
     exit_status: Option<u32>,
+    /// Set once virtual `reboot(2)` initiates clean guest-tree shutdown so
+    /// racing `exit_group` calls never clobber `exit_status = Some(0)` and
+    /// mid-fork descendants are killed immediately.
+    rebooting: bool,
 }
 
 /// Input for one root of [`Hypervisor::new_many`].
@@ -438,6 +442,7 @@ impl Hypervisor {
                 seccomp: root.seccomp,
                 identity: root.identity,
                 exit_status: None,
+                rebooting: false,
             });
         }
 
@@ -1373,6 +1378,72 @@ impl Hypervisor {
                 }
                 self.resume_or_kill_thread(pid, thread, ThreadAction::Resume);
             }
+            Ok(ThreadAction::RebootGuest) => {
+                let root_idx = self.root_idx_of(&thread.stats);
+                let root_stats_id = thread.stats.id();
+                self.roots[root_idx].rebooting = true;
+                self.roots[root_idx].exit_status = Some(0);
+
+                let mut tgids = HashSet::new();
+                tgids.insert(thread.tgid);
+                for other in self.threads.values() {
+                    if other.stats.id() == root_stats_id {
+                        tgids.insert(other.tgid);
+                    }
+                }
+
+                let mut held_pids = Vec::new();
+                self.scratch_held_threads.retain(|(p, _)| {
+                    if self
+                        .threads
+                        .get(p)
+                        .is_some_and(|t| t.stats.id() == root_stats_id)
+                    {
+                        held_pids.push(*p);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.child_init_held_parents.retain(|(p, _)| {
+                    if self
+                        .threads
+                        .get(p)
+                        .is_some_and(|t| t.stats.id() == root_stats_id)
+                    {
+                        held_pids.push(*p);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.pgid_wait_held_threads.retain(|(p, _, _, _)| {
+                    if self
+                        .threads
+                        .get(p)
+                        .is_some_and(|t| t.stats.id() == root_stats_id)
+                    {
+                        held_pids.push(*p);
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                info!(
+                    ?pid,
+                    root_idx,
+                    tgid_count = tgids.len(),
+                    "Virtual reboot: terminating guest process tree cleanly"
+                );
+                for tgid in tgids {
+                    let _ = kill(Pid::from_raw(tgid), SIGKILL);
+                }
+                for held_pid in held_pids {
+                    let _ = ptrace::syscall(held_pid, None);
+                }
+                self.resume_or_kill_thread(pid, thread, ThreadAction::Resume);
+            }
             Ok(thread_action @ ThreadAction::Resume)
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
                 self.resume_or_kill_thread(pid, thread, thread_action);
@@ -1494,6 +1565,7 @@ impl Hypervisor {
         // to Linux's 8-bit wait status code.
         if let Some(status) = thread.work.pending.exit_group_status.take()
             && let Some(&root_idx) = self.root_index.get(&Pid::from_raw(thread.tgid))
+            && !self.roots[root_idx].rebooting
         {
             debug!(
                 status,
@@ -1652,11 +1724,12 @@ impl Hypervisor {
     ) -> anyhow::Result<ThreadAction> {
         // Per-root context: threads carry clones of their root's stats, so the
         // root of any thread (including forked tree children) is identifiable.
-        let (seccomp, stats) = {
+        let (seccomp, stats, rebooting) = {
             let root_idx = self.root_idx_of(&thread.stats);
             (
                 self.roots[root_idx].seccomp,
                 self.roots[root_idx].stats.clone(),
+                self.roots[root_idx].rebooting,
             )
         };
         let threads = &mut self.threads;
@@ -1685,7 +1758,12 @@ impl Hypervisor {
                     libc::PTRACE_EVENT_FORK
                     | libc::PTRACE_EVENT_VFORK
                     | libc::PTRACE_EVENT_CLONE => {
-                        handle::clone::clone_fork_event_stop(thread, threads, event_raw_id)
+                        let action =
+                            handle::clone::clone_fork_event_stop(thread, threads, event_raw_id);
+                        if rebooting {
+                            let _ = kill(Pid::from_raw(thread.tgid), SIGKILL);
+                        }
+                        action
                     }
                     libc::PTRACE_EVENT_SECCOMP => {
                         if !seccomp {
@@ -1698,7 +1776,13 @@ impl Hypervisor {
                         let ret = thread.handle_seccomp_event_stop(&syscall_info);
                         stats.lock().record(syscall_info.sysnr(), ret, start_time)
                     }
-                    libc::PTRACE_EVENT_STOP => thread.handle_stop_event_stop(signal, seccomp),
+                    libc::PTRACE_EVENT_STOP => {
+                        let action = thread.handle_stop_event_stop(signal, seccomp);
+                        if rebooting {
+                            let _ = kill(Pid::from_raw(thread.tgid), SIGKILL);
+                        }
+                        action
+                    }
                     libc::PTRACE_EVENT_VFORK_DONE => {
                         // Fires on the parent when the vforked child has exec'd or exited,
                         // releasing the parent's suspension. No special handling needed —
@@ -1726,6 +1810,18 @@ impl Hypervisor {
                 }
                 if let Some(pid_map) = &thread.env.pid_map {
                     rewrite_stopped_siginfo(thread.pid, thread.tgid, pid_map);
+                    if pid_map
+                        .lock()
+                        .get_by_host(thread.pid.as_raw())
+                        .is_some_and(|e| e.guest_tgid == 1)
+                        && handle::signal::should_drop_stopped_pid1_signal(thread.pid, sig)
+                    {
+                        debug!(
+                            ?sig,
+                            "Suppressing uncaught signal to PID 1 (SIGNAL_UNKILLABLE)"
+                        );
+                        return Ok(ThreadAction::Resume);
+                    }
                 }
                 debug!(?sig, "Queueing external signal for injection");
                 thread.work.pending.signals.push_back(sig);

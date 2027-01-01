@@ -33,6 +33,8 @@ mod pid_namespace;
 mod process;
 #[path = "e2e/real_world.rs"]
 mod real_world;
+#[path = "e2e/reboot.rs"]
+mod reboot;
 #[path = "e2e/stress.rs"]
 mod stress;
 #[path = "e2e/threading.rs"]

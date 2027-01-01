@@ -43,6 +43,9 @@ pub enum ThreadAction {
         target: std::path::PathBuf,
         detach: bool,
     },
+    /// Tear down the calling thread's guest root tree cleanly with exit
+    /// status `0` (virtualized `reboot(2)` in `--init` mode).
+    RebootGuest,
 }
 
 impl ThreadAction {

@@ -16,11 +16,12 @@ mod path;
 mod pgid;
 mod pid;
 pub(super) mod proc_fd;
+mod reboot;
 mod rename;
 mod resource;
 mod rmdir;
 mod scratch;
-mod signal;
+pub(super) mod signal;
 mod socket;
 mod stat;
 mod wait;
@@ -69,6 +70,9 @@ pub fn syscall_entry_stop(
                     target: um.target.clone(),
                     detach: um.detach,
                 });
+            }
+            if e.downcast_ref::<reboot::RebootPending>().is_some() {
+                return Ok(ThreadAction::RebootGuest);
             }
             Err(e)
         }
@@ -192,6 +196,7 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         }
         mount => return mount::mount_entry(thread, syscall),
         umount2 => return mount::umount2_entry(thread, syscall),
+        reboot => return reboot::reboot_entry(thread, syscall),
         bind | connect | sendto if socket::af_unix_entry(thread, syscall)?.is_break() => {
             return Ok(());
         }

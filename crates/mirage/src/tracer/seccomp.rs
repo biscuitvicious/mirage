@@ -258,6 +258,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::openat2,           // file open with resolve flags (path rewrite)
     Sysnr::readlink,          // read symlink target
     Sysnr::readlinkat,        // read symlink target (dirfd variant)
+    Sysnr::reboot,            // container poweroff/halt/restart (never reaches host)
     Sysnr::rename,            // file rename
     Sysnr::renameat,          // file rename (dirfd variant)
     Sysnr::renameat2,         // file rename with flags (dirfd variant)
@@ -373,6 +374,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::openat,            // file open (path rewrite)
     Sysnr::openat2,           // file open with resolve flags (path rewrite)
     Sysnr::readlinkat,        // read symlink target (dirfd variant)
+    Sysnr::reboot,            // container poweroff/halt/restart (never reaches host)
     Sysnr::renameat,          // file rename (dirfd variant)
     Sysnr::renameat2,         // file rename with flags (dirfd variant)
     Sysnr::statfs,            // filesystem stat
@@ -950,6 +952,7 @@ mod tests {
             file_setattr,
             name_to_handle_at,
             pidfd_getfd,
+            reboot,
         ] {
             assert_eq!(
                 simulate(nr.id() as u32),
@@ -957,6 +960,11 @@ mod tests {
                 "expected {nr} to be traced"
             );
         }
+        assert_eq!(
+            simulate_with_mode(AUDIT_ARCH, reboot.id() as u32, true),
+            SECCOMP_RET_TRACE,
+            "expected reboot to be traced in --init mode"
+        );
 
         #[cfg(target_arch = "x86_64")]
         {

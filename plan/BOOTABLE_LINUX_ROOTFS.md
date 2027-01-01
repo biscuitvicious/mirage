@@ -3,7 +3,7 @@
 ## Roadmap & Status
 
 - [x] **Step 1 (Action)** — [Virtual Console / PTY Bridge, `devpts` Mount & Library PTY API](#step-1-action--virtual-console--pty-bridge-devpts-mount--library-pty-api)
-- [ ] **Step 2 (Action)** — [`reboot(2)` Interception, Clean Shutdown & PID 1 Signal Immunity](#step-2-action--reboot2-interception-clean-shutdown--pid-1-signal-immunity)
+- [x] **Step 2 (Action)** — [`reboot(2)` Interception, Clean Shutdown & PID 1 Signal Immunity](#step-2-action--reboot2-interception-clean-shutdown--pid-1-signal-immunity)
 - [ ] **Step 3 (Action)** — [`statfs`/`fstatfs` `f_type` Synthesis & Minimal Container `/dev` Layout](#step-3-action--statfsfstatfs-f_type-synthesis--minimal-container-dev-layout)
 - [ ] **Step 4 (Experiment)** — [Boot Real Alpine Linux (OpenRC + BusyBox `/sbin/init`) into Root Login Shell](#step-4-experiment--boot-real-alpine-linux-openrc--busybox-sbininit-into-root-login-shell)
 - [ ] **Step 5 (Action)** — [Alpine/OpenRC Boot Hardening & Automated PTY Boot E2E Suite](#step-5-action--alpineopenrc-boot-hardening--automated-pty-boot-e2e-suite)
@@ -35,7 +35,7 @@ Governing principles:
 |------------------|---------------|-------------------------------|
 | `--console` PTY bridge | Host TTY or pipe attached to `--console` | Host `openpty()` allocates slave bound to `/dev/console` (and `/dev/tty1`); `TIOCSCTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `SIGWINCH` work; host termios always restored on exit/panic |
 | `mount -t devpts` | `mount("devpts", "/dev/pts", "devpts", ...)` under `--uid 0` | Mounts host `/dev/pts` with `fstype_override = "devpts"` (or synthetic `ptmx` note); appears in `/proc/mounts` as `devpts`; `--init` never leaks to host |
-| `reboot(2)` | Caller lacks `CAP_SYS_ADMIN` | `EPERM` |
+| `reboot(2)` | Caller lacks `CAP_SYS_BOOT` | `EPERM` |
 | `reboot(2)` | Invalid `magic1` / `magic2` | `EINVAL` |
 | `reboot(2)` | `LINUX_REBOOT_CMD_CAD_ON` / `CAD_OFF` | `0` (no-op in container) |
 | `reboot(2)` | `LINUX_REBOOT_CMD_POWER_OFF` / `HALT` in `--init` mode | Cleanly tears down guest tree and exits Mirage with status `0` (never calls host `reboot(2)`) |
@@ -64,7 +64,7 @@ Governing principles:
 
 - **`reboot(2)` handler** (`crates/mirage/src/tracer/seccomp.rs`, `crates/mirage/src/tracer/handle/pid.rs` or `handle/reboot.rs`, `crates/mirage/src/tracer/handle.rs`, `crates/mirage/src/tracer/hypervisor.rs`):
   - Route `Sysnr::reboot` through `SECCOMP_TRACE_SYSCALLS` (both `x86_64` and `aarch64`); never allow it to reach the host kernel in any mode.
-  - Gate on virtual `CAP_SYS_ADMIN` (`EPERM` otherwise), validate `magic1 == LINUX_REBOOT_MAGIC1` and accepted `magic2` values (`EINVAL` otherwise).
+  - Gate on virtual `CAP_SYS_BOOT` (bit 22, matching Linux `kernel/reboot.c`, `EPERM` otherwise), validate `magic1 == LINUX_REBOOT_MAGIC1` and accepted `magic2` values (`EINVAL` otherwise).
   - Return `0` for `LINUX_REBOOT_CMD_CAD_ON` / `CAD_OFF`.
   - In `--init` mode, handle `LINUX_REBOOT_CMD_POWER_OFF` and `LINUX_REBOOT_CMD_HALT` (and `RESTART`/`RESTART2` cleanly for now) by initiating a clean guest-tree shutdown (`ThreadAction` / hypervisor shutdown path) so Mirage exits with status `0` once processes are reaped.
   - In non-`--init` mode, reject with `EPERM`.
