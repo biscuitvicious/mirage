@@ -145,8 +145,10 @@ pub struct Args {
     console: bool,
 
     /// Boot the root filesystem as PID 1: implies `--console`, `--init`
-    /// (unless `--no-init`), and `--root` (unless `--no-root`), seeds
-    /// `container=mirage` (unless overridden via `-e container=...`), and
+    /// (unless `--no-init`), and `--root` (unless `--no-root`), generates a
+    /// Docker-style `adjective-noun` hostname (unless `--hostname` is given),
+    /// bind-mounts `/etc/hostname` ephemerally (unless explicitly mounted),
+    /// seeds `container=mirage` (unless overridden via `-e container=...`), and
     /// launches the first init binary found in the VFS (`/sbin/init`,
     /// `/usr/sbin/init`, `/lib/systemd/systemd`, `/usr/lib/systemd/systemd`)
     /// when `<CMD_AND_ARGS>` is omitted.
@@ -363,6 +365,8 @@ fn build_identity(args: &Args) -> IdentityConfig {
     }
     if let Some(hostname) = &args.hostname {
         identity.hostname = hostname.clone();
+    } else if args.boot {
+        identity.hostname = OsString::from(crate::config::generate_boot_hostname());
     }
     if let Some(domainname) = &args.domainname {
         identity.domainname = Some(domainname.clone());
@@ -567,6 +571,34 @@ mod tests {
         let identity = build_identity(&args);
         assert_eq!(identity.hostname, OsString::from("localhost"));
         assert_eq!(identity.domainname, None);
+    }
+
+    #[test]
+    fn test_cli_boot_hostname_generation_and_explicit_override() {
+        let generated = Args::parse_from(["mirage", "--boot"]);
+        let gen_id = build_identity(&generated);
+        let gen_str = gen_id.hostname.to_str().unwrap();
+        assert_ne!(gen_str, "localhost");
+        let parts: Vec<&str> = gen_str.split('-').collect();
+        assert_eq!(parts.len(), 2, "expected adjective-noun, got {gen_str:?}");
+        assert!(
+            parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase())),
+            "expected lowercase ASCII adjective-noun, got {gen_str:?}"
+        );
+
+        let explicit_localhost = Args::parse_from(["mirage", "--boot", "--hostname", "localhost"]);
+        assert_eq!(
+            build_identity(&explicit_localhost).hostname,
+            OsString::from("localhost")
+        );
+
+        let explicit_custom = Args::parse_from(["mirage", "--boot", "--hostname", "custom-box"]);
+        assert_eq!(
+            build_identity(&explicit_custom).hostname,
+            OsString::from("custom-box")
+        );
     }
 
     #[test]
@@ -837,18 +869,31 @@ mod tests {
         assert!(rootfs_boot.boot);
         assert!(rootfs_boot.cmd_and_args.is_empty());
         assert!(resolve_init(&rootfs_boot));
-        assert_eq!(build_identity(&rootfs_boot), IdentityConfig::root());
+        let rootfs_id = build_identity(&rootfs_boot);
+        assert_eq!(rootfs_id.uid, 0);
+        assert_eq!(rootfs_id.gid, 0);
+        assert_eq!(rootfs_id.groups, vec![0]);
+        assert_ne!(rootfs_id.hostname, OsString::from("localhost"));
         assert!(rootfs_boot.console || rootfs_boot.boot);
 
         let bare_boot = Args::parse_from(["mirage", "--boot"]);
         assert!(bare_boot.boot);
         assert!(bare_boot.cmd_and_args.is_empty());
         assert!(resolve_init(&bare_boot));
-        assert_eq!(build_identity(&bare_boot), IdentityConfig::root());
+        let bare_id = build_identity(&bare_boot);
+        assert_eq!(bare_id.uid, 0);
+        assert_eq!(bare_id.gid, 0);
+        assert_eq!(bare_id.groups, vec![0]);
+        assert_ne!(bare_id.hostname, OsString::from("localhost"));
 
         let opt_out = Args::parse_from(["mirage", "--boot", "--no-init", "--no-root"]);
         assert!(!resolve_init(&opt_out));
-        assert_eq!(build_identity(&opt_out), IdentityConfig::from_host());
+        let opt_out_id = build_identity(&opt_out);
+        let host_id = IdentityConfig::from_host();
+        assert_eq!(opt_out_id.uid, host_id.uid);
+        assert_eq!(opt_out_id.gid, host_id.gid);
+        assert_eq!(opt_out_id.groups, host_id.groups);
+        assert_ne!(opt_out_id.hostname, OsString::from("localhost"));
 
         let custom_cmd =
             Args::parse_from(["mirage", "--boot", "--", "/sbin/init", "--log-level=debug"]);

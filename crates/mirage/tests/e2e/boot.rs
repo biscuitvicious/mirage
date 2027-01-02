@@ -116,7 +116,7 @@ tty1::respawn:/sbin/getty 38400 tty1
     );
 
     pty.write_all_input(
-        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo id_\"\"ok\n",
+        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && test \"$(cat /etc/hostname)\" = alpine-boot && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo id_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "id_ok", Duration::from_secs(5)),
@@ -234,7 +234,7 @@ tty1::respawn:/sbin/getty 38400 tty1
         "expected root prompt from CLI --boot, got:\n{out}"
     );
     pty.write_all_input(
-        b"test \"$(id -u):$(id -g)\" = 0:0 && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo cli_boot_\"\"ok\n",
+        b"test \"$(id -u):$(id -g)\" = 0:0 && h=\"$(uname -n)\" && test \"$h\" != localhost && echo \"$h\" | grep -Eq '^[a-z]+-[a-z]+$' && test \"$(cat /etc/hostname)\" = \"$h\" && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo cli_boot_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "cli_boot_ok", Duration::from_secs(5)),
@@ -249,6 +249,77 @@ tty1::respawn:/sbin/getty 38400 tty1
         "unexpected status {status:?}\n{out}"
     );
     assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-vbind-");
+    Ok(())
+}
+
+/// Verifies an explicit `-m <file>:/etc/hostname:ro` mount is preserved during
+/// CLI `--boot` instead of being shadowed by Mirage's ephemeral `/etc/hostname`.
+#[test]
+fn test_alpine_cli_boot_preserves_explicit_etc_hostname_mount() -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_cli_boot_hostname");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let custom_hostname = alpine_parent.join("custom_hostname");
+    fs::write(&custom_hostname, b"explicit-host\n")?;
+
+    let shadow_path = alpine_path.join("etc/shadow");
+    let shadow = fs::read_to_string(&shadow_path)?;
+    fs::write(&shadow_path, shadow.replacen("root:*:", "root::", 1))?;
+    fs::write(
+        alpine_path.join("etc/inittab"),
+        "\
+::sysinit:/bin/sh -c 'mkdir -p /run'
+tty1::respawn:/sbin/getty 38400 tty1
+",
+    )?;
+
+    let pty = ConsolePty::open()?;
+    pty.set_winsize(30, 100)?;
+    let slave_in = pty.dup_slave_fd()?;
+    let slave_out = pty.dup_slave_fd()?;
+    let slave_err = pty.dup_slave_fd()?;
+    for fd in [&slave_in, &slave_out, &slave_err] {
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) };
+    }
+
+    let rootfs_spec = format!("{}:lo,:scratch", alpine_path.display());
+    let mount_spec = format!("/etc/hostname:{}:ro", custom_hostname.display());
+    let mut child = std::process::Command::new(&GAUNTLET_ENV.mirage_cmd_path)
+        .args(["--rootfs", &rootfs_spec, "-m", &mount_spec, "--boot"])
+        .stdin(std::fs::File::from(slave_in))
+        .stdout(std::fs::File::from(slave_out))
+        .stderr(std::fs::File::from(slave_err))
+        .spawn()?;
+
+    let mut out = String::new();
+    assert!(
+        read_pty_until(&pty, &mut out, "login:", Duration::from_secs(10)),
+        "expected login: prompt, got:\n{out}"
+    );
+    pty.write_all_input(b"root\n")?;
+    assert!(
+        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(5)),
+        "expected root prompt, got:\n{out}"
+    );
+    pty.write_all_input(
+        b"test \"$(cat /etc/hostname)\" = explicit-host && echo custom_host_\"\"ok\n",
+    )?;
+    assert!(
+        read_pty_until(&pty, &mut out, "custom_host_ok", Duration::from_secs(5)),
+        "expected explicit /etc/hostname mount to be preserved, got:\n{out}"
+    );
+    pty.write_all_input(b"poweroff\n")?;
+    let status = child.wait()?;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "unexpected status {status:?}\n{out}"
+    );
     Ok(())
 }
 
@@ -318,12 +389,12 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
         "expected root shell prompt for {distro} (mask_lxc_generator={mask_lxc_generator}), got:\n{out}"
     );
 
-    // Stock Incus/LXC images call sethostname(2) from /etc/hostname during boot
-    // (e.g. LXCNAME/LXC_NAME), so verify uid 0, a non-empty virtual hostname,
-    // and container=mirage in PID 1's environment.
-    pty.write_all_input(
-        b"test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test -n \"$(uname -n)\" && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo boot_id_\"\"ok\n",
-    )?;
+    // Ephemeral /etc/hostname overrides Incus's placeholder LXC_NAME during
+    // boot so the configured hostname sticks across systemd and runit.
+    let cmd = format!(
+        "test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = {hostname} && test \"$(cat /etc/hostname)\" = {hostname} && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo boot_id_\"\"ok\n"
+    );
+    pty.write_all_input(cmd.as_bytes())?;
     assert!(
         read_pty_until(&pty, &mut out, "boot_id_ok", Duration::from_secs(10)),
         "expected boot_id_ok for {distro} (mask_lxc_generator={mask_lxc_generator}), got:\n{out}"

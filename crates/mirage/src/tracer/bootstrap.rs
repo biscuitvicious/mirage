@@ -283,7 +283,8 @@ pub struct BootstrapOptions {
     pub seccomp: bool,
     pub init_mode: bool,
     /// When `true`, seeds `container=mirage` (unless the caller already passed
-    /// a `container` entry) and auto-selects `/sbin/init` (or systemd fallback)
+    /// a `container` entry), bind-mounts an ephemeral `/etc/hostname` (unless
+    /// explicitly mounted), and auto-selects `/sbin/init` (or systemd fallback)
     /// when `cmd` is empty.
     pub boot: bool,
     /// When `true`, the trampoline detaches from any host controlling terminal
@@ -382,7 +383,7 @@ pub struct Mirage {
     root_identity: Option<bool>,
     uid: Option<u32>,
     gid: Option<u32>,
-    hostname: OsString,
+    hostname: Option<OsString>,
     domainname: Option<OsString>,
     inherit_fds: Vec<RawFd>,
     stdin_fd: Option<RawFd>,
@@ -410,7 +411,7 @@ impl Mirage {
             root_identity: None,
             uid: None,
             gid: None,
-            hostname: OsString::from(crate::config::DEFAULT_HOSTNAME),
+            hostname: None,
             domainname: None,
             stdin_fd: None,
             stdout_fd: None,
@@ -624,7 +625,7 @@ impl Mirage {
             !hostname.as_bytes().contains(&0),
             "virtual hostname must not contain interior NUL bytes"
         );
-        self.hostname = hostname;
+        self.hostname = Some(hostname);
         self
     }
 
@@ -660,18 +661,27 @@ impl Mirage {
         Bootstrap::run_async(self.into_options(cmd.into(), args)).await
     }
 
-    /// Boot the guest as PID 1 (mirroring CLI `--boot`): defaults `init` and
-    /// `root` to `true` (if unset), seeds `container=mirage` (unless overridden
-    /// via [`Self::env`]), and launches the first init candidate found in the
-    /// VFS (`/sbin/init`, `/usr/sbin/init`, `/lib/systemd/systemd`,
-    /// `/usr/lib/systemd/systemd`).
-    pub fn boot(mut self) -> Result<Child> {
+    fn apply_boot_defaults(&mut self) {
         if self.init_mode.is_none() {
             self.init_mode = Some(true);
         }
         if self.root_identity.is_none() {
             self.root_identity = Some(true);
         }
+        if self.hostname.is_none() {
+            self.hostname = Some(OsString::from(crate::config::generate_boot_hostname()));
+        }
+    }
+
+    /// Boot the guest as PID 1 (mirroring CLI `--boot`): defaults `init` and
+    /// `root` to `true` (if unset), generates a Docker-style `adjective-noun`
+    /// hostname (unless [`Self::hostname`] was called), bind-mounts an
+    /// ephemeral `/etc/hostname` (unless explicitly mounted), seeds
+    /// `container=mirage` (unless overridden via [`Self::env`]), and launches
+    /// the first init candidate found in the VFS (`/sbin/init`,
+    /// `/usr/sbin/init`, `/lib/systemd/systemd`, `/usr/lib/systemd/systemd`).
+    pub fn boot(mut self) -> Result<Child> {
+        self.apply_boot_defaults();
         let mut opts = self.into_options(OsString::new(), Vec::new());
         opts.boot = true;
         Bootstrap::start(opts)
@@ -865,7 +875,9 @@ impl Mirage {
             identity.sgid = gid;
             identity.groups = vec![gid];
         }
-        identity.hostname = self.hostname;
+        identity.hostname = self
+            .hostname
+            .unwrap_or_else(|| OsString::from(crate::config::DEFAULT_HOSTNAME));
         identity.domainname = self.domainname;
         let (mut stdin_fd, mut stdout_fd, mut stderr_fd) =
             (self.stdin_fd, self.stdout_fd, self.stderr_fd);
@@ -1650,15 +1662,33 @@ impl Bootstrap {
         } = opts;
         Self::validate_identity_names(&identity)?;
 
+        let user_mounted_etc_hostname = mounts
+            .iter()
+            .any(|m| m.mount_point() == Path::new("/etc/hostname"));
+
         // Construct the VFS from the caller's mount list (expanding `--rootfs`
         // macro mounts first when configured). Relative host paths are resolved
         // against the host CWD, and missing host directories are optionally
         // created (`mkdir`).
-        let (vfs, work_dir) =
+        let (mut vfs, work_dir) =
             build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
 
         let cmd = if boot {
             seed_boot_container_env(&mut env_vars);
+            if !user_mounted_etc_hostname
+                && !identity.hostname.is_empty()
+                && vfs.is_dir_path(Path::new("/etc"), Path::new("/"))
+            {
+                let mut content = identity.hostname.as_bytes().to_vec();
+                content.push(b'\n');
+                let etc_hostname = VFS::make_ephemeral_file_bind_mount(
+                    PathBuf::from("/etc/hostname"),
+                    &content,
+                    vfs::AccessMode::ReadWrite,
+                    &host_cwd,
+                )?;
+                vfs.push_prepared_mount(etc_hostname);
+            }
             if cmd.is_empty() {
                 resolve_boot_init_cmd(&vfs)
             } else {

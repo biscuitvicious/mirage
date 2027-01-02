@@ -237,7 +237,10 @@ Options:
                             stdin/stdout/`SIGWINCH` in raw terminal mode
       --boot                Boot the root filesystem as PID 1: implies
                             `--console`, `--init` (unless `--no-init`), and
-                            `--root` (unless `--no-root`), seeds
+                            `--root` (unless `--no-root`), generates a
+                            Docker-style `adjective-noun` hostname (unless
+                            `--hostname` is given), bind-mounts `/etc/hostname`
+                            ephemerally (unless explicitly mounted), seeds
                             `container=mirage` (unless overridden), and launches
                             `/sbin/init` (or systemd fallback) when
                             `<CMD_AND_ARGS>` is omitted

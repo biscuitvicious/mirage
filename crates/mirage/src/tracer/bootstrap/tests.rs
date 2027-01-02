@@ -1610,3 +1610,21 @@ fn test_boot_init_resolution_and_container_env_seeding() {
         assert_eq!(resolve_boot_init_cmd(&make_vfs()), OsString::from(expected));
     }
 }
+
+#[test]
+fn test_mirage_boot_hostname_default_and_override() {
+    let default_opts = Mirage::new().into_options("c".into(), vec![]);
+    assert_eq!(default_opts.identity.hostname, OsString::from("localhost"));
+
+    let mut booted = Mirage::new();
+    booted.apply_boot_defaults();
+    let boot_opts = booted.into_options("c".into(), vec![]);
+    let generated = boot_opts.identity.hostname.to_str().unwrap();
+    assert_ne!(generated, "localhost");
+    assert_eq!(generated.split('-').count(), 2);
+
+    let mut explicit = Mirage::new().hostname("localhost");
+    explicit.apply_boot_defaults();
+    let exp_opts = explicit.into_options("c".into(), vec![]);
+    assert_eq!(exp_opts.identity.hostname, OsString::from("localhost"));
+}

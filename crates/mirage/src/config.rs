@@ -10,6 +10,50 @@ pub mod verbose;
 /// Default virtual host name, matching the pre-`--hostname` behaviour.
 pub const DEFAULT_HOSTNAME: &str = "localhost";
 
+/// Lowercase RFC-1123 adjectives used for Docker-style generated `--boot` hostnames.
+const HOSTNAME_ADJECTIVES: &[&str] = &[
+    "amber", "bold", "brave", "bright", "brisk", "calm", "clear", "clever", "cool", "crisp",
+    "curious", "daring", "eager", "fair", "fast", "firm", "fleet", "frank", "fresh", "gentle",
+    "glad", "grand", "happy", "hardy", "keen", "kind", "lively", "lucid", "merry", "mighty",
+    "nimble", "noble", "patient", "plain", "proud", "quick", "quiet", "rapid", "ready", "robust",
+    "sharp", "silver", "smart", "solid", "steady", "swift", "vivid", "warm",
+];
+
+/// Lowercase RFC-1123 nouns used for Docker-style generated `--boot` hostnames.
+const HOSTNAME_NOUNS: &[&str] = &[
+    "anchor", "badger", "beacon", "birch", "bison", "brook", "cedar", "comet", "condor", "coral",
+    "crane", "creek", "drift", "eagle", "ember", "falcon", "fern", "fjord", "forge", "fox",
+    "grove", "harbor", "hawk", "heron", "larch", "lynx", "maple", "marsh", "meadow", "otter",
+    "owl", "peak", "pine", "plover", "quail", "raven", "ridge", "river", "robin", "sparrow",
+    "spruce", "stag", "stone", "summit", "swift", "timber", "valley", "wren",
+];
+
+/// Generates a Docker-style lowercase `adjective-noun` hostname for `--boot`
+/// when no explicit `--hostname` was supplied (e.g. `brisk-falcon`).
+///
+/// Uses stdlib `RandomState` (OS-entropy seeded) combined with PID, monotonic
+/// timestamp, and an atomic counter so zero extra crates are needed and rapid
+/// back-to-back calls produce distinct names.
+pub fn generate_boot_hostname() -> String {
+    use std::{
+        collections::hash_map::RandomState,
+        hash::BuildHasher,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let hash = RandomState::new().hash_one((std::process::id(), nanos, seq));
+    let adj = HOSTNAME_ADJECTIVES[(hash as usize) % HOSTNAME_ADJECTIVES.len()];
+    let noun = HOSTNAME_NOUNS[((hash >> 32) as usize) % HOSTNAME_NOUNS.len()];
+    format!("{adj}-{noun}")
+}
+
 /// `__NEW_UTS_LEN`: the maximum byte length of a `utsname` string field (the
 /// 65-byte field minus its NUL terminator).
 pub const MAX_UTS_NAME_LEN: usize = 64;
@@ -148,5 +192,28 @@ mod tests {
             assert_eq!(identity.hostname, OsString::from(DEFAULT_HOSTNAME));
             assert_eq!(identity.domainname, None);
         }
+    }
+
+    #[test]
+    fn test_generate_boot_hostname_format_and_variety() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let name = generate_boot_hostname();
+            assert!(validate_uts_name(OsStr::new(&name)).is_ok());
+            assert_ne!(name, DEFAULT_HOSTNAME);
+            let parts: Vec<&str> = name.split('-').collect();
+            assert_eq!(parts.len(), 2, "expected adjective-noun, got {name:?}");
+            for part in parts {
+                assert!(
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()),
+                    "expected lowercase ASCII word in {name:?}"
+                );
+            }
+            seen.insert(name);
+        }
+        assert!(
+            seen.len() > 1,
+            "expected varied generated hostnames, got {seen:?}"
+        );
     }
 }

@@ -1584,9 +1584,12 @@ impl VFS {
         mode: AccessMode,
         host_cwd: &Path,
     ) -> io::Result<Box<dyn Filesystem>> {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp_dir = tempfile::Builder::new().prefix("mirage-vbind-").tempdir()?;
         let file_path = temp_dir.path().join("file");
         std::fs::write(&file_path, content)?;
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644))?;
         let mut fs = super::filesystem::BindFilesystem::new(mount_point, file_path, Some(mode))
             .with_owned_temp_dir(std::sync::Arc::new(temp_dir));
         fs.prepare(host_cwd, false)?;
