@@ -144,6 +144,15 @@ pub struct Args {
     #[arg(long, conflicts_with = "quiet")]
     console: bool,
 
+    /// Boot the root filesystem as PID 1: implies `--console`, `--init`
+    /// (unless `--no-init`), and `--root` (unless `--no-root`), seeds
+    /// `container=lxc` (unless overridden via `-e container=...`), and
+    /// launches the first init binary found in the VFS (`/sbin/init`,
+    /// `/usr/sbin/init`, `/lib/systemd/systemd`, `/usr/lib/systemd/systemd`)
+    /// when `<CMD_AND_ARGS>` is omitted.
+    #[arg(long, conflicts_with = "quiet")]
+    boot: bool,
+
     /// Disable seccomp-bpf syscall filtering (intercept all syscalls via ptrace
     /// stops)
     #[arg(long)]
@@ -194,10 +203,15 @@ pub struct Args {
     #[arg(long, value_parser = UtsNameValueParser, value_name = "NAME")]
     domainname: Option<OsString>,
 
-    /// Command and its arguments. Use `--` before this to prevent mirage
-    /// from consuming flags meant for the traced command (e.g.
-    /// `mirage -m /:/:ro -- mycommand -v`).
-    #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
+    /// Command and its arguments (optional when `--boot` is set). Use `--`
+    /// before this to prevent mirage from consuming flags meant for the traced
+    /// command (e.g. `mirage -m /:/:ro -- mycommand -v`).
+    #[arg(
+        last = true,
+        required_unless_present = "boot",
+        num_args = 1..,
+        allow_hyphen_values = true
+    )]
     cmd_and_args: Vec<OsString>,
 }
 
@@ -237,10 +251,14 @@ where
     info!(?identity, "Resolved virtual identity");
 
     let mut cmd_and_args = app_args.cmd_and_args;
-    let cmd = cmd_and_args
-        .drain(..1)
-        .next()
-        .ok_or_else(|| anyhow!("cmd is required"))?;
+    let cmd = if cmd_and_args.is_empty() {
+        OsString::new()
+    } else {
+        cmd_and_args
+            .drain(..1)
+            .next()
+            .ok_or_else(|| anyhow!("cmd is required"))?
+    };
 
     // `--quiet` is sugar for redirecting all three streams to `/dev/null`.
     let (stdin, stdout, stderr) = if app_args.quiet {
@@ -253,10 +271,11 @@ where
     let init_mode = if app_args.no_init {
         false
     } else {
-        app_args.init || app_args.rootfs.is_some()
+        app_args.init || app_args.boot || app_args.rootfs.is_some()
     };
+    let console = app_args.console || app_args.boot;
     let mut mounts = app_args.mount;
-    let (console_pty, console_relay, stdin_fd, stdout_fd, stderr_fd) = if app_args.console {
+    let (console_pty, console_relay, stdin_fd, stdout_fd, stderr_fd) = if console {
         use std::os::fd::IntoRawFd;
         let pty = crate::tracer::console::ConsolePty::open()
             .context("failed to open virtual console PTY")?;
@@ -291,7 +310,8 @@ where
         stderr,
         seccomp: !app_args.no_seccomp,
         init_mode,
-        console_session: app_args.console,
+        boot: app_args.boot,
+        console_session: console,
         console_claim_ctty: None,
         identity,
         stdin_fd,
@@ -321,7 +341,7 @@ fn build_identity(args: &Args) -> IdentityConfig {
     let use_root = if args.no_root {
         false
     } else {
-        args.root || args.rootfs.is_some()
+        args.root || args.boot || args.rootfs.is_some()
     };
     let mut identity = if use_root {
         IdentityConfig::root()
@@ -801,5 +821,49 @@ mod tests {
         let err =
             Args::try_parse_from(["mirage", "--root", "--no-root", "--", "/bin/sh"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_cli_boot_flag_defaults_and_overrides() {
+        let resolve_init = |a: &Args| {
+            if a.no_init {
+                false
+            } else {
+                a.init || a.boot || a.rootfs.is_some()
+            }
+        };
+
+        let rootfs_boot = Args::parse_from(["mirage", "--rootfs", "/alpine", "--boot"]);
+        assert!(rootfs_boot.boot);
+        assert!(rootfs_boot.cmd_and_args.is_empty());
+        assert!(resolve_init(&rootfs_boot));
+        assert_eq!(build_identity(&rootfs_boot), IdentityConfig::root());
+        assert!(rootfs_boot.console || rootfs_boot.boot);
+
+        let bare_boot = Args::parse_from(["mirage", "--boot"]);
+        assert!(bare_boot.boot);
+        assert!(bare_boot.cmd_and_args.is_empty());
+        assert!(resolve_init(&bare_boot));
+        assert_eq!(build_identity(&bare_boot), IdentityConfig::root());
+
+        let opt_out = Args::parse_from(["mirage", "--boot", "--no-init", "--no-root"]);
+        assert!(!resolve_init(&opt_out));
+        assert_eq!(build_identity(&opt_out), IdentityConfig::from_host());
+
+        let custom_cmd =
+            Args::parse_from(["mirage", "--boot", "--", "/sbin/init", "--log-level=debug"]);
+        assert_eq!(
+            custom_cmd.cmd_and_args,
+            vec![
+                OsString::from("/sbin/init"),
+                OsString::from("--log-level=debug"),
+            ]
+        );
+
+        let err = Args::try_parse_from(["mirage", "--boot", "--quiet"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let err = Args::try_parse_from(["mirage", "--rootfs", "/alpine"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 }

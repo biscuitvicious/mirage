@@ -68,7 +68,7 @@ tty1::respawn:/sbin/getty 38400 tty1
         .hostname("alpine-boot")
         .seccomp(seccomp)
         .console_pty(&pty)?
-        .start("/sbin/init", [] as [&str; 0])?;
+        .boot()?;
 
     let mut out = String::new();
     let got_login = read_pty_until(&pty, &mut out, "login:", Duration::from_secs(10));
@@ -91,7 +91,7 @@ tty1::respawn:/sbin/getty 38400 tty1
     );
 
     pty.write_all_input(
-        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && echo id_\"\"ok\n",
+        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=lxc' && echo id_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "id_ok", Duration::from_secs(5)),
@@ -153,30 +153,92 @@ tty1::respawn:/sbin/getty 38400 tty1
     Ok(())
 }
 
+/// Verifies the zero-boilerplate CLI `--boot` invocation with an ephemeral
+/// `:scratch` overlay upper layer (no `-- /sbin/init`, `--console`, `--root`,
+/// or `-e container=lxc` needed) over a PTY.
+#[test]
+fn test_alpine_cli_boot_with_scratch_overlay() -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_cli_boot");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let ephemeral_parent = base.tmp.create_dir("ephemeral_parent");
+
+    let shadow_path = alpine_path.join("etc/shadow");
+    let shadow = fs::read_to_string(&shadow_path)?;
+    fs::write(&shadow_path, shadow.replacen("root:*:", "root::", 1))?;
+    fs::write(
+        alpine_path.join("etc/inittab"),
+        "\
+::sysinit:/bin/sh -c 'mkdir -p /run'
+tty1::respawn:/sbin/getty 38400 tty1
+::shutdown:/bin/echo cli_shutdown_ok
+",
+    )?;
+
+    let pty = ConsolePty::open()?;
+    pty.set_winsize(30, 100)?;
+    let slave_in = pty.dup_slave_fd()?;
+    let slave_out = pty.dup_slave_fd()?;
+    let slave_err = pty.dup_slave_fd()?;
+    // Clear FD_CLOEXEC so the spawned mirage CLI inherits the PTY slave.
+    for fd in [&slave_in, &slave_out, &slave_err] {
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) };
+    }
+
+    let rootfs_spec = format!("{}:lo,:scratch", alpine_path.display());
+    let mut child = std::process::Command::new(&GAUNTLET_ENV.mirage_cmd_path)
+        .env("TMPDIR", &ephemeral_parent)
+        .args(["--rootfs", &rootfs_spec, "--boot"])
+        .stdin(std::fs::File::from(slave_in))
+        .stdout(std::fs::File::from(slave_out))
+        .stderr(std::fs::File::from(slave_err))
+        .spawn()?;
+
+    let mut out = String::new();
+    assert!(
+        read_pty_until(&pty, &mut out, "login:", Duration::from_secs(10)),
+        "expected login: prompt from CLI --boot, got:\n{out}"
+    );
+    pty.write_all_input(b"root\n")?;
+    assert!(
+        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(5)),
+        "expected root prompt from CLI --boot, got:\n{out}"
+    );
+    pty.write_all_input(
+        b"test \"$(id -u):$(id -g)\" = 0:0 && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=lxc' && echo cli_boot_\"\"ok\n",
+    )?;
+    assert!(
+        read_pty_until(&pty, &mut out, "cli_boot_ok", Duration::from_secs(5)),
+        "expected cli_boot_ok, got:\n{out}"
+    );
+    pty.write_all_input(b"poweroff\n")?;
+    let status = child.wait()?;
+    let _ = read_pty_until(&pty, &mut out, "cli_shutdown_ok", Duration::from_secs(2));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "unexpected status {status:?}\n{out}"
+    );
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
+    Ok(())
+}
+
 /// Boots real external Linux rootfs images (Ubuntu Noble, Fedora 43, Arch Linux,
-/// Void Linux) as PID 1 via a disposable CoW overlay so the pre-extracted base
-/// images under `$MIRAGE_ROOTFS_DIR` are never mutated.
+/// Void Linux) as PID 1 via `Mirage::boot()` and an ephemeral `:scratch` overlay
+/// upper layer (zero extra systemd flags or explicit `container=` env) so the
+/// pre-extracted base images under `$MIRAGE_ROOTFS_DIR` are never mutated.
 #[rstest]
-#[case::ubuntu_noble(
-    "ubuntu-noble",
-    &["--log-target=console", "systemd.unit=multi-user.target"],
-    "systemd"
-)]
-#[case::fedora_43(
-    "fedora-43",
-    &["--log-target=console", "systemd.unit=multi-user.target"],
-    "systemd"
-)]
-#[case::archlinux(
-    "archlinux",
-    &["--log-target=console", "systemd.unit=multi-user.target"],
-    "systemd"
-)]
-#[case::voidlinux("voidlinux", &[], "runit")]
+#[case::ubuntu_noble("ubuntu-noble", "systemd")]
+#[case::fedora_43("fedora-43", "systemd")]
+#[case::archlinux("archlinux", "systemd")]
+#[case::voidlinux("voidlinux", "runit")]
 #[ignore = "requires MIRAGE_ROOTFS_DIR pointing to pre-extracted distro rootfs images (run with --ignored)"]
 fn test_external_distro_rootfs_boot_login_and_poweroff(
     #[case] distro: &str,
-    #[case] init_args: &[&str],
     #[case] expected_pid1_substr: &str,
 ) -> Result<()> {
     let rootfs_root = PathBuf::from(std::env::var_os("MIRAGE_ROOTFS_DIR").expect(
@@ -189,13 +251,11 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
         rootfs_base.display()
     );
 
-    let base = Gauntlet::bare(&GAUNTLET_ENV).via_library();
-    let upper_dir = base.tmp.create_dir("upper");
     let root_overlay = Mount::Overlay {
         mount_point: PathBuf::from("/"),
         layers: vec![
             OverlayLayer::Lower { path: rootfs_base },
-            OverlayLayer::Upper { path: upper_dir },
+            OverlayLayer::Scratch,
         ],
     };
 
@@ -206,10 +266,9 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
     let child = Mirage::new()
         .rootfs_mount(root_overlay)
         .hostname(&hostname)
-        .env("container=lxc")
         .seccomp(true)
         .console_pty(&pty)?
-        .start("/sbin/init", init_args)?;
+        .boot()?;
 
     let mut out = String::new();
     assert!(

@@ -1554,3 +1554,56 @@ fn test_mirage_root_identity_matrix() {
         assert_eq!(id.groups, vec![456]);
     }
 }
+
+#[test]
+fn test_boot_init_resolution_and_container_env_seeding() {
+    let mut env = vec![OsString::from("FOO=bar")];
+    seed_boot_container_env(&mut env);
+    assert_eq!(
+        env,
+        vec![OsString::from("FOO=bar"), OsString::from("container=lxc")]
+    );
+
+    let mut explicit = vec![OsString::from("container=mirage")];
+    seed_boot_container_env(&mut explicit);
+    assert_eq!(explicit, vec![OsString::from("container=mirage")]);
+
+    let mut inherited = vec![OsString::from("container")];
+    seed_boot_container_env(&mut inherited);
+    assert_eq!(inherited, vec![OsString::from("container")]);
+
+    // Init candidate resolution order: /sbin/init -> /usr/sbin/init ->
+    // /lib/systemd/systemd -> /usr/lib/systemd/systemd -> fallback /sbin/init.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let make_vfs = || {
+        VFS::from_mounts(
+            vec![Mount::Bind {
+                mount_point: PathBuf::from("/"),
+                host: root.clone(),
+                mode: Some(crate::tracer::vfs::AccessMode::ReadWrite),
+            }],
+            Shared::new(ProgramStats::default()),
+            tmp.path(),
+            false,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(
+        resolve_boot_init_cmd(&make_vfs()),
+        OsString::from("/sbin/init")
+    );
+
+    for (rel, expected) in [
+        ("usr/lib/systemd/systemd", "/usr/lib/systemd/systemd"),
+        ("lib/systemd/systemd", "/lib/systemd/systemd"),
+        ("usr/sbin/init", "/usr/sbin/init"),
+        ("sbin/init", "/sbin/init"),
+    ] {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"init").unwrap();
+        assert_eq!(resolve_boot_init_cmd(&make_vfs()), OsString::from(expected));
+    }
+}

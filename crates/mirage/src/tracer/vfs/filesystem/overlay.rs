@@ -35,6 +35,9 @@ use super::{Filesystem, handle_virtual_ancestor};
 pub struct ResolvedOverlayLayer {
     pub(super) path: AnchoredPath,
     pub(super) kind: OverlayLayerKind,
+    /// Ephemeral backing directory for `OverlayLayer::Scratch`; removed when
+    /// the last `VFS` clone drops.
+    pub(super) _scratch_dir: Option<std::sync::Arc<tempfile::TempDir>>,
 }
 
 impl ResolvedOverlayLayer {
@@ -94,6 +97,7 @@ impl ResolvedOverlayLayer {
     /// Prepare a resolved layer from a spec `OverlayLayer`: resolve relative
     /// paths, create dirs if requested, canonicalize, open anchors.
     fn prepare_from(spec: &OverlayLayer, host_cwd: &Path, mkdir: bool) -> io::Result<Self> {
+        let mut _scratch_dir = None;
         let (path, kind) = match spec {
             OverlayLayer::Lower { path } => {
                 let ap = resolve_anchored(path, host_cwd, mkdir)?;
@@ -101,6 +105,14 @@ impl ResolvedOverlayLayer {
             }
             OverlayLayer::Upper { path } => {
                 let ap = resolve_anchored(path, host_cwd, mkdir)?;
+                (ap, OverlayLayerKind::Upper)
+            }
+            OverlayLayer::Scratch => {
+                let tmp = tempfile::Builder::new()
+                    .prefix("mirage-scratch-")
+                    .tempdir()?;
+                let ap = resolve_anchored(tmp.path(), host_cwd, false)?;
+                _scratch_dir = Some(std::sync::Arc::new(tmp));
                 (ap, OverlayLayerKind::Upper)
             }
             OverlayLayer::Absent { path } => {
@@ -133,7 +145,11 @@ impl ResolvedOverlayLayer {
                 (AnchoredPath::new(norm), OverlayLayerKind::Absent)
             }
         };
-        Ok(Self { path, kind })
+        Ok(Self {
+            path,
+            kind,
+            _scratch_dir,
+        })
     }
 }
 
@@ -190,8 +206,15 @@ impl OverlayFilesystem {
                     OverlayLayer::Absent { path } => {
                         (AnchoredPath::new(path.clone()), OverlayLayerKind::Absent)
                     }
+                    OverlayLayer::Scratch => {
+                        (AnchoredPath::new(PathBuf::new()), OverlayLayerKind::Upper)
+                    }
                 };
-                ResolvedOverlayLayer { path, kind }
+                ResolvedOverlayLayer {
+                    path,
+                    kind,
+                    _scratch_dir: None,
+                }
             })
             .collect();
         Self {
@@ -261,6 +284,7 @@ impl OverlayFilesystem {
             sub_layers.push(ResolvedOverlayLayer {
                 path: ap,
                 kind: layer.kind,
+                _scratch_dir: layer._scratch_dir.clone(),
             });
             sub_specs.push(if layer.is_upper() {
                 OverlayLayer::Upper { path: p }

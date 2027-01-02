@@ -39,8 +39,8 @@ Mirage ships as both a CLI binary and an embeddable Rust library.
 # Run a shell inside an Alpine rootfs (wires /proc, /sys:ro, /sys/fs/cgroup, /dev, ephemeral /tmp, clean env, --init PID 1, and --root uid/gid 0; pass --no-init / --no-root to opt out)
 mirage --rootfs ./alpine -- /bin/ash
 
-# Boot a Linux rootfs as PID 1 into an interactive login console (Alpine, Ubuntu, Fedora, Arch, Void)
-mirage --rootfs ./alpine --console -- /sbin/init
+# Boot a Linux rootfs as PID 1 into an interactive login console (ephemeral :scratch upper layer; works with Alpine, Ubuntu, Fedora, Arch, Void)
+mirage --rootfs ./alpine:lo,:scratch --boot
 
 # Mount a host directory read-only into the guest
 mirage -m ./data:/data:ro -- ls /data
@@ -210,12 +210,12 @@ unicat/                Unicode formatting, truncation, rope, and CString FFI uti
 ## Usage
 
 ```
-Usage: mirage [OPTIONS] -- <CMD_AND_ARGS>...
+Usage: mirage [OPTIONS] [-- <CMD_AND_ARGS>...]
 
 Arguments:
-  <CMD_AND_ARGS>...  Command and its arguments. Use `--` before this to
-                     prevent mirage from consuming flags meant for the
-                     traced command (e.g. `mirage -m /:/:ro -- mycommand -v`)
+  [CMD_AND_ARGS]...  Command and its arguments (optional when `--boot` is set).
+                     Use `--` before this to prevent mirage from consuming flags
+                     meant for the traced command (e.g. `mirage -m /:/:ro -- mycommand -v`)
 
 Options:
   -m, --mount <MOUNT_SPEC>  Mount specification (see "Mount Syntax" below)
@@ -235,6 +235,12 @@ Options:
       --console             Allocate a virtual console PTY, bind-mount it onto
                             `/dev/console` and `/dev/tty1`, and bridge host
                             stdin/stdout/`SIGWINCH` in raw terminal mode
+      --boot                Boot the root filesystem as PID 1: implies
+                            `--console`, `--init` (unless `--no-init`), and
+                            `--root` (unless `--no-root`), seeds
+                            `container=lxc` (unless overridden), and launches
+                            `/sbin/init` (or systemd fallback) when
+                            `<CMD_AND_ARGS>` is omitted
       --no-seccomp          Disable seccomp-bpf syscall filtering (intercept all
                             syscalls via ptrace stops)
       --init                Enable coherent PID namespace virtualization (implied
@@ -282,6 +288,7 @@ single guest path:
 ```
 -m /mnt:/lower:lo                          single lower (RO overlay)
 -m /mnt:/lower:lo,/upper:up                lower + upper
+-m /mnt:/lower:lo,:scratch                 lower + ephemeral scratch upper (deleted on exit)
 -m /mnt:/lower_a:lo,/lower_b:lo,/upper:up  multi-layer stacked lowers
 ```
 
@@ -298,6 +305,7 @@ single guest path:
 Layer tokens:
 - `:lo` — Read-only lower layer (one or more, ordered bottom-up)
 - `:up` — Read-write upper layer (one or more; each captures the lowers directly beneath it)
+- `:scratch` — Ephemeral read-write upper layer (no path; deleted automatically on exit)
 
 Percent-encoding: literal colons in paths must be encoded as `%3A` (and `%` as `%25`).
 

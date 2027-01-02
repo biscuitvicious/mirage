@@ -243,6 +243,10 @@ pub enum OverlayLayer {
         /// relative, and free of `..`).
         path: PathBuf,
     },
+    /// An ephemeral read-write upper layer backed by a temporary directory
+    /// (`mirage-scratch-*` in `$TMPDIR`) created on mount prepare and deleted
+    /// when the last `VFS` clone drops.
+    Scratch,
 }
 
 impl OverlayLayer {
@@ -251,13 +255,14 @@ impl OverlayLayer {
             OverlayLayer::Lower { path }
             | OverlayLayer::Upper { path, .. }
             | OverlayLayer::Absent { path } => path.as_path(),
+            OverlayLayer::Scratch => Path::new(""),
         }
     }
 
     pub fn kind(&self) -> OverlayLayerKind {
         match self {
             OverlayLayer::Lower { .. } => OverlayLayerKind::Lower,
-            OverlayLayer::Upper { .. } => OverlayLayerKind::Upper,
+            OverlayLayer::Upper { .. } | OverlayLayer::Scratch => OverlayLayerKind::Upper,
             OverlayLayer::Absent { .. } => OverlayLayerKind::Absent,
         }
     }
@@ -492,12 +497,6 @@ impl std::error::Error for ParseMountError {}
 
 // ── Overlay parsing helpers ─────────────────────────────────────
 
-/// Represents one reassembled layer segment during overlay parsing.
-struct OverlaySegment {
-    path: OsString,
-    kind: OverlayLayerKind,
-}
-
 fn join_bytes(slices: &[&[u8]], sep: u8) -> Vec<u8> {
     let mut out = Vec::new();
     for (i, s) in slices.iter().enumerate() {
@@ -515,7 +514,7 @@ fn has_overlay_tokens(input: &[u8]) -> bool {
 
 fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, ParseMountError> {
     let pieces: Vec<&[u8]> = input.split(|&b| b == b',').collect();
-    let mut segments: Vec<OverlaySegment> = Vec::new();
+    let mut layers: Vec<OverlayLayer> = Vec::new();
     let mut accum: Vec<&[u8]> = Vec::new();
 
     for piece in &pieces {
@@ -523,28 +522,40 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
             accum.push(piece);
             let full = join_bytes(&accum, b',');
             let path = &full[..full.len() - 3];
-            segments.push(OverlaySegment {
-                path: OsStr::from_bytes(&percent_decode_bytes(path)).to_os_string(),
-                kind: OverlayLayerKind::Lower,
+            layers.push(OverlayLayer::Lower {
+                path: PathBuf::from(OsStr::from_bytes(&percent_decode_bytes(path))),
             });
             accum.clear();
         } else if piece.ends_with(b":up") {
             accum.push(piece);
             let full = join_bytes(&accum, b',');
             let rest = &full[..full.len() - 3];
-            segments.push(OverlaySegment {
-                path: OsStr::from_bytes(&percent_decode_bytes(rest)).to_os_string(),
-                kind: OverlayLayerKind::Upper,
+            layers.push(OverlayLayer::Upper {
+                path: PathBuf::from(OsStr::from_bytes(&percent_decode_bytes(rest))),
             });
             accum.clear();
         } else if piece.ends_with(b":absent") {
             accum.push(piece);
             let full = join_bytes(&accum, b',');
             let rest = &full[..full.len() - 7];
-            segments.push(OverlaySegment {
-                path: OsStr::from_bytes(&percent_decode_bytes(rest)).to_os_string(),
-                kind: OverlayLayerKind::Absent,
+            layers.push(OverlayLayer::Absent {
+                path: PathBuf::from(OsStr::from_bytes(&percent_decode_bytes(rest))),
             });
+            accum.clear();
+        } else if piece.ends_with(b":scratch") {
+            accum.push(piece);
+            let full = join_bytes(&accum, b',');
+            let rest = &full[..full.len() - 8];
+            if !rest.is_empty() {
+                return Err(ParseMountError(
+                    format!(
+                        "overlay :scratch layer does not take a path (got '{}')",
+                        String::from_utf8_lossy(rest)
+                    )
+                    .into(),
+                ));
+            }
+            layers.push(OverlayLayer::Scratch);
             accum.clear();
         } else {
             accum.push(piece);
@@ -556,27 +567,12 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
         let tail_str = String::from_utf8_lossy(&tail);
         return Err(ParseMountError(
             format!(
-                "incomplete overlay layer (missing :lo, :up, or :absent terminal): {}",
+                "incomplete overlay layer (missing :lo, :up, :absent, or :scratch terminal): {}",
                 tail_str
             )
             .into(),
         ));
     }
-
-    let layers: Vec<OverlayLayer> = segments
-        .into_iter()
-        .map(|seg| match seg.kind {
-            OverlayLayerKind::Lower => OverlayLayer::Lower {
-                path: PathBuf::from(seg.path),
-            },
-            OverlayLayerKind::Upper => OverlayLayer::Upper {
-                path: PathBuf::from(seg.path),
-            },
-            OverlayLayerKind::Absent => OverlayLayer::Absent {
-                path: PathBuf::from(seg.path),
-            },
-        })
-        .collect();
 
     Ok(Mount::Overlay {
         mount_point,
@@ -820,6 +816,9 @@ impl Mount {
                         OverlayLayer::Absent { path } => {
                             s.push(percent_encode_os(path.as_os_str()));
                             s.push(":absent");
+                        }
+                        OverlayLayer::Scratch => {
+                            s.push(":scratch");
                         }
                     }
                 }
@@ -1077,7 +1076,7 @@ impl Mount {
             | Mount::Shadow { mode, .. } => mode.unwrap_or(AccessMode::ReadWrite).is_writable(),
             Mount::Overlay { layers, .. } => layers
                 .iter()
-                .any(|l| matches!(l, OverlayLayer::Upper { .. })),
+                .any(|l| matches!(l, OverlayLayer::Upper { .. } | OverlayLayer::Scratch)),
             Mount::Empty { .. } | Mount::Absent { .. } | Mount::Proc { .. } => false,
             Mount::Scratch { .. } | Mount::Cgroup2 { .. } => true,
         }
@@ -1107,7 +1106,7 @@ impl Mount {
                 layers,
             } => {
                 for layer in layers.iter().rev() {
-                    if matches!(layer, OverlayLayer::Absent { .. }) {
+                    if matches!(layer, OverlayLayer::Absent { .. } | OverlayLayer::Scratch) {
                         continue;
                     }
                     if let Ok(suffix) = host_path.strip_prefix(layer.path()) {

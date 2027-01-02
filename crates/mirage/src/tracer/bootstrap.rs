@@ -282,6 +282,10 @@ pub struct BootstrapOptions {
     pub stderr: Stdio,
     pub seccomp: bool,
     pub init_mode: bool,
+    /// When `true`, seeds `container=lxc` (unless the caller already passed a
+    /// `container` entry) and auto-selects `/sbin/init` (or systemd fallback)
+    /// when `cmd` is empty.
+    pub boot: bool,
     /// When `true`, the trampoline detaches from any host controlling terminal
     /// (`setsid()`). Whether it also claims fd 0 with `TIOCSCTTY` is governed
     /// by `console_claim_ctty`.
@@ -323,6 +327,7 @@ impl Default for BootstrapOptions {
             stderr: Stdio::Inherit,
             seccomp: true,
             init_mode: false,
+            boot: false,
             console_session: false,
             console_claim_ctty: None,
             identity: IdentityConfig::from_host(),
@@ -653,6 +658,23 @@ impl Mirage {
     ) -> Result<std::process::ExitStatus> {
         let args = args.into_iter().map(Into::into).collect();
         Bootstrap::run_async(self.into_options(cmd.into(), args)).await
+    }
+
+    /// Boot the guest as PID 1 (mirroring CLI `--boot`): defaults `init` and
+    /// `root` to `true` (if unset), seeds `container=lxc` (unless overridden
+    /// via [`Self::env`]), and launches the first init candidate found in the
+    /// VFS (`/sbin/init`, `/usr/sbin/init`, `/lib/systemd/systemd`,
+    /// `/usr/lib/systemd/systemd`).
+    pub fn boot(mut self) -> Result<Child> {
+        if self.init_mode.is_none() {
+            self.init_mode = Some(true);
+        }
+        if self.root_identity.is_none() {
+            self.root_identity = Some(true);
+        }
+        let mut opts = self.into_options(OsString::new(), Vec::new());
+        opts.boot = true;
+        Bootstrap::start(opts)
     }
 
     /// Run `cmd` with `args` inside the virtual filesystem to completion and
@@ -1169,6 +1191,47 @@ pub(super) fn expand_rootfs_mounts(
     Ok(mounts)
 }
 
+/// Seeds `container=lxc` in PID 1's environment during `--boot` unless the
+/// caller already passed `container` or `container=...`.
+///
+/// `container=lxc` is recognized natively by systemd (`VIRTUALIZATION_LXC`),
+/// OpenRC (`RC_SYS=lxc`), and LinuxContainers.org/Incus systemd generators
+/// (which grep `/proc/1/environ` for `container=lxc`), and ignored harmlessly
+/// by BusyBox `init`, `runit`, and SysVinit.
+fn seed_boot_container_env(env_vars: &mut Vec<OsString>) {
+    let already_set = env_vars.iter().any(|entry| {
+        let bytes = entry.as_bytes();
+        bytes == b"container" || bytes.starts_with(b"container=")
+    });
+    if !already_set {
+        env_vars.push(OsString::from("container=lxc"));
+    }
+}
+
+/// Returns the first init candidate present in `vfs`, falling back to
+/// `/sbin/init` so normal resolution reports a clear error if none exist.
+fn resolve_boot_init_cmd(vfs: &VFS) -> OsString {
+    const CANDIDATES: &[&str] = &[
+        "/sbin/init",
+        "/usr/sbin/init",
+        "/lib/systemd/systemd",
+        "/usr/lib/systemd/systemd",
+    ];
+    for candidate in CANDIDATES {
+        if let Ok(resolved) = vfs.resolve(
+            Path::new(candidate),
+            Intent::Read,
+            Links::Follow,
+            Path::new("/"),
+        ) && let Ok(host) = resolved.try_into_host_path()
+            && host.is_file()
+        {
+            return OsString::from(*candidate);
+        }
+    }
+    OsString::from("/sbin/init")
+}
+
 fn build_vfs_and_workdir(
     rootfs: Option<Mount>,
     mounts: Vec<Mount>,
@@ -1568,12 +1631,13 @@ impl Bootstrap {
             cmd,
             args,
             clear_env,
-            env_vars,
+            mut env_vars,
             stdin,
             stdout,
             stderr,
             seccomp,
             init_mode,
+            boot,
             console_session,
             console_claim_ctty,
             identity,
@@ -1583,6 +1647,25 @@ impl Bootstrap {
             inherit_fds,
         } = opts;
         Self::validate_identity_names(&identity)?;
+
+        // Construct the VFS from the caller's mount list (expanding `--rootfs`
+        // macro mounts first when configured). Relative host paths are resolved
+        // against the host CWD, and missing host directories are optionally
+        // created (`mkdir`).
+        let (vfs, work_dir) =
+            build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
+
+        let cmd = if boot {
+            seed_boot_container_env(&mut env_vars);
+            if cmd.is_empty() {
+                resolve_boot_init_cmd(&vfs)
+            } else {
+                cmd
+            }
+        } else {
+            cmd
+        };
+
         let (cmd, argv, envp) = Self::build_execv_arguments(
             cmd,
             args,
@@ -1591,13 +1674,6 @@ impl Bootstrap {
             host_env,
             &identity.hostname,
         )?;
-
-        // Construct the VFS from the caller's mount list (expanding `--rootfs`
-        // macro mounts first when configured). Relative host paths are resolved
-        // against the host CWD, and missing host directories are optionally
-        // created (`mkdir`).
-        let (vfs, work_dir) =
-            build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
 
         // Resolve the guest workdir from args + host CWD + VFS. This is
         // bootstrap-only backwards mapping (the host CWD predates mirage).

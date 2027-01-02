@@ -200,6 +200,7 @@ enum OverlayLayerSpec {
     LowerDir(PathBuf),
     UpperTree(FsTree),
     UpperDir(PathBuf),
+    UpperScratch,
     Absent(PathBuf),
 }
 
@@ -242,6 +243,12 @@ impl OverlaySpec {
 
     pub fn upper_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.layers.push(OverlayLayerSpec::UpperDir(path.into()));
+        self
+    }
+
+    /// Append an ephemeral read-write `:scratch` upper layer deleted on exit.
+    pub fn upper_scratch(mut self) -> Self {
+        self.layers.push(OverlayLayerSpec::UpperScratch);
         self
     }
 
@@ -301,6 +308,7 @@ impl OverlaySpec {
                         OverlayLayer::Upper { path }
                     }
                     OverlayLayerSpec::UpperDir(path) => OverlayLayer::Upper { path },
+                    OverlayLayerSpec::UpperScratch => OverlayLayer::Scratch,
                     OverlayLayerSpec::Absent(path) => OverlayLayer::Absent { path },
                 }
             })
@@ -625,7 +633,7 @@ impl MountExt for Mount {
             Mount::Bind { host, .. } | Mount::Shadow { host, .. } => host.clone(),
             Mount::Overlay { layers, .. } => layers
                 .iter()
-                .find(|l| !matches!(l, OverlayLayer::Absent { .. }))
+                .find(|l| !matches!(l, OverlayLayer::Absent { .. } | OverlayLayer::Scratch))
                 .map(|l| l.path().to_owned())
                 .unwrap_or_default(),
             Mount::Empty { .. }
@@ -895,6 +903,39 @@ mod tests {
         let specs = mount.cmd_mnt_arg_specs();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0], "/work:/lower:lo,/upper:up");
+    }
+
+    #[test]
+    fn mount_spec_overlay_upper_scratch_and_host_path() {
+        let host_tmp = tempfile::tempdir().unwrap();
+        let env = test_env(host_tmp.path());
+        let g_tmp = GauntletTemp::new(&env).unwrap();
+        let mount = MountSpec::from(
+            MountSpec::overlay("/work")
+                .lower_dir("/lower")
+                .upper_scratch(),
+        )
+        .materialize(&g_tmp);
+        assert_eq!(
+            mount,
+            Mount::Overlay {
+                mount_point: PathBuf::from("/work"),
+                layers: vec![
+                    OverlayLayer::Lower {
+                        path: PathBuf::from("/lower"),
+                    },
+                    OverlayLayer::Scratch,
+                ],
+            }
+        );
+        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/work:/lower:lo,:scratch"]);
+        assert_eq!(mount.host_path(), PathBuf::from("/lower"));
+
+        let scratch_only = Mount::Overlay {
+            mount_point: PathBuf::from("/work"),
+            layers: vec![OverlayLayer::Scratch],
+        };
+        assert_eq!(scratch_only.host_path(), PathBuf::new());
     }
 
     #[test]

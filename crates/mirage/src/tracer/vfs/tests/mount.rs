@@ -2235,3 +2235,119 @@ fn test_vfs_mount_id_for_matches_mountinfo_numbering() {
         Some(2)
     );
 }
+
+#[test]
+fn test_overlay_scratch_layer_parse_display_and_ephemeral_lifecycle() {
+    use std::{ffi::OsStr, fs, str::FromStr};
+
+    let m = Mount::from_str("/work:/lo:lo,:scratch").unwrap();
+    assert_eq!(
+        m,
+        Mount::Overlay {
+            mount_point: PathBuf::from("/work"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: PathBuf::from("/lo"),
+                },
+                OverlayLayer::Scratch,
+            ],
+        }
+    );
+    assert_eq!(m.to_string(), "/work:/lo:lo,:scratch");
+    assert!(m.has_writable_layer());
+    assert_eq!(OverlayLayer::Scratch.path(), Path::new(""));
+    assert_eq!(OverlayLayer::Scratch.kind(), OverlayLayerKind::Upper);
+    assert_eq!(
+        m.try_unmap_host_path(Path::new("/lo/sub")),
+        Some(PathBuf::from("/work/sub"))
+    );
+    assert_eq!(m.try_unmap_host_path(Path::new("/unrelated/file")), None);
+
+    let rootfs = Mount::parse_rootfs(OsStr::new("/lo:lo,:scratch")).unwrap();
+    assert_eq!(
+        rootfs,
+        Mount::Overlay {
+            mount_point: PathBuf::from("/"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: PathBuf::from("/lo"),
+                },
+                OverlayLayer::Scratch,
+            ],
+        }
+    );
+
+    assert!(Mount::from_str("/work:/lo:lo,/foo:scratch").is_err());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lo = tmp.path().join("lo");
+    fs::create_dir_all(&lo).unwrap();
+    fs::write(lo.join("orig.txt"), b"lower").unwrap();
+
+    let mut vfs = VFS::default();
+    let host_cwd = tmp.path();
+    vfs.push_mount(
+        Mount::Overlay {
+            mount_point: PathBuf::from("/work"),
+            layers: vec![
+                OverlayLayer::Lower { path: lo.clone() },
+                OverlayLayer::Scratch,
+            ],
+        },
+        host_cwd,
+        false,
+    )
+    .unwrap();
+
+    let created = vfs
+        .resolve(
+            Path::new("/work/new.txt"),
+            Intent::Create,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap();
+    let new_host = created.try_into_host_path().unwrap();
+    let scratch_root = new_host.parent().unwrap().to_path_buf();
+    assert!(
+        scratch_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("mirage-scratch-")),
+        "expected mirage-scratch-* upper dir, got {scratch_root:?}"
+    );
+    fs::write(&new_host, b"ephemeral").unwrap();
+
+    let orig_cow = vfs
+        .resolve(
+            Path::new("/work/orig.txt"),
+            Intent::Write,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap();
+    let orig_host = orig_cow.try_into_host_path().unwrap();
+    fs::write(&orig_host, b"upper").unwrap();
+    assert_eq!(fs::read(lo.join("orig.txt")).unwrap(), b"lower");
+    assert!(!lo.join("new.txt").exists());
+    assert!(scratch_root.exists());
+
+    // Sub-path bind clone retains the scratch Arc<TempDir> after original VFS drops.
+    let sub_host = scratch_root.join("sub");
+    fs::create_dir_all(&sub_host).unwrap();
+    let sub_bind = vfs
+        .make_overlay_bind_subpath(Path::new("/work/sub"), PathBuf::from("/sub_bind"), host_cwd)
+        .unwrap()
+        .expect("expected directory sub_bind");
+
+    drop(vfs);
+    assert!(
+        scratch_root.exists(),
+        "sub_bind should keep scratch upper dir alive: {scratch_root:?}"
+    );
+    drop(sub_bind);
+    assert!(
+        !scratch_root.exists(),
+        "ephemeral scratch upper dir should be deleted once last clone drops: {scratch_root:?}"
+    );
+}

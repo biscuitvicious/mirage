@@ -2654,3 +2654,47 @@ fn test_overlay_absent_layer_truth_table() -> Result<()> {
 
     Ok(())
 }
+
+/// Verifies ephemeral `:scratch` overlay upper layers (`-m /work:<lo>:lo,:scratch`)
+/// support writes and CoW copy-up without mutating the lower layer, and delete
+/// the temporary `mirage-scratch-*` directory on exit in both CLI and library modes.
+#[rstest]
+#[case::binary(true)]
+#[case::library(false)]
+fn test_overlay_scratch_upper_layer_cli_and_library(#[case] use_binary: bool) -> Result<()> {
+    let base = if use_binary {
+        Gauntlet::host_bind(&GAUNTLET_ENV).via_binary()
+    } else {
+        Gauntlet::host_bind(&GAUNTLET_ENV).via_library()
+    };
+    let lower = base.tmp.create_dir("scratch_ovl_lo");
+    let ephemeral_parent = base.tmp.create_dir("ephemeral_parent");
+    fs::write(lower.join("base.txt"), b"from_lower")?;
+
+    let g = base.with_mount(
+        MountSpec::overlay("/work")
+            .lower_dir(&lower)
+            .upper_scratch(),
+    );
+    let cmd = g.run_sh(
+        "set -e; \
+         test \"$(cat /work/base.txt)\" = from_lower; \
+         printf 'cow' > /work/base.txt; \
+         printf 'created' > /work/new.txt; \
+         test \"$(cat /work/base.txt)\" = cow; \
+         test \"$(cat /work/new.txt)\" = created",
+    );
+    if use_binary {
+        cmd.tracer_env("TMPDIR", &ephemeral_parent).ok();
+    } else {
+        cmd.ok();
+    }
+
+    assert_eq!(fs::read(lower.join("base.txt"))?, b"from_lower");
+    assert!(!lower.join("new.txt").exists());
+    if use_binary {
+        assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
+    }
+
+    Ok(())
+}
