@@ -728,50 +728,67 @@ ubuntu;noble;arm64;default;20261222_07:42;/images/ubuntu/noble/arm64/default/202
         assert!(!out2.join("extra").exists());
     }
 
+    /// Write a minimal POSIX ustar `.tar.gz` archive without spawning external tools,
+    /// so tests can construct `0o000` entries even when unprivileged and without `python3`.
+    fn write_ustar_tar_gz(dst: &Path, entries: &[(&str, u32, Option<&[u8]>)]) {
+        use std::io::Write;
+
+        use flate2::{Compression, write::GzEncoder};
+
+        let file = File::create(dst).unwrap();
+        let mut gz = GzEncoder::new(file, Compression::default());
+
+        for &(name, mode, data) in entries {
+            assert!(name.len() <= 100, "tar entry name too long: {name}");
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size = data.map_or(0, <[u8]>::len);
+            header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = if data.is_none() { b'5' } else { b'0' };
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+
+            let cksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            header[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+
+            gz.write_all(&header).unwrap();
+            if let Some(bytes) = data {
+                gz.write_all(bytes).unwrap();
+                let rem = bytes.len() % 512;
+                if rem != 0 {
+                    let pad = [0u8; 512];
+                    gz.write_all(&pad[..512 - rem]).unwrap();
+                }
+            }
+        }
+
+        gz.write_all(&[0u8; 1024]).unwrap();
+        gz.finish().unwrap();
+    }
+
     #[test]
     fn test_ensure_extracted_makes_unreadable_shadow_files_readable() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("cache");
-        let src_dir = tmp.path().join("src");
-        let etc_dir = src_dir.join("etc");
         fs::create_dir_all(&cache_dir).unwrap();
-        fs::create_dir_all(&etc_dir).unwrap();
 
-        let shadow = etc_dir.join("shadow");
-        let gshadow = etc_dir.join("gshadow");
-        let hosts = etc_dir.join("hosts");
-        fs::write(&shadow, b"root:*:20000:0:99999:7:::\n").unwrap();
-        fs::write(&gshadow, b"root:*::\n").unwrap();
-        fs::write(&hosts, b"127.0.0.1 localhost\n").unwrap();
-        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
-
-        // Build archive via python3 tarfile so 0o000 members are stored cleanly
-        // even when running unprivileged (GNU tar cannot open 0o000 source files).
         let archive = cache_dir.join("shadow-x86_64.tar.gz");
-        let status = Command::new("python3")
-            .args([
-                "-c",
-                r#"
-import io, sys, tarfile
-dst = sys.argv[1]
-with tarfile.open(dst, "w:gz") as tf:
-    for name, mode, data in [
-        ("etc/shadow", 0o000, b"root:*:20000:0:99999:7:::\n"),
-        ("etc/gshadow", 0o000, b"root:*::\n"),
-        ("etc/hosts", 0o644, b"127.0.0.1 localhost\n"),
-    ]:
-        info = tarfile.TarInfo(name=name)
-        info.mode = mode
-        info.size = len(data)
-        tf.addfile(info, io.BytesIO(data))
-"#,
-            ])
-            .arg(&archive)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        write_ustar_tar_gz(
+            &archive,
+            &[
+                ("etc/", 0o755, None),
+                ("etc/shadow", 0o000, Some(b"root:*:20000:0:99999:7:::\n")),
+                ("etc/gshadow", 0o000, Some(b"root:*::\n")),
+                ("etc/hosts", 0o644, Some(b"127.0.0.1 localhost\n")),
+            ],
+        );
 
         let spec = RootfsSpec {
             name: "shadow".to_string(),
