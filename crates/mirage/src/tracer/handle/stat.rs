@@ -31,6 +31,8 @@ const STATX_MNT_ID_UNIQUE: u32 = 0x0000_4000;
 const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 const S_IFMT_U32: u32 = 0o170000;
 const S_IFDIR_U32: u32 = 0o040000;
+const S_IFREG_U32: u32 = 0o100000;
+const S_IFSOCK_U32: u32 = 0o140000;
 
 /// Encodes `(major, minor)` using Linux's `st_dev` (`makedev`) bit layout so
 /// `statx` `(stx_dev_major, stx_dev_minor)` matches `stat.st_dev` across
@@ -501,13 +503,17 @@ fn stat_exit(thread: &mut TracedThread, syscall: &CurrentSyscall, buf_ptr: u64) 
         let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
         let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
-        let new_mode = match vfs
+        let mut new_mode = match vfs
             .virtual_meta_for(guest_ino)
             .and_then(|m| m.special_mode_bits)
         {
             Some(bits) => (orig_mode & !0o6000) | (bits & 0o6000),
             None => orig_mode,
         };
+        if (new_mode & S_IFMT_U32) == S_IFREG_U32 && vfs.is_virtual_unix_socket(host_dev, host_ino)
+        {
+            new_mode = (new_mode & !S_IFMT_U32) | S_IFSOCK_U32;
+        }
         let merged_nlink = if is_dir {
             target_guest_path
                 .as_deref()
@@ -609,13 +615,17 @@ fn statx_exit(
         let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
         let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
-        let new_mode = match vfs
+        let mut new_mode = match vfs
             .virtual_meta_for(guest_ino)
             .and_then(|m| m.special_mode_bits)
         {
             Some(bits) => (orig_mode & !0o6000) | (bits & 0o6000),
             None => orig_mode,
         };
+        if (new_mode & S_IFMT_U32) == S_IFREG_U32 && vfs.is_virtual_unix_socket(host_dev, host_ino)
+        {
+            new_mode = (new_mode & !S_IFMT_U32) | S_IFSOCK_U32;
+        }
         let merged_nlink = if want_nlink {
             target_guest_path
                 .as_deref()

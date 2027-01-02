@@ -357,6 +357,30 @@ impl ResolutionResult {
     }
 }
 
+/// Metadata for a virtualized `AF_UNIX` pathname socket backed by a regular
+/// placeholder file and an abstract namespace socket (`\0mirage-sock:...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualUnixSocket {
+    /// Abstract socket name bytes (without the leading `\0`).
+    pub abstract_name: Vec<u8>,
+    /// Original guest `sun_path` passed to `bind(2)`.
+    pub guest_path: PathBuf,
+}
+
+/// Shared registry mapping placeholder `(host_dev, host_ino)` and abstract
+/// socket names for virtualized `AF_UNIX` sockets. Shared via `Arc` across
+/// `CLONE_NEWNS` boundaries so cross-namespace daemons stay reachable.
+#[derive(Clone, Debug, Default)]
+pub struct VirtualUnixSocketRegistry {
+    /// Active placeholder inode -> abstract socket binding.
+    pub by_inode: HashMap<(u64, u64), VirtualUnixSocket>,
+    /// Abstract socket name -> guest path for reverse-mapping `getsockname`,
+    /// `getpeername`, `accept*`, and `recv*` (kept after `unlink` while open).
+    pub by_abstract: HashMap<Vec<u8>, PathBuf>,
+    /// Monotonic generation counter ensuring unique abstract socket names.
+    next_gen: u64,
+}
+
 /// In-memory virtual ownership and special mode bits (`S_ISUID`/`S_ISGID`)
 /// recorded for a guest inode on `chown`/`lchown`/`fchown`/`fchownat`/`chmod*`
 /// so `stat`/`lstat`/`fstat`/`newfstatat`/`statx` round-trip rootless metadata
@@ -404,6 +428,12 @@ pub struct VFS {
     /// the Mirage root so `getsockname`, `getpeername`, `accept*`, and
     /// `recv*` return exact guest paths.
     pub unix_socket_paths: HashMap<PathBuf, PathBuf>,
+    /// Shared registry of virtualized `AF_UNIX` sockets backed by placeholder
+    /// files + abstract namespace sockets (`EACCES` / `ENAMETOOLONG` fallback).
+    pub virtual_unix_sockets: Shared<VirtualUnixSocketRegistry>,
+    /// Cached per-`st_dev` probe results for whether the host filesystem
+    /// allows creating pathname `AF_UNIX` sockets (`sock_file:create`).
+    pub host_unix_bind_allowed: Shared<HashMap<u64, bool>>,
     /// Fingerprint-validated cache for pure VFS path resolutions.
     resolution_cache: ResolutionCache,
     /// Shared timing and cache-hit statistics accumulator.
@@ -521,6 +551,8 @@ impl VFS {
             virtual_meta: RefCell::new(HashMap::new()),
             lower_copyup_index: RefCell::new(HashMap::new()),
             unix_socket_paths: HashMap::new(),
+            virtual_unix_sockets: Shared::new(VirtualUnixSocketRegistry::default()),
+            host_unix_bind_allowed: Shared::new(HashMap::new()),
             resolution_cache: ResolutionCache::new(),
             stats,
         }
@@ -679,6 +711,84 @@ impl VFS {
 
     pub fn virtual_meta_for(&self, guest_ino: u64) -> Option<VirtualFileMeta> {
         self.virtual_meta.borrow().get(&guest_ino).copied()
+    }
+
+    /// Returns `true` when at least one virtualized `AF_UNIX` socket exists.
+    pub fn has_virtual_unix_sockets(&self) -> bool {
+        !self.virtual_unix_sockets.lock().by_inode.is_empty()
+    }
+
+    /// Returns `true` if `(host_dev, host_ino)` backs a virtualized `AF_UNIX`
+    /// socket placeholder.
+    pub fn is_virtual_unix_socket(&self, host_dev: u64, host_ino: u64) -> bool {
+        self.virtual_unix_sockets
+            .lock()
+            .by_inode
+            .contains_key(&(host_dev, host_ino))
+    }
+
+    /// Allocates a unique abstract socket name (without leading `\0`),
+    /// guaranteed well under Linux's `UNIX_PATH_MAX - 1` (`107`) byte limit.
+    pub fn allocate_virtual_unix_abstract_name(&self, host_dev: u64, host_ino: u64) -> Vec<u8> {
+        let mut reg = self.virtual_unix_sockets.lock();
+        let seq = reg.next_gen;
+        reg.next_gen = reg.next_gen.wrapping_add(1);
+        format!(
+            "mirage-sock:{}:{host_dev:x}:{host_ino:x}:{seq:x}",
+            std::process::id()
+        )
+        .into_bytes()
+    }
+
+    /// Registers a successfully bound virtualized `AF_UNIX` socket.
+    pub fn register_virtual_unix_socket(
+        &self,
+        host_dev: u64,
+        host_ino: u64,
+        abstract_name: Vec<u8>,
+        guest_path: PathBuf,
+    ) {
+        let mut reg = self.virtual_unix_sockets.lock();
+        reg.by_abstract
+            .insert(abstract_name.clone(), guest_path.clone());
+        reg.by_inode.insert(
+            (host_dev, host_ino),
+            VirtualUnixSocket {
+                abstract_name,
+                guest_path,
+            },
+        );
+    }
+
+    /// Looks up the abstract socket name for a virtual socket placeholder inode.
+    pub fn lookup_virtual_unix_socket_by_inode(
+        &self,
+        host_dev: u64,
+        host_ino: u64,
+    ) -> Option<Vec<u8>> {
+        self.virtual_unix_sockets
+            .lock()
+            .by_inode
+            .get(&(host_dev, host_ino))
+            .map(|entry| entry.abstract_name.clone())
+    }
+
+    /// Reverse-maps an abstract socket name back to its guest `sun_path`.
+    pub fn lookup_virtual_unix_socket_by_abstract(&self, abstract_name: &[u8]) -> Option<PathBuf> {
+        self.virtual_unix_sockets
+            .lock()
+            .by_abstract
+            .get(abstract_name)
+            .cloned()
+    }
+
+    /// Removes a placeholder inode mapping after `unlink(2)` (keeping
+    /// `by_abstract` intact so already-open sockets still reverse-map).
+    pub fn remove_virtual_unix_socket_inode(&self, host_dev: u64, host_ino: u64) {
+        self.virtual_unix_sockets
+            .lock()
+            .by_inode
+            .remove(&(host_dev, host_ino));
     }
 
     /// Compute guest-visible `(uid, gid)` for `guest_ino`: applies any explicit

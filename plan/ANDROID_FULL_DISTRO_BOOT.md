@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Action)** — [Abstract `AF_UNIX` socket virtualization fallback](#step-1-action--abstract-af_unix-socket-virtualization-fallback)
+- [x] **Step 1 (Action)** — [Abstract `AF_UNIX` socket virtualization fallback](#step-1-action--abstract-af_unix-socket-virtualization-fallback)
 - [ ] **Step 2 (Experiment)** — [Minimal `NETLINK_ROUTE` shim for Ubuntu `systemd 255` on Android](#step-2-experiment--minimal-netlink_route-shim-for-ubuntu-systemd-255-on-android)
 - [ ] **Step 3 (Action)** — [Productionize winning `NETLINK_ROUTE` strategy](#step-3-action--productionize-winning-netlink_route-strategy)
 - [ ] **Step 4 (Experiment)** — [Virtual FIFOs for SELinux-restricted Android](#step-4-experiment--virtual-fifos-for-selinux-restricted-android)

@@ -394,6 +394,10 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
                 .commit_post(&syscall.tracked.post_mutations)?;
         }
 
+        if let Some((dev, ino)) = syscall.tracked.unlinked_virtual_sock.take() {
+            thread.vfs_view().remove_virtual_unix_socket_inode(dev, ino);
+        }
+
         if matches!(syscall.nr, mkdir | mkdirat)
             && let Some(rw) = syscall.tracked.path_rewrites.first()
             && let Some((_mp, host_root, rel)) =

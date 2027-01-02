@@ -1054,6 +1054,23 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
+    // Opening a virtualized `AF_UNIX` socket placeholder (without `O_PATH`)
+    // must fail with `ENXIO` just like Linux `sock_no_open`.
+    if def.is_open()
+        && !open_info.is_opath()
+        && !resolved.is_virtual()
+        && thread.vfs_view().has_virtual_unix_sockets()
+        && let Some(hp) = resolved.host_path()
+        && fs::symlink_metadata(hp).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            thread.vfs_view().is_virtual_unix_socket(m.dev(), m.ino())
+        })
+    {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(Errno::ENXIO), &regs)?;
+        return Ok(());
+    }
+
     if def.is_access() {
         let (mode_idx, _) = def
             .flags_arg_find("open_mode")
@@ -1411,6 +1428,22 @@ fn auto_resolve_path_arg(
 
         if !resolved.post_mutations.is_empty() {
             syscall.tracked.post_mutations = resolved.post_mutations.clone();
+        }
+
+        if matches!(
+            syscall.nr,
+            crate::registry::generated::Sysnr::unlink | crate::registry::generated::Sysnr::unlinkat
+        ) && (syscall.nr == crate::registry::generated::Sysnr::unlink
+            || (syscall.args[2] & libc::AT_REMOVEDIR as u64) == 0)
+            && thread.vfs_view().has_virtual_unix_sockets()
+            && let Some(hp) = resolved.host_path()
+        {
+            use std::os::unix::fs::MetadataExt;
+            let vfs = thread.vfs_view();
+            syscall.tracked.unlinked_virtual_sock = fs::symlink_metadata(hp)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+                .filter(|&(dev, ino)| vfs.is_virtual_unix_socket(dev, ino));
         }
 
         if def.name == "chdir" {

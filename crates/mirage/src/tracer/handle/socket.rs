@@ -19,8 +19,8 @@ use crate::{
     tracee::registers::EntryStop,
     tracer::{
         thread::TracedThread,
-        vfs::{Intent, Links, mask_host_path, try_mask_host_path},
-        work_state::{CurrentSyscall, PendingUnixBind, SendmmsgRewrite},
+        vfs::{Intent, Links, VFS, mask_host_path, try_mask_host_path},
+        work_state::{CurrentSyscall, PendingUnixBind, PendingVirtualUnixSocket, SendmmsgRewrite},
     },
 };
 
@@ -109,6 +109,77 @@ fn encode_sockaddr_un(
         2 + UNIX_PATH_MAX
     };
     Ok((buf, addrlen))
+}
+
+/// Encodes a Linux abstract-namespace `AF_UNIX` socket address (`\0` + `name`,
+/// with NO trailing NUL). Rejects empty names and names `>= UNIX_PATH_MAX` with
+/// `Errno::ENAMETOOLONG` (the leading `\0` consumes 1 of the 108 bytes).
+fn encode_abstract_sockaddr_un(
+    name: &[u8],
+) -> std::result::Result<([u8; 2 + UNIX_PATH_MAX], usize), Errno> {
+    if name.is_empty() || name.len() >= UNIX_PATH_MAX {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    let mut buf = [0u8; 2 + UNIX_PATH_MAX];
+    buf[0..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
+    buf[2] = 0;
+    buf[3..3 + name.len()].copy_from_slice(name);
+    Ok((buf, 3 + name.len()))
+}
+
+/// Probes whether the host filesystem backing `parent_dir` permits creating
+/// pathname `AF_UNIX` sockets (`sock_file:create`), caching the result per
+/// `st_dev`. Unwritable directories (`0o555`) are not cached as disallowed so
+/// the real `bind(2)` returns the kernel's genuine permission error.
+fn probe_host_unix_bind_allowed(vfs: &VFS, parent_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let Ok(meta) = fs::metadata(parent_dir) else {
+        return true;
+    };
+    let dev = meta.dev();
+    if let Some(&allowed) = vfs.host_unix_bind_allowed.lock().get(&dev) {
+        return allowed;
+    }
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let probe_sock = parent_dir.join(format!(".mirage_sprobe_{pid}_{seq}"));
+    if probe_sock.as_os_str().as_bytes().len() > UNIX_PATH_MAX {
+        return false;
+    }
+
+    match UnixDatagram::bind(&probe_sock) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe_sock);
+            vfs.host_unix_bind_allowed.lock().insert(dev, true);
+            true
+        }
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::EOPNOTSUPP)
+            ) =>
+        {
+            let probe_file = parent_dir.join(format!(".mirage_fprobe_{pid}_{seq}"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_file)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&probe_file);
+                    vfs.host_unix_bind_allowed.lock().insert(dev, false);
+                    false
+                }
+                Err(_) => true,
+            }
+        }
+        Err(_) => true,
+    }
 }
 
 /// Parses `"socket:[12345]"` from `/proc/<pid>/fd/<n>` into `Some(12345)`.
@@ -327,7 +398,7 @@ enum UnixSockaddrRewrite {
     Rewritten {
         buf: [u8; 2 + UNIX_PATH_MAX],
         len: usize,
-        bind_record: Option<PendingUnixBind>,
+        bind_record: Option<Box<PendingUnixBind>>,
     },
 }
 
@@ -551,13 +622,37 @@ fn resolve_unix_sockaddr_entry(
         }
     };
 
-    if !is_mount_transformed && resolved_host_path == original_path {
-        return Ok(UnixSockaddrRewrite::Passthrough);
+    if !is_bind {
+        let abstract_target = {
+            let vfs = thread.vfs_view();
+            if vfs.has_virtual_unix_sockets() {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(&resolved_host_path)
+                    .ok()
+                    .and_then(|m| vfs.lookup_virtual_unix_socket_by_inode(m.dev(), m.ino()))
+            } else {
+                None
+            }
+        };
+        if let Some(abstract_name) = abstract_target {
+            let (sockaddr_buf, new_addrlen) = match encode_abstract_sockaddr_un(&abstract_name) {
+                Ok(v) => v,
+                Err(errno) => {
+                    super::suppress(thread, syscall, Err(errno))?;
+                    return Ok(UnixSockaddrRewrite::Suppressed);
+                }
+            };
+            return Ok(UnixSockaddrRewrite::Rewritten {
+                buf: sockaddr_buf,
+                len: new_addrlen,
+                bind_record: None,
+            });
+        }
     }
 
     // Fit the resolved host path into `UNIX_PATH_MAX` (108 bytes). If the
     // absolute host path exceeds 108 bytes, try expressing it relative to the
-    // tracee's real host CWD before failing with ENAMETOOLONG.
+    // tracee's real host CWD before falling back to an abstract socket.
     let wire_path: Cow<'_, Path> = {
         let abs = resolved_host_path.as_path();
         if abs.as_os_str().as_bytes().len() <= UNIX_PATH_MAX {
@@ -582,27 +677,100 @@ fn resolve_unix_sockaddr_entry(
     };
     let wire_bytes = wire_path.as_os_str().as_bytes();
 
+    if is_bind {
+        let use_abstract = wire_bytes.len() > UNIX_PATH_MAX
+            || resolved_host_path
+                .parent()
+                .is_some_and(|p| !probe_host_unix_bind_allowed(&thread.vfs_view(), p));
+        if use_abstract {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let placeholder = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o777)
+                .open(&resolved_host_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    super::suppress(thread, syscall, Err(Errno::EADDRINUSE))?;
+                    return Ok(UnixSockaddrRewrite::Suppressed);
+                }
+                Err(e) => {
+                    super::suppress(thread, syscall, Err(e.into_nix()))?;
+                    return Ok(UnixSockaddrRewrite::Suppressed);
+                }
+            };
+            let (host_dev, host_ino) = match placeholder.metadata() {
+                Ok(m) => (m.dev(), m.ino()),
+                Err(e) => {
+                    let _ = fs::remove_file(&resolved_host_path);
+                    super::suppress(thread, syscall, Err(e.into_nix()))?;
+                    return Ok(UnixSockaddrRewrite::Suppressed);
+                }
+            };
+            let abstract_name = thread
+                .vfs_view()
+                .allocate_virtual_unix_abstract_name(host_dev, host_ino);
+            let (sockaddr_buf, new_addrlen) = match encode_abstract_sockaddr_un(&abstract_name) {
+                Ok(v) => v,
+                Err(errno) => {
+                    let _ = fs::remove_file(&resolved_host_path);
+                    super::suppress(thread, syscall, Err(errno))?;
+                    return Ok(UnixSockaddrRewrite::Suppressed);
+                }
+            };
+            return Ok(UnixSockaddrRewrite::Rewritten {
+                buf: sockaddr_buf,
+                len: new_addrlen,
+                bind_record: Some(Box::new(PendingUnixBind {
+                    wire_path: resolved_host_path.clone(),
+                    host_path: resolved_host_path,
+                    guest_path: original_path.to_path_buf(),
+                    virtual_socket: Some(PendingVirtualUnixSocket {
+                        host_dev,
+                        host_ino,
+                        abstract_name,
+                    }),
+                })),
+            });
+        }
+    }
+
+    if !is_mount_transformed && resolved_host_path == original_path {
+        return Ok(UnixSockaddrRewrite::Passthrough);
+    }
+
     let (sockaddr_buf, new_addrlen) = match encode_sockaddr_un(wire_bytes) {
         Ok(v) => v,
         Err(errno) => {
-            debug!(
-                syscall = %syscall.nr,
-                host_path = ?resolved_host_path,
-                len = wire_bytes.len(),
-                "AF_UNIX resolved host path exceeds UNIX_PATH_MAX (108), suppressing with ENAMETOOLONG"
-            );
-            super::suppress(thread, syscall, Err(errno))?;
+            if !is_bind {
+                let fallback_err = match fs::metadata(&resolved_host_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => Errno::ENOENT,
+                    Ok(_) => Errno::ECONNREFUSED,
+                    Err(e) => e.into_nix(),
+                };
+                super::suppress(thread, syscall, Err(fallback_err))?;
+            } else {
+                debug!(
+                    syscall = %syscall.nr,
+                    host_path = ?resolved_host_path,
+                    len = wire_bytes.len(),
+                    "AF_UNIX resolved host path exceeds UNIX_PATH_MAX (108), suppressing with ENAMETOOLONG"
+                );
+                super::suppress(thread, syscall, Err(errno))?;
+            }
             return Ok(UnixSockaddrRewrite::Suppressed);
         }
     };
 
     let bind_record = if is_bind {
         let wire_owned = wire_path.into_owned();
-        Some(PendingUnixBind {
+        Some(Box::new(PendingUnixBind {
             wire_path: wire_owned,
             host_path: resolved_host_path,
             guest_path: original_path.to_path_buf(),
-        })
+            virtual_socket: None,
+        }))
     } else {
         None
     };
@@ -644,7 +812,7 @@ pub fn af_unix_entry(
             })?;
 
             if let Some(rec) = bind_record {
-                syscall.tracked.unix_bind = Some(rec);
+                syscall.tracked.unix_bind = Some(*rec);
             }
 
             info!(
@@ -661,13 +829,26 @@ pub fn af_unix_entry(
 /// succeeds so `getsockname`/`getpeername`/`accept*`/`recv*` can recover the
 /// exact guest `sun_path`.
 pub fn bind_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
-    if let Some(rec) = syscall.tracked.unix_bind.take()
-        && syscall.result == Ok(0)
-    {
-        let mut vfs = thread.vfs_view();
-        vfs.unix_socket_paths
-            .insert(rec.wire_path, rec.guest_path.clone());
-        vfs.unix_socket_paths.insert(rec.host_path, rec.guest_path);
+    let Some(rec) = syscall.tracked.unix_bind.take() else {
+        return;
+    };
+    if syscall.result == Ok(0) {
+        let vfs = thread.vfs_view();
+        if let Some(vs) = rec.virtual_socket {
+            vfs.register_virtual_unix_socket(
+                vs.host_dev,
+                vs.host_ino,
+                vs.abstract_name,
+                rec.guest_path,
+            );
+        } else {
+            let mut vfs = vfs;
+            vfs.unix_socket_paths
+                .insert(rec.wire_path, rec.guest_path.clone());
+            vfs.unix_socket_paths.insert(rec.host_path, rec.guest_path);
+        }
+    } else if rec.virtual_socket.is_some() {
+        let _ = fs::remove_file(&rec.host_path);
     }
 }
 
@@ -1187,8 +1368,41 @@ fn reverse_map_sockaddr_buf(
         Err(_) => return Ok(None),
     };
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
-    if family != libc::AF_UNIX as u16 || raw[2] == 0 {
+    if family != libc::AF_UNIX as u16 {
         return Ok(None);
+    }
+
+    // Abstract-namespace socket: only reverse-map entries created by Mirage's
+    // virtualized `AF_UNIX` fallback; genuine guest abstract sockets pass through.
+    if raw[2] == 0 {
+        if readable <= 3 {
+            return Ok(None);
+        }
+        let abstract_bytes = &raw[3..readable];
+        let guest_path = thread
+            .vfs_view()
+            .lookup_virtual_unix_socket_by_abstract(abstract_bytes);
+        let Some(guest_path) = guest_path else {
+            return Ok(None);
+        };
+        let Ok((buf, new_len)) = encode_sockaddr_un(guest_path.as_os_str().as_bytes()) else {
+            return Ok(None);
+        };
+        let write_len = new_len.min(cap);
+        if super::try_guest_exit(thread, syscall, |mem| {
+            mem.write_bytes(addr_ptr, &buf[..write_len])
+        })?
+        .is_none()
+        {
+            return Ok(None);
+        }
+        debug!(
+            syscall = %syscall.nr,
+            ?guest_path,
+            new_len,
+            "Abstract virtual AF_UNIX output sockaddr_un reverse-mapped"
+        );
+        return Ok(Some(new_len as u32));
     }
 
     let path_slice = &raw[2..];
@@ -1465,5 +1679,93 @@ mod tests {
             ),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn test_encode_abstract_sockaddr_un_bounds() {
+        let (buf, len) = encode_abstract_sockaddr_un(b"mirage-sock:1:2:3").unwrap();
+        assert_eq!(len, 3 + 17);
+        assert_eq!(u16::from_ne_bytes([buf[0], buf[1]]), libc::AF_UNIX as u16);
+        assert_eq!(buf[2], 0);
+        assert_eq!(&buf[3..len], b"mirage-sock:1:2:3");
+
+        let exact_107 = vec![b'x'; UNIX_PATH_MAX - 1];
+        let (buf, len) = encode_abstract_sockaddr_un(&exact_107).unwrap();
+        assert_eq!(len, 2 + UNIX_PATH_MAX);
+        assert_eq!(buf[2], 0);
+        assert_eq!(&buf[3..len], exact_107.as_slice());
+
+        assert_eq!(encode_abstract_sockaddr_un(b""), Err(Errno::ENAMETOOLONG));
+        let exact_108 = vec![b'y'; UNIX_PATH_MAX];
+        assert_eq!(
+            encode_abstract_sockaddr_un(&exact_108),
+            Err(Errno::ENAMETOOLONG)
+        );
+    }
+
+    #[test]
+    fn test_virtual_unix_socket_registry_and_clone_newns_sharing() {
+        use std::path::PathBuf;
+
+        let vfs = VFS::default();
+        let cloned = vfs.clone_for_new_namespace();
+
+        assert!(!vfs.has_virtual_unix_sockets());
+        let name = vfs.allocate_virtual_unix_abstract_name(7, 42);
+        let name2 = cloned.allocate_virtual_unix_abstract_name(7, 42);
+        assert_ne!(name, name2);
+        assert!(name.len() < UNIX_PATH_MAX);
+
+        vfs.register_virtual_unix_socket(7, 42, name.clone(), PathBuf::from("/run/test.sock"));
+        assert!(cloned.has_virtual_unix_sockets());
+        assert!(cloned.is_virtual_unix_socket(7, 42));
+        assert_eq!(
+            cloned.lookup_virtual_unix_socket_by_inode(7, 42),
+            Some(name.clone())
+        );
+        assert_eq!(
+            cloned.lookup_virtual_unix_socket_by_abstract(&name),
+            Some(PathBuf::from("/run/test.sock"))
+        );
+
+        // Removing the inode (unlink) stops inode lookups while keeping
+        // abstract reverse-mapping alive for already-open sockets.
+        cloned.remove_virtual_unix_socket_inode(7, 42);
+        assert!(!vfs.has_virtual_unix_sockets());
+        assert_eq!(vfs.lookup_virtual_unix_socket_by_inode(7, 42), None);
+        assert_eq!(
+            vfs.lookup_virtual_unix_socket_by_abstract(&name),
+            Some(PathBuf::from("/run/test.sock"))
+        );
+    }
+
+    #[test]
+    fn test_probe_host_unix_bind_allowed_writable_and_unwritable() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let vfs = VFS::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let writable = tmp.path().join("rw");
+        fs::create_dir(&writable).unwrap();
+
+        let dev = fs::metadata(&writable).unwrap().dev();
+        let expected = probe_host_unix_bind_allowed(&vfs, &writable);
+        // Subsequent call hits the per-dev cache regardless of whether the host
+        // allows pathname AF_UNIX sockets (true on Linux, false on Android SELinux).
+        assert_eq!(vfs.host_unix_bind_allowed.lock().get(&dev), Some(&expected));
+
+        // Unwritable directory (0o555) returns true without caching false so
+        // real bind(2) reports the genuine kernel permission error.
+        if unsafe { libc::geteuid() != 0 } {
+            let ro_dir = tmp.path().join("ro");
+            fs::create_dir(&ro_dir).unwrap();
+            let vfs2 = VFS::default();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_dev = fs::metadata(&ro_dir).unwrap().dev();
+            let res = probe_host_unix_bind_allowed(&vfs2, &ro_dir);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(res);
+            assert!(!vfs2.host_unix_bind_allowed.lock().contains_key(&ro_dev));
+        }
     }
 }

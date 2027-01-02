@@ -413,6 +413,11 @@ pub struct TrackedSyscallState {
     /// `wire_path`/`host_path -> original_guest_path` on `Ok(0)`.
     pub unix_bind: Option<PendingUnixBind>,
 
+    /// Placeholder `(host_dev, host_ino)` of a virtualized `AF_UNIX` socket
+    /// being removed by an in-flight `unlink`/`unlinkat`, cleared from
+    /// `VFS::virtual_unix_sockets` only when the syscall succeeds.
+    pub unlinked_virtual_sock: Option<(u64, u64)>,
+
     /// Saved initial output `socklen_t` buffer capacity for `getsockname`,
     /// `getpeername`, `accept`, `accept4`, `recvfrom`, and `recvmsg`.
     pub sock_out_cap: Option<u32>,
@@ -443,6 +448,18 @@ pub struct TrackedSyscallState {
     pub post_mutations: Vec<super::vfs::PostSyscallMutation>,
 }
 
+/// Metadata for an in-flight virtualized `AF_UNIX` `bind(2)` using a regular
+/// placeholder file and an abstract namespace socket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingVirtualUnixSocket {
+    /// Host device ID of the created placeholder file.
+    pub host_dev: u64,
+    /// Host inode number of the created placeholder file.
+    pub host_ino: u64,
+    /// Abstract socket name bytes (without the leading `\0`).
+    pub abstract_name: Vec<u8>,
+}
+
 /// Mapping recorded at `AF_UNIX` `bind(2)` entry so the exit stop can
 /// register `wire_path`/`host_path -> guest_path` once the bind succeeds.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -453,6 +470,8 @@ pub struct PendingUnixBind {
     pub host_path: PathBuf,
     /// Original guest `sun_path` passed to `bind(2)`.
     pub guest_path: PathBuf,
+    /// Present when `bind(2)` fell back to a placeholder + abstract socket.
+    pub virtual_socket: Option<PendingVirtualUnixSocket>,
 }
 
 /// Scratch `mmsghdr` vector metadata saved at `sendmmsg(2)` entry so the exit

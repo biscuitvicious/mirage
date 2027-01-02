@@ -833,6 +833,482 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
     Ok(())
 }
 
+/// Abstract `AF_UNIX` socket virtualization fallback when the resolved host
+/// path exceeds `UNIX_PATH_MAX` (`108` bytes) or the host filesystem denies
+/// pathname `sock_file:create` (`EACCES`, e.g., unrooted Android SELinux).
+#[apply(gauntlet_lib_test)]
+fn test_af_unix_abstract_fallback_long_host_path_and_semantics(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    let long_rel = format!("{}/{}", "a".repeat(60), "b".repeat(60));
+    let long_host_dir = gauntlet.tmp.create_dir(&long_rel);
+    fs::write(long_host_dir.join("existing.txt"), b"keep-me")?;
+    assert!(
+        long_host_dir.as_os_str().len() > 115,
+        "expected host dir > 115 bytes, got {}",
+        long_host_dir.as_os_str().len()
+    );
+
+    let gauntlet = gauntlet.with_mount(MountSpec::bind("/s").rw().host(&long_host_dir));
+    gauntlet_probe!(&gauntlet, |p| {
+        let extract_path = |addr: &libc::sockaddr_un, len: libc::socklen_t| -> Vec<u8> {
+            assert_eq!(addr.sun_family, libc::AF_UNIX as libc::sa_family_t);
+            let avail = (len as usize).saturating_sub(2).min(addr.sun_path.len());
+            #[allow(clippy::unnecessary_cast)]
+            let raw: Vec<u8> = addr.sun_path[..avail].iter().map(|&c| c as u8).collect();
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            raw[..end].to_vec()
+        };
+        let read_d_types = |dir: &std::ffi::CStr| -> Vec<(String, u8)> {
+            let mut out = Vec::new();
+            let fd = unsafe {
+                libc::open(
+                    dir.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    0,
+                )
+            };
+            if fd < 0 {
+                return out;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                let n =
+                    unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let mut off = 0usize;
+                while off < n as usize {
+                    let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                    let d_type = buf[off + 18];
+                    let name_bytes = &buf[off + 19..off + reclen];
+                    let nul = name_bytes
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(name_bytes.len());
+                    out.push((
+                        String::from_utf8_lossy(&name_bytes[..nul]).into_owned(),
+                        d_type,
+                    ));
+                    off += reclen;
+                }
+            }
+            unsafe { libc::close(fd) };
+            out
+        };
+        let expect_rc0 = |p: &mut Probe, label: &str, rc: i32| {
+            if rc != 0 {
+                p.fail(format!(
+                    "{label}: expected 0, got {rc} (err={})",
+                    p.last_errno()
+                ));
+            }
+        };
+
+        // 1. SOCK_STREAM bind/listen/connect/send/recv + getsockname/getpeername.
+        let srv = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if srv < 0 {
+            p.fail(format!("1 socket(srv) failed: err={}", p.last_errno()));
+        } else {
+            let (stream_addr, stream_len) = p.make_unix_addr(b"/s/stream.sock");
+            if unsafe {
+                libc::bind(
+                    srv,
+                    (&stream_addr as *const libc::sockaddr_un).cast(),
+                    stream_len,
+                )
+            } != 0
+            {
+                p.fail(format!(
+                    "1 bind(/s/stream.sock) failed: err={}",
+                    p.last_errno()
+                ));
+                unsafe { libc::close(srv) };
+            } else {
+                expect_rc0(&mut p, "1 listen(srv)", unsafe { libc::listen(srv, 4) });
+
+                let mut gsn: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut gsn_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockname(
+                        srv,
+                        (&mut gsn as *mut libc::sockaddr_un).cast(),
+                        &mut gsn_len,
+                    )
+                } == 0
+                {
+                    p.expect_eq(
+                        "1 getsockname",
+                        extract_path(&gsn, gsn_len),
+                        b"/s/stream.sock".to_vec(),
+                    );
+                } else {
+                    p.fail(format!("1 getsockname failed: err={}", p.last_errno()));
+                }
+
+                let cli = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                expect_rc0(&mut p, "1 connect(/s/stream.sock)", unsafe {
+                    libc::connect(
+                        cli,
+                        (&stream_addr as *const libc::sockaddr_un).cast(),
+                        stream_len,
+                    )
+                });
+                let acc = unsafe {
+                    libc::accept4(
+                        srv,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if acc < 0 {
+                    p.fail(format!("1 accept4 failed: err={}", p.last_errno()));
+                } else {
+                    let mut gpn: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                    let mut gpn_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                    if unsafe {
+                        libc::getpeername(
+                            cli,
+                            (&mut gpn as *mut libc::sockaddr_un).cast(),
+                            &mut gpn_len,
+                        )
+                    } == 0
+                    {
+                        p.expect_eq(
+                            "1 getpeername",
+                            extract_path(&gpn, gpn_len),
+                            b"/s/stream.sock".to_vec(),
+                        );
+                    } else {
+                        p.fail(format!("1 getpeername failed: err={}", p.last_errno()));
+                    }
+                    let sent = unsafe { libc::send(cli, b"hello".as_ptr().cast(), 5, 0) };
+                    p.expect_eq("1 send len", sent, 5);
+                    let mut buf = [0u8; 16];
+                    let recvd = unsafe { libc::recv(acc, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                    p.expect_eq("1 recv", &buf[..recvd.max(0) as usize], b"hello".as_slice());
+                    unsafe { libc::close(acc) };
+                }
+                unsafe { libc::close(cli) };
+
+                // 2. SOCK_DGRAM bind + sendto/recvfrom + sendmsg/recvmsg.
+                let dsrv = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
+                };
+                let dcli = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
+                };
+                let (dsrv_addr, dsrv_len) = p.make_unix_addr(b"/s/dgram.sock");
+                let (dcli_addr, dcli_len) = p.make_unix_addr(b"/s/client.sock");
+                expect_rc0(&mut p, "2 bind(dgram.sock)", unsafe {
+                    libc::bind(
+                        dsrv,
+                        (&dsrv_addr as *const libc::sockaddr_un).cast(),
+                        dsrv_len,
+                    )
+                });
+                expect_rc0(&mut p, "2 bind(client.sock)", unsafe {
+                    libc::bind(
+                        dcli,
+                        (&dcli_addr as *const libc::sockaddr_un).cast(),
+                        dcli_len,
+                    )
+                });
+                let n = unsafe {
+                    libc::sendto(
+                        dcli,
+                        b"dgram".as_ptr().cast(),
+                        5,
+                        0,
+                        (&dsrv_addr as *const libc::sockaddr_un).cast(),
+                        dsrv_len,
+                    )
+                };
+                p.expect_eq("2 sendto len", n, 5);
+                let mut dbuf = [0u8; 16];
+                let mut from: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut from_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                let rn = unsafe {
+                    libc::recvfrom(
+                        dsrv,
+                        dbuf.as_mut_ptr().cast(),
+                        dbuf.len(),
+                        0,
+                        (&mut from as *mut libc::sockaddr_un).cast(),
+                        &mut from_len,
+                    )
+                };
+                p.expect_eq(
+                    "2 recvfrom data",
+                    &dbuf[..rn.max(0) as usize],
+                    b"dgram".as_slice(),
+                );
+                p.expect_eq(
+                    "2 recvfrom peer",
+                    extract_path(&from, from_len),
+                    b"/s/client.sock".to_vec(),
+                );
+
+                let mut siov = libc::iovec {
+                    iov_base: b"mmsg".as_ptr() as *mut libc::c_void,
+                    iov_len: 4,
+                };
+                let mut shdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                shdr.msg_name = (&dsrv_addr as *const libc::sockaddr_un) as *mut libc::c_void;
+                shdr.msg_namelen = dsrv_len;
+                shdr.msg_iov = &mut siov;
+                shdr.msg_iovlen = 1;
+                p.expect_eq("2 sendmsg len", unsafe { libc::sendmsg(dcli, &shdr, 0) }, 4);
+
+                let mut mbuf = [0u8; 16];
+                let mut riov = libc::iovec {
+                    iov_base: mbuf.as_mut_ptr().cast(),
+                    iov_len: mbuf.len(),
+                };
+                let mut rfrom: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut rhdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                rhdr.msg_name = (&mut rfrom as *mut libc::sockaddr_un).cast();
+                rhdr.msg_namelen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                rhdr.msg_iov = &mut riov;
+                rhdr.msg_iovlen = 1;
+                let mrn = unsafe { libc::recvmsg(dsrv, &mut rhdr, 0) };
+                p.expect_eq(
+                    "2 recvmsg data",
+                    &mbuf[..mrn.max(0) as usize],
+                    b"mmsg".as_slice(),
+                );
+                p.expect_eq(
+                    "2 recvmsg peer",
+                    extract_path(&rfrom, rhdr.msg_namelen),
+                    b"/s/client.sock".to_vec(),
+                );
+                unsafe {
+                    libc::close(dsrv);
+                    libc::close(dcli);
+                }
+
+                // 3. stat, lstat, statx, and O_PATH + fstat all report S_IFSOCK.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                expect_rc0(&mut p, "3 stat", unsafe {
+                    libc::stat(c"/s/stream.sock".as_ptr(), &mut st)
+                });
+                p.expect_eq(
+                    "3 stat mode",
+                    (st.st_mode as u32) & libc::S_IFMT,
+                    libc::S_IFSOCK,
+                );
+                let mut lst: libc::stat = unsafe { std::mem::zeroed() };
+                expect_rc0(&mut p, "3 lstat", unsafe {
+                    libc::lstat(c"/s/stream.sock".as_ptr(), &mut lst)
+                });
+                p.expect_eq(
+                    "3 lstat mode",
+                    (lst.st_mode as u32) & libc::S_IFMT,
+                    libc::S_IFSOCK,
+                );
+                let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+                expect_rc0(&mut p, "3 statx", unsafe {
+                    libc::statx(
+                        libc::AT_FDCWD,
+                        c"/s/stream.sock".as_ptr(),
+                        0,
+                        libc::STATX_TYPE,
+                        &mut stx,
+                    )
+                });
+                p.expect_eq(
+                    "3 statx mode",
+                    (stx.stx_mode as u32) & libc::S_IFMT,
+                    libc::S_IFSOCK,
+                );
+                let opath = unsafe {
+                    libc::open(
+                        c"/s/stream.sock".as_ptr(),
+                        libc::O_PATH | libc::O_CLOEXEC,
+                        0,
+                    )
+                };
+                if opath < 0 {
+                    p.fail(format!("3 open(O_PATH) failed: err={}", p.last_errno()));
+                } else {
+                    let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+                    expect_rc0(&mut p, "3 fstat(O_PATH)", unsafe {
+                        libc::fstat(opath, &mut fst)
+                    });
+                    p.expect_eq(
+                        "3 fstat(O_PATH) mode",
+                        (fst.st_mode as u32) & libc::S_IFMT,
+                        libc::S_IFSOCK,
+                    );
+                    unsafe { libc::close(opath) };
+                }
+
+                // 4. getdents64 reports DT_SOCK for stream.sock/dgram.sock and DT_REG for existing.txt.
+                let dents = read_d_types(c"/s");
+                let dtype_of = |name: &str| dents.iter().find(|e| e.0 == name).map(|e| e.1);
+                p.expect_eq(
+                    "4 DT_SOCK stream.sock",
+                    dtype_of("stream.sock"),
+                    Some(libc::DT_SOCK),
+                );
+                p.expect_eq(
+                    "4 DT_SOCK dgram.sock",
+                    dtype_of("dgram.sock"),
+                    Some(libc::DT_SOCK),
+                );
+                p.expect_eq(
+                    "4 DT_REG existing.txt",
+                    dtype_of("existing.txt"),
+                    Some(libc::DT_REG),
+                );
+
+                // 5. open(O_RDONLY) on virtual socket fails with ENXIO.
+                p.expect_errno("5 open(O_RDONLY) ENXIO", Errno::ENXIO, || unsafe {
+                    libc::open(
+                        c"/s/stream.sock".as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                        0,
+                    ) as libc::c_long
+                });
+
+                // 6. Duplicate bind and bind over existing regular file fail with EADDRINUSE.
+                let dup_s = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                p.expect_errno(
+                    "6 duplicate bind EADDRINUSE",
+                    Errno::EADDRINUSE,
+                    || unsafe {
+                        libc::bind(
+                            dup_s,
+                            (&stream_addr as *const libc::sockaddr_un).cast(),
+                            stream_len,
+                        ) as libc::c_long
+                    },
+                );
+                let (exist_addr, exist_len) = p.make_unix_addr(b"/s/existing.txt");
+                p.expect_errno(
+                    "6 bind existing.txt EADDRINUSE",
+                    Errno::EADDRINUSE,
+                    || unsafe {
+                        libc::bind(
+                            dup_s,
+                            (&exist_addr as *const libc::sockaddr_un).cast(),
+                            exist_len,
+                        ) as libc::c_long
+                    },
+                );
+                unsafe { libc::close(dup_s) };
+                p.expect_eq(
+                    "6 existing.txt intact",
+                    fs::read_to_string("/s/existing.txt").ok(),
+                    Some("keep-me".to_string()),
+                );
+
+                // 7. Re-bind on already-bound socket fails with EINVAL and leaves no placeholder.
+                let (leak_addr, leak_len) = p.make_unix_addr(b"/s/leaked.sock");
+                p.expect_errno("7 re-bind bound socket EINVAL", Errno::EINVAL, || unsafe {
+                    libc::bind(
+                        srv,
+                        (&leak_addr as *const libc::sockaddr_un).cast(),
+                        leak_len,
+                    ) as libc::c_long
+                });
+                let mut leak_st: libc::stat = unsafe { std::mem::zeroed() };
+                p.expect_errno("7 no leaked placeholder", Errno::ENOENT, || unsafe {
+                    libc::lstat(c"/s/leaked.sock".as_ptr(), &mut leak_st) as libc::c_long
+                });
+
+                // 8. rename preserves S_IFSOCK, DT_SOCK, and live connect.
+                expect_rc0(&mut p, "8 rename", unsafe {
+                    libc::rename(c"/s/stream.sock".as_ptr(), c"/s/moved.sock".as_ptr())
+                });
+                let mut mv_st: libc::stat = unsafe { std::mem::zeroed() };
+                expect_rc0(&mut p, "8 lstat moved.sock", unsafe {
+                    libc::lstat(c"/s/moved.sock".as_ptr(), &mut mv_st)
+                });
+                p.expect_eq(
+                    "8 moved.sock S_IFSOCK",
+                    (mv_st.st_mode as u32) & libc::S_IFMT,
+                    libc::S_IFSOCK,
+                );
+                let dents2 = read_d_types(c"/s");
+                p.expect_eq(
+                    "8 DT_SOCK moved.sock",
+                    dents2.iter().find(|e| e.0 == "moved.sock").map(|e| e.1),
+                    Some(libc::DT_SOCK),
+                );
+                let (moved_addr, moved_len) = p.make_unix_addr(b"/s/moved.sock");
+                let mv_cli = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                expect_rc0(&mut p, "8 connect moved.sock", unsafe {
+                    libc::connect(
+                        mv_cli,
+                        (&moved_addr as *const libc::sockaddr_un).cast(),
+                        moved_len,
+                    )
+                });
+                unsafe { libc::close(mv_cli) };
+
+                // 9. Closing server without unlink leaves stale placeholder (ECONNREFUSED / EADDRINUSE).
+                unsafe { libc::close(srv) };
+                let stale_cli = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                p.expect_errno(
+                    "9 connect stale ECONNREFUSED",
+                    Errno::ECONNREFUSED,
+                    || unsafe {
+                        libc::connect(
+                            stale_cli,
+                            (&moved_addr as *const libc::sockaddr_un).cast(),
+                            moved_len,
+                        ) as libc::c_long
+                    },
+                );
+                p.expect_errno("9 bind stale EADDRINUSE", Errno::EADDRINUSE, || unsafe {
+                    libc::bind(
+                        stale_cli,
+                        (&moved_addr as *const libc::sockaddr_un).cast(),
+                        moved_len,
+                    ) as libc::c_long
+                });
+                unsafe { libc::close(stale_cli) };
+
+                // 10. unlink removes placeholder, connect -> ENOENT, and re-bind succeeds.
+                expect_rc0(&mut p, "10 unlink moved.sock", unsafe {
+                    libc::unlink(c"/s/moved.sock".as_ptr())
+                });
+                let post_s = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                p.expect_errno("10 connect unlinked ENOENT", Errno::ENOENT, || unsafe {
+                    libc::connect(
+                        post_s,
+                        (&moved_addr as *const libc::sockaddr_un).cast(),
+                        moved_len,
+                    ) as libc::c_long
+                });
+                expect_rc0(&mut p, "10 re-bind moved.sock", unsafe {
+                    libc::bind(
+                        post_s,
+                        (&moved_addr as *const libc::sockaddr_un).cast(),
+                        moved_len,
+                    )
+                });
+                unsafe { libc::close(post_s) };
+            }
+        }
+    })?;
+
+    Ok(())
+}
+
 /// Complete `AF_UNIX` coverage: `getsockname`, `getpeername`, `accept`/`accept4`,
 /// connectionless `SOCK_DGRAM` (`sendto`, `sendmsg`, `sendmmsg`, `recvfrom`,
 /// `recvmsg`, `recvmmsg`) address virtualization & reverse-mapping, and

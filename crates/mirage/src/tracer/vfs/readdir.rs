@@ -320,6 +320,18 @@ impl super::VfsView<&VFS> {
             }
         }
 
+        if self.vfs.has_virtual_unix_sockets() {
+            for entry in entries.values_mut() {
+                if entry.d_type == libc::DT_REG
+                    && self
+                        .vfs
+                        .is_virtual_unix_socket(entry.host_dev, entry.host_ino)
+                {
+                    entry.d_type = libc::DT_SOCK;
+                }
+            }
+        }
+
         let mut list: Vec<DirEntry> = entries.into_values().collect();
         // Deterministic ordering: `.`, `..`, then lexicographical by raw bytes
         // so `rewinddir` + saved `telldir` cookies stay stable on unmodified dirs.
