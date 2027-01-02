@@ -293,12 +293,11 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test fchmod returns EBUSY on mount points (both virtual ancestors and bind
-/// mounts).
+/// Test fchmod returns EBUSY on synthetic virtual ancestors and EROFS on
+/// read-only bind-mounted directory roots.
 ///
 /// /work/child_a is a virtual ancestor — open returns synthetic fd → EBUSY.
-/// /work/child_a/grandchild_b is a real bind-mounted directory → EBUSY (mount
-/// point).
+/// /work/child_a/grandchild_b is a real read-only bind-mounted directory → EROFS.
 #[apply(gauntlet_test)]
 fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
@@ -314,7 +313,7 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("fchmod 755 /work/child_a/grandchild_b".args())
-        .errno(Errno::EBUSY)
+        .errno(Errno::EROFS)
         .bind("/work/child_a/grandchild_b", |b| {
             b.root().perm(0o700);
         });
@@ -383,7 +382,8 @@ fn test_futimens_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test futimens returns EBUSY on mount points and synthetic fds.
+/// Test futimens returns EBUSY on synthetic virtual ancestors and EROFS on
+/// read-only bind-mounted directory roots.
 #[apply(gauntlet_test)]
 fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
@@ -398,7 +398,7 @@ fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> 
 
     gauntlet
         .run_scout("futimens 123456789 /work/child_a/grandchild_b".args())
-        .errno(Errno::EBUSY);
+        .errno(Errno::EROFS);
 
     Ok(())
 }
@@ -443,18 +443,28 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test fchown returns EBUSY on mount points (synthetic fd and real bind
-/// mount).
+/// Test fchown returns EBUSY on synthetic virtual ancestors, succeeds on
+/// writable bind-mounted directory roots, and returns EROFS on read-only
+/// bind-mounted directory roots.
 #[apply(gauntlet_test)]
 fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount(
-        "/work/child_a/grandchild_b",
-        AccessMode::ReadWrite,
-        |bind| {
-            write(bind.join("file.txt"), "content")?;
-            Ok(())
-        },
-    );
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount(
+            "/work/child_a/grandchild_b",
+            AccessMode::ReadWrite,
+            |bind| {
+                write(bind.join("file.txt"), "content")?;
+                Ok(())
+            },
+        )
+        .with_tmp_bind_mount(
+            "/work/child_a/grandchild_ro",
+            AccessMode::ReadOnly,
+            |bind| {
+                write(bind.join("file.txt"), "content")?;
+                Ok(())
+            },
+        );
 
     gauntlet
         .run_scout("fchown 0 0 /work/child_a".args())
@@ -462,7 +472,11 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("fchown 0 0 /work/child_a/grandchild_b".args())
-        .errno(Errno::EBUSY);
+        .ok();
+
+    gauntlet
+        .run_scout("fchown 0 0 /work/child_a/grandchild_ro".args())
+        .errno(Errno::EROFS);
 
     Ok(())
 }
@@ -2244,5 +2258,223 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
         !up.join("ro444.txt").exists(),
         "access(W_OK) must NOT copy up lower file into upper"
     );
+    Ok(())
+}
+
+/// Non-structural FD metadata mutations (`fsetxattr`, `fremovexattr`, `fchmod`,
+/// `fchown`, `futimens`, `fchmodat2(..., AT_EMPTY_PATH)`,
+/// `fchownat(..., AT_EMPTY_PATH)`) must succeed on writable directory mount
+/// roots (dynamic `tmpfs`/`ramfs` and RW bind mounts, matching Linux and
+/// fixing systemd's `step CREDENTIALS` `EBUSY`), return `EROFS` on RO mount
+/// roots, and keep `EBUSY` on synthetic virtual-ancestor FDs and structural
+/// `rmdir`/`rename` of mount roots.
+#[apply(gauntlet_lib_test)]
+fn test_fd_metadata_on_writable_and_readonly_mount_roots(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let g = gauntlet
+        .with_root(true)
+        .with_tmp_bind_mount("/mnt_meta/rw_bind", AccessMode::ReadWrite, |bind| {
+            fs::set_permissions(bind, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        })
+        .with_tmp_bind_mount("/mnt_meta/ro_bind", AccessMode::ReadOnly, |bind| {
+            fs::set_permissions(bind, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        })
+        .with_tmp_bind_mount("/mnt_meta/dyn_parent", AccessMode::ReadWrite, |bind| {
+            fs::create_dir(bind.join("tmpfs"))?;
+            fs::create_dir(bind.join("ramfs"))?;
+            Ok(())
+        });
+
+    gauntlet_probe!(&g, |p| {
+        let do_mount = |fstype: &std::ffi::CStr, target: &std::ffi::CStr| {
+            let rc = unsafe {
+                libc::mount(
+                    fstype.as_ptr(),
+                    target.as_ptr(),
+                    fstype.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                Err(Errno::from_raw(
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        p.expect_eq(
+            "mount tmpfs",
+            do_mount(c"tmpfs", c"/mnt_meta/dyn_parent/tmpfs"),
+            Ok(()),
+        );
+        p.expect_eq(
+            "mount ramfs",
+            do_mount(c"ramfs", c"/mnt_meta/dyn_parent/ramfs"),
+            Ok(()),
+        );
+
+        let check_writable_root = |p: &mut Probe, label: &str, path: &std::ffi::CStr| {
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                p.fail(format!("{label}: open failed errno={}", p.last_errno()));
+                return;
+            }
+
+            // fsetxattr / fremovexattr (accept Ok or EOPNOTSUPP if host FS lacks user xattrs,
+            // never EBUSY).
+            let key = c"user.mirage_cred";
+            let val = b"ok";
+            let sx = unsafe { sys::fsetxattr(fd, key, val.as_ptr(), val.len(), 0i32) };
+            if !matches!(sx, Ok(0) | Err(Errno::EOPNOTSUPP)) {
+                p.fail(format!("{label}: fsetxattr unexpected {sx:?}"));
+            }
+            if sx == Ok(0) {
+                p.expect_sys_ok(&format!("{label}: fremovexattr"), unsafe {
+                    sys::fremovexattr(fd, key)
+                });
+            }
+
+            p.expect_eq(
+                &format!("{label}: fchmod"),
+                unsafe { libc::fchmod(fd, 0o750) },
+                0,
+            );
+            let _ = unsafe { libc::fchmod(fd, 0o755) };
+            let fc2 = unsafe { sys::fchmodat2(fd, c"", 0o750u32, libc::AT_EMPTY_PATH) };
+            if !matches!(fc2, Ok(0) | Err(Errno::ENOSYS)) {
+                p.fail(format!(
+                    "{label}: fchmodat2(AT_EMPTY_PATH) unexpected {fc2:?}"
+                ));
+            }
+            p.expect_eq(
+                &format!("{label}: fchown"),
+                unsafe { libc::fchown(fd, 0, 0) },
+                0,
+            );
+            p.expect_eq(
+                &format!("{label}: fchownat(AT_EMPTY_PATH)"),
+                unsafe { libc::fchownat(fd, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) },
+                0,
+            );
+            let ts = [
+                libc::timespec {
+                    tv_sec: 1_700_000_000,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: 1_700_000_001,
+                    tv_nsec: 0,
+                },
+            ];
+            p.expect_eq(
+                &format!("{label}: futimens"),
+                unsafe { libc::futimens(fd, ts.as_ptr()) },
+                0,
+            );
+
+            // Also verify fchownat(AT_FDCWD, "", ..., AT_EMPTY_PATH) when cwd is the mount root.
+            let saved = std::env::current_dir().unwrap();
+            if unsafe { libc::fchdir(fd) } == 0 {
+                p.expect_eq(
+                    &format!("{label}: fchownat(AT_FDCWD, AT_EMPTY_PATH)"),
+                    unsafe {
+                        libc::fchownat(libc::AT_FDCWD, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH)
+                    },
+                    0,
+                );
+                let _ = std::env::set_current_dir(&saved);
+            }
+
+            unsafe { libc::close(fd) };
+
+            // Structural rmdir and rename on writable mount root must remain EBUSY.
+            p.expect_errno(&format!("{label}: rmdir"), Errno::EBUSY, || unsafe {
+                libc::rmdir(path.as_ptr()) as libc::c_long
+            });
+            p.expect_errno(&format!("{label}: rename"), Errno::EBUSY, || unsafe {
+                libc::rename(path.as_ptr(), c"/mnt_meta/renamed_root".as_ptr()) as libc::c_long
+            });
+        };
+
+        check_writable_root(&mut p, "rw_bind", c"/mnt_meta/rw_bind");
+        check_writable_root(&mut p, "tmpfs", c"/mnt_meta/dyn_parent/tmpfs");
+        check_writable_root(&mut p, "ramfs", c"/mnt_meta/dyn_parent/ramfs");
+
+        // Read-only bind mount root: metadata ops must return EROFS (not EBUSY).
+        let ro_fd = unsafe {
+            libc::open(
+                c"/mnt_meta/ro_bind".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if ro_fd < 0 {
+            p.fail(format!("ro_bind open failed: {}", p.last_errno()));
+        } else {
+            p.expect_sys_err("ro_bind fsetxattr -> EROFS", Errno::EROFS, unsafe {
+                sys::fsetxattr(ro_fd, c"user.k", b"v".as_ptr(), 1usize, 0i32)
+            });
+            p.expect_errno("ro_bind fchmod -> EROFS", Errno::EROFS, || unsafe {
+                libc::fchmod(ro_fd, 0o755) as libc::c_long
+            });
+            p.expect_errno("ro_bind fchown -> EROFS", Errno::EROFS, || unsafe {
+                libc::fchown(ro_fd, 0, 0) as libc::c_long
+            });
+            let ts = [
+                libc::timespec {
+                    tv_sec: 1_700_000_000,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: 1_700_000_001,
+                    tv_nsec: 0,
+                },
+            ];
+            p.expect_errno("ro_bind futimens -> EROFS", Errno::EROFS, || unsafe {
+                libc::futimens(ro_fd, ts.as_ptr()) as libc::c_long
+            });
+            p.expect_sys_err(
+                "ro_bind fchmodat2(AT_EMPTY_PATH) -> EROFS",
+                Errno::EROFS,
+                unsafe { sys::fchmodat2(ro_fd, c"", 0o755u32, libc::AT_EMPTY_PATH) },
+            );
+            p.expect_errno(
+                "ro_bind fchownat(AT_EMPTY_PATH) -> EROFS",
+                Errno::EROFS,
+                || unsafe {
+                    libc::fchownat(ro_fd, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) as libc::c_long
+                },
+            );
+            unsafe { libc::close(ro_fd) };
+        }
+
+        // Synthetic virtual-ancestor directory FD: still returns EBUSY.
+        let synth_fd = unsafe {
+            libc::open(
+                c"/mnt_meta".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if synth_fd < 0 {
+            p.fail(format!("synth open failed: {}", p.last_errno()));
+        } else {
+            p.expect_sys_err("synth fsetxattr -> EBUSY", Errno::EBUSY, unsafe {
+                sys::fsetxattr(synth_fd, c"user.k", b"v".as_ptr(), 1usize, 0i32)
+            });
+            p.expect_errno("synth fchmod -> EBUSY", Errno::EBUSY, || unsafe {
+                libc::fchmod(synth_fd, 0o755) as libc::c_long
+            });
+            unsafe { libc::close(synth_fd) };
+        }
+    })?;
+
     Ok(())
 }

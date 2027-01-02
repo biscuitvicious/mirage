@@ -11,8 +11,8 @@
 //   PTRACE_GET_SYSCALL_INFO at the seccomp stop.
 // - BPF-side early rejections fail closed for non-native ABIs (non-native AUDIT_ARCH and x86_64 x32
 //   -> ENOSYS), VFS-bypassing async/LSM interfaces (io_uring_setup, landlock_* -> ENOSYS), modern
-//   fd-mount syscalls (open_tree/fsopen/.../listmount -> ENOSYS so util-linux mount(8) falls back
-//   to mount(2)), and host namespace/handle escapes (chroot/pivot_root/setns/open_by_handle_at -> EPERM).
+//   fd-mount syscalls not virtualized by Mirage (open_tree/open_tree_attr/fspick/statmount/listmount
+//   -> ENOSYS), and host namespace/handle escapes (chroot/pivot_root/setns/open_by_handle_at -> EPERM).
 
 use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter};
 
@@ -134,16 +134,13 @@ pub const SECCOMP_ENOSYS_SYSCALLS: &[Sysnr] = &[
     Sysnr::landlock_create_ruleset,
     Sysnr::landlock_add_rule,
     Sysnr::landlock_restrict_self,
-    // Modern fd-based mount API: returning ENOSYS makes util-linux mount(8)
-    // fall back cleanly to mount(2), which Mirage virtualizes.
+    // Remaining fd-based mount syscalls not yet virtualized: returning ENOSYS
+    // keeps util-linux mount(8) falling back cleanly where supported.
+    // (`fsopen`, `fsconfig`, `fsmount`, `move_mount`, and `mount_setattr` are
+    // virtualized in `handle/mount.rs` for systemd 263+ credentials.)
     Sysnr::open_tree,
     Sysnr::open_tree_attr,
-    Sysnr::move_mount,
-    Sysnr::fsopen,
-    Sysnr::fsconfig,
-    Sysnr::fsmount,
     Sysnr::fspick,
-    Sysnr::mount_setattr,
     Sysnr::statmount,
     Sysnr::listmount,
 ];
@@ -268,6 +265,11 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::mkdir,             // directory creation
     Sysnr::mkdirat,           // directory creation (dirfd variant)
     Sysnr::mount,             // virtual mount / host passthrough
+    Sysnr::fsopen,            // virtual fd-mount context creation
+    Sysnr::fsconfig,          // virtual fd-mount configuration
+    Sysnr::fsmount,           // virtual detached mount creation
+    Sysnr::move_mount,        // virtual detached mount attach / move
+    Sysnr::mount_setattr,     // virtual mount attributes / propagation
     Sysnr::umount2,           // virtual unmount / host passthrough
     Sysnr::newfstatat,        // stat (dirfd variant)
     Sysnr::open,              // file open (path rewrite)
@@ -387,6 +389,11 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::setresgid,         // group identity modification (virtualization)
     Sysnr::mkdirat,           // directory creation (dirfd variant)
     Sysnr::mount,             // virtual mount / host passthrough
+    Sysnr::fsopen,            // virtual fd-mount context creation
+    Sysnr::fsconfig,          // virtual fd-mount configuration
+    Sysnr::fsmount,           // virtual detached mount creation
+    Sysnr::move_mount,        // virtual detached mount attach / move
+    Sysnr::mount_setattr,     // virtual mount attributes / propagation
     Sysnr::umount2,           // virtual unmount / host passthrough
     Sysnr::openat,            // file open (path rewrite)
     Sysnr::openat2,           // file open with resolve flags (path rewrite)
@@ -963,7 +970,7 @@ mod tests {
             "x32 ABI syscall must return SECCOMP_RET_ERRNO | ENOSYS"
         );
 
-        // 3. Bypass / fd-mount syscalls blocked in BPF.
+        // 3. Bypass / unimplemented fd-mount syscalls blocked in BPF.
         for nr in [
             io_uring_setup,
             landlock_create_ruleset,
@@ -971,12 +978,7 @@ mod tests {
             landlock_restrict_self,
             open_tree,
             open_tree_attr,
-            move_mount,
-            fsopen,
-            fsconfig,
-            fsmount,
             fspick,
-            mount_setattr,
             statmount,
             listmount,
         ] {
@@ -1008,6 +1010,11 @@ mod tests {
             name_to_handle_at,
             pidfd_getfd,
             reboot,
+            fsopen,
+            fsconfig,
+            fsmount,
+            move_mount,
+            mount_setattr,
         ] {
             assert_eq!(
                 simulate(nr.id() as u32),

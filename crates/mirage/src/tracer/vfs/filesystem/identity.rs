@@ -75,6 +75,7 @@ impl Filesystem for IdentityFilesystem {
             self.resolved_host.clone(),
             self.resolved_mode,
             fstype_override,
+            None,
         ))
     }
 

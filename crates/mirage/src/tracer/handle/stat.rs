@@ -331,7 +331,17 @@ pub fn statfs_flags_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSys
                         vfs.statfs_f_type(path, &cwd),
                     )
                 }
-                None => (false, None),
+                None => match files.mount_api_fds.get(&fd) {
+                    Some(crate::tracer::process_env::MountApiFd::DetachedMount(m))
+                    | Some(crate::tracer::process_env::MountApiFd::DetachedSubFd {
+                        mount: m,
+                        ..
+                    }) => {
+                        let st = m.lock();
+                        (st.read_only, st.fs.statfs_f_type())
+                    }
+                    _ => (false, None),
+                },
             }
         }
         _ => (false, None),

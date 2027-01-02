@@ -205,6 +205,11 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
             return Ok(());
         }
         mount => return mount::mount_entry(thread, syscall),
+        fsopen => return mount::fsopen_entry(thread, syscall),
+        fsconfig => return mount::fsconfig_entry(thread, syscall),
+        fsmount => return mount::fsmount_entry(thread, syscall),
+        move_mount => return mount::move_mount_entry(thread, syscall),
+        mount_setattr => return mount::mount_setattr_entry(thread, syscall),
         umount2 => return mount::umount2_entry(thread, syscall),
         reboot => return reboot::reboot_entry(thread, syscall),
         bind | connect | sendto if socket::af_unix_entry(thread, syscall)?.is_break() => {
@@ -311,6 +316,8 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         unshare => identity::unshare_exit(thread, &syscall),
         pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
         mount | umount2 if syscall.result.is_ok() => thread.vfs_view().clear_cache(),
+        fsopen | fsmount => mount::mount_api_open_exit(thread, &syscall),
+        move_mount | mount_setattr if syscall.result.is_ok() => thread.vfs_view().clear_cache(),
         chmod | fchmod | fchmodat | fchmodat2 => {
             stat::chmod_record_exit(thread, &syscall);
         }

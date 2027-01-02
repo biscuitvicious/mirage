@@ -2020,6 +2020,7 @@ fn test_fstype_magic_and_statfs_f_type_all_backends() {
         crate::tracer::vfs::AnchoredPath::new(dir),
         AccessMode::ReadWrite,
         Some("cgroup2"),
+        None,
     );
     assert_eq!(cg2_fs.statfs_f_type(), Some(CGROUP2_SUPER_MAGIC));
 

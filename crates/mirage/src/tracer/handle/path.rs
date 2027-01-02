@@ -390,7 +390,10 @@ fn handle_empty_path_at(
             if raw_fd == libc::AT_FDCWD {
                 let cwd = thread.env.cwd();
                 let vfs = thread.vfs_view();
-                if vfs.is_protected_mount_point(&cwd) || vfs.is_ancestor_of_mount(&cwd) {
+                if vfs
+                    .resolve(&cwd, Intent::Read, Links::Follow, &cwd)
+                    .is_ok_and(|r| r.is_virtual())
+                {
                     drop(vfs);
                     super::suppress(thread, syscall, Err(Errno::EBUSY))?;
                 } else if vfs.is_read_only(&cwd, &cwd).unwrap_or(false) {
@@ -599,6 +602,70 @@ fn auto_resolve_path_arg(
 
     let use_openat2_resolve = syscall.nr == crate::registry::generated::Sysnr::openat2
         && open_info.how.is_some_and(|h| h.resolve != 0);
+
+    // Unattached detached mounts created by `fsmount(2)` have no guest path
+    // yet; resolve relative `*at` operations directly against their clamped
+    // host backing root (ignoring `dirfd` via an absolute rewritten path).
+    if let Some(dirfd) = path_info.dirfd
+        && dirfd != libc::AT_FDCWD
+        && !original_path.is_absolute()
+    {
+        let detached = {
+            let files = thread.env.files.lock();
+            match files.mount_api_fds.get(&(dirfd as u64)) {
+                Some(crate::tracer::process_env::MountApiFd::DetachedMount(m))
+                    if m.lock().attached_at.is_none() =>
+                {
+                    Some((m.clone(), PathBuf::new()))
+                }
+                Some(crate::tracer::process_env::MountApiFd::DetachedSubFd { mount, rel_path })
+                    if mount.lock().attached_at.is_none() =>
+                {
+                    Some((mount.clone(), rel_path.clone()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((mount_state, base_rel)) = detached {
+            let (read_only, host_root) = {
+                let st = mount_state.lock();
+                (st.read_only, st.host_root.clone())
+            };
+            if read_only && effective_intent.is_write() {
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(Errno::EROFS), &regs)?;
+                return Ok(());
+            }
+            let Some(host_root) = host_root else {
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(Errno::EINVAL), &regs)?;
+                return Ok(());
+            };
+            let clamped_rel = super::mount::clamp_detached_rel_path(&base_rel, &original_path);
+            let target_host = if clamped_rel.as_os_str().is_empty() {
+                host_root
+            } else {
+                host_root.join(&clamped_rel)
+            };
+            let crope = target_host
+                .try_to_crope()
+                .map_err(|_| anyhow!("NUL in detached mount path"))?;
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+            thread.tracee.memory.write_rope(&alloc, crope)?;
+            let addr = *alloc;
+            super::rewrite_entry_args(thread, syscall, |args| args[path_idx] = addr)?;
+            if def.is_open() {
+                let is_tmpfile = open_info
+                    .flags
+                    .is_some_and(|f| (f & 0o2000_0000) != 0 && (f & libc::O_DIRECTORY as u64) != 0);
+                if !is_tmpfile {
+                    thread.work.pending_detached_subfd =
+                        Some((mount_state, clamped_rel, open_info.is_cloexec()));
+                }
+            }
+            return Ok(());
+        }
+    }
 
     let base_dir = match path_info.dirfd {
         Some(libc::AT_FDCWD) | None => thread.env.cwd(),
@@ -1136,31 +1203,36 @@ fn auto_resolve_path_arg(
         info!(?original_path, "Path suppressed by auto-resolve");
         syscall.suppress(Ok(0), &regs)?;
     } else {
-        let virtual_file_backing_path =
-            if virtual_open_backing && resolved.virtual_entry().is_some_and(|v| v.is_file()) {
-                let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
-                let open_ctx = vfs::VirtualOpenContext {
-                    hostname: Some(hostname),
-                    domainname,
-                };
-                let content = thread
-                    .vfs_view()
-                    .resolve_virtual_open_content(&guest_path, &open_ctx)
-                    .unwrap_or_default();
-                match materialize_virtual_file_backing(&content) {
-                    Ok((path, pending)) => {
-                        thread.work.pending_virtual_file_open = Some(pending);
-                        Some(path)
-                    }
-                    Err(e) => {
-                        let regs = thread.tracee.registers.load::<EntryStop>()?;
-                        syscall.suppress(Err(e.into_nix()), &regs)?;
-                        return Ok(());
-                    }
-                }
-            } else {
-                None
+        let virtual_file_backing_path = if virtual_open_backing
+            && resolved.virtual_entry().is_some_and(|v| v.is_file())
+        {
+            let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
+            let open_ctx = vfs::VirtualOpenContext {
+                hostname: Some(hostname),
+                domainname,
             };
+            let content = thread
+                .vfs_view()
+                .resolve_virtual_open_content(&guest_path, &open_ctx)
+                .unwrap_or_default();
+            match materialize_virtual_file_backing(&content) {
+                Ok((path, pending)) => {
+                    let refreshable = guest_path == Path::new("/proc/mounts")
+                        || (guest_path.starts_with("/proc")
+                            && guest_path.file_name() == Some(std::ffi::OsStr::new("mountinfo")));
+                    thread.work.pending_virtual_file_open = Some(pending);
+                    thread.work.pending_virtual_file_refreshable = refreshable;
+                    Some(path)
+                }
+                Err(e) => {
+                    let regs = thread.tracee.registers.load::<EntryStop>()?;
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         let is_virtual_file_open = virtual_file_backing_path.is_some();
         let effective_host_path = if let Some(ref p) = virtual_file_backing_path {
             p.as_path()

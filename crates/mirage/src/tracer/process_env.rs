@@ -281,6 +281,64 @@ impl Default for FsState {
     }
 }
 
+/// Configuration state for a virtual filesystem context FD opened by
+/// `fsopen(2)` and configured via `fsconfig(2)`.
+#[derive(Clone, Debug)]
+pub struct FsContextState {
+    /// Requested filesystem type name (e.g. `b"tmpfs"`, `b"ramfs"`, `b"overlay"`).
+    pub fstype: Vec<u8>,
+    /// Optional `source` parameter passed via `fsconfig`.
+    pub source: Option<Vec<u8>>,
+    /// Optional root directory mode bits (octal, masked to `0o7777`).
+    pub mode: Option<u32>,
+    /// Whether `ro` was requested via `fsconfig`.
+    pub read_only: bool,
+    /// Overlay `lowerdir` / `lowerdir+` entries in mount-option order.
+    pub lowerdirs: Vec<Vec<u8>>,
+    /// Overlay `upperdir` path bytes.
+    pub upperdir: Option<Vec<u8>>,
+    /// Overlay `workdir` path bytes.
+    pub workdir: Option<Vec<u8>>,
+    /// Whether `FSCONFIG_CMD_CREATE` / `FSCONFIG_CMD_CREATE_EXCL` has succeeded.
+    pub created: bool,
+    /// Whether `fsmount(2)` has already produced a detached mount FD from this context.
+    pub mounted: bool,
+}
+
+/// Shared state for a detached virtual mount FD returned by `fsmount(2)` (and
+/// any sub-FDs opened relative to it prior to `move_mount(2)`).
+#[derive(Debug)]
+pub struct DetachedMountState {
+    /// Prepared virtual filesystem backend (anchored at placeholder `"/"` until attached).
+    pub fs: Box<dyn super::vfs::Filesystem>,
+    /// Host backing root directory when host-backed (e.g. `ScratchFilesystem` tempdir).
+    pub host_root: Option<PathBuf>,
+    /// Effective read-only flag for this detached mount.
+    pub read_only: bool,
+    /// Optional mount propagation state set via `mount_setattr(2)` prior to attach.
+    pub propagation: Option<super::vfs::mount::MountPropagation>,
+    /// Guest path where this detached mount was attached by `move_mount(2)`, if any.
+    pub attached_at: Option<PathBuf>,
+    /// Whether this detached mount is a `cgroup2` filesystem requiring `PidMap` sync on attach.
+    pub is_cgroup2: bool,
+}
+
+/// Per-FD metadata for the virtualized Linux fd-mount API (`fsopen`/`fsmount`).
+#[derive(Clone, Debug)]
+pub enum MountApiFd {
+    /// Filesystem configuration context created by `fsopen(2)`.
+    FsContext(Shared<FsContextState>),
+    /// Detached mount root created by `fsmount(2)`.
+    DetachedMount(Shared<DetachedMountState>),
+    /// File or directory FD opened relative to an unattached detached mount.
+    DetachedSubFd {
+        /// Shared detached mount state.
+        mount: Shared<DetachedMountState>,
+        /// Clamped relative path inside the detached mount root.
+        rel_path: PathBuf,
+    },
+}
+
 /// File descriptor table shared across `CLONE_FILES` and unshared via
 /// `close_range(..., CLOSE_RANGE_UNSHARE)`.
 #[derive(Clone, Debug, Default)]
@@ -324,6 +382,14 @@ pub struct FdTable {
     /// via `fcntl(F_SETOWN | F_SETOWN_EX)` in `--init` mode so `dup*`/`fork()`
     /// share ownership semantics identically to the Linux kernel.
     pub fd_pgrp_owners: HashMap<u64, Shared<Option<i32>>>,
+    /// Per-FD metadata for virtualized `fsopen(2)`/`fsmount(2)` handles and
+    /// sub-FDs opened relative to unattached detached mounts.
+    pub mount_api_fds: HashMap<u64, MountApiFd>,
+    /// Live backing `File` handles for open virtual `/proc/mounts` and
+    /// `/proc/*/mountinfo` FDs so `lseek(fd, 0, SEEK_SET)` refreshes their
+    /// contents with the current mount table (required by systemd's
+    /// `bind_remount_recursive_with_mountinfo`).
+    pub refreshable_virtual_files: HashMap<u64, Shared<std::fs::File>>,
 }
 
 impl FdTable {
@@ -338,6 +404,8 @@ impl FdTable {
             lower_overlay_fds: self.lower_overlay_fds.clone(),
             copied_up_host: self.copied_up_host.clone(),
             fd_pgrp_owners: self.fd_pgrp_owners.clone(),
+            mount_api_fds: self.mount_api_fds.clone(),
+            refreshable_virtual_files: self.refreshable_virtual_files.clone(),
         }
     }
 
@@ -351,6 +419,8 @@ impl FdTable {
         self.lower_overlay_fds.remove(&fd);
         self.copied_up_host.remove(&fd);
         self.fd_pgrp_owners.remove(&fd);
+        self.mount_api_fds.remove(&fd);
+        self.refreshable_virtual_files.remove(&fd);
     }
 
     /// Sets or clears the virtual PGID owner on `fd`'s open-file-description
@@ -412,6 +482,18 @@ impl FdTable {
             self.fd_pgrp_owners.remove(&new_fd);
         }
 
+        if let Some(mount_fd) = self.mount_api_fds.get(&old_fd).cloned() {
+            self.mount_api_fds.insert(new_fd, mount_fd);
+        } else {
+            self.mount_api_fds.remove(&new_fd);
+        }
+
+        if let Some(vf) = self.refreshable_virtual_files.get(&old_fd).cloned() {
+            self.refreshable_virtual_files.insert(new_fd, vf);
+        } else {
+            self.refreshable_virtual_files.remove(&new_fd);
+        }
+
         if let Some(p) = self.fd_paths.get(&old_fd).cloned() {
             self.fd_paths.insert(new_fd, p);
             if is_dir {
@@ -466,6 +548,8 @@ impl FdTable {
                 .chain(self.synthetic_fds.iter())
                 .chain(self.dir_sessions.keys())
                 .chain(self.fd_pgrp_owners.keys())
+                .chain(self.mount_api_fds.keys())
+                .chain(self.refreshable_virtual_files.keys())
             {
                 if !live.contains(&fd) {
                     to_prune.insert(fd);

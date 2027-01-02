@@ -374,23 +374,49 @@ pub fn try_fd_virtualization(
     Ok(ControlFlow::Continue(()))
 }
 
-/// Enforces synthetic-FD (`EBUSY`), mount-point (`EBUSY`), and read-only mount
-/// (`EROFS`) guards for an FD-targeted write syscall (e.g. `fchmod`,
-/// `ftruncate`, `fchmodat2(..., "", ..., AT_EMPTY_PATH)`).
+/// Enforces synthetic-FD (`EBUSY`) and read-only mount (`EROFS`) guards for an
+/// FD-targeted write syscall (e.g. `fchmod`, `fchown`, `fsetxattr`, `futimens`,
+/// `ftruncate`, `fchmodat2(..., "", ..., AT_EMPTY_PATH)`). Real FDs targeting a
+/// writable directory mount root are allowed through so metadata updates match
+/// Linux semantics (structural `rmdir`/`rename` remain `EBUSY`).
 pub(super) fn enforce_fd_write_policy(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
     fd: u64,
     intent: Intent,
 ) -> Result<ControlFlow<()>> {
-    let (guest_path, is_synthetic, is_writable_mount) = {
+    let (guest_path, is_synthetic, is_writable_mount, mount_api) = {
         let files = thread.env.files.lock();
         (
             files.fd_paths.get(&fd).cloned(),
             files.synthetic_fds.contains(&fd),
             files.writable_mount_fds.contains(&fd),
+            files.mount_api_fds.get(&fd).cloned(),
         )
     };
+
+    if let Some(mfd) = mount_api {
+        match mfd {
+            crate::tracer::process_env::MountApiFd::FsContext(_) => {
+                super::suppress(thread, syscall, Err(Errno::EINVAL))?;
+                return Ok(ControlFlow::Break(()));
+            }
+            crate::tracer::process_env::MountApiFd::DetachedMount(m)
+            | crate::tracer::process_env::MountApiFd::DetachedSubFd { mount: m, .. } => {
+                let (attached, read_only) = {
+                    let st = m.lock();
+                    (st.attached_at.is_some(), st.read_only)
+                };
+                if !attached {
+                    if intent.is_write() && read_only {
+                        super::suppress(thread, syscall, Err(Errno::EROFS))?;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    return Ok(ControlFlow::Continue(()));
+                }
+            }
+        }
+    }
 
     if is_synthetic {
         debug!(
@@ -402,24 +428,6 @@ pub(super) fn enforce_fd_write_policy(
         );
         super::suppress(thread, syscall, Err(Errno::EBUSY))?;
         return Ok(ControlFlow::Break(()));
-    }
-
-    if let Some(ref path) = guest_path {
-        let cwd = thread.env.cwd();
-        let is_dir_mount_point = {
-            let vfs = thread.vfs_view();
-            vfs.is_protected_mount_point(path) && vfs.is_dir_path(path, &cwd)
-        };
-        if is_dir_mount_point {
-            debug!(
-                syscall = %syscall.nr,
-                fd,
-                ?path,
-                "Real FD on directory mount point: suppressing with EBUSY"
-            );
-            super::suppress(thread, syscall, Err(Errno::EBUSY))?;
-            return Ok(ControlFlow::Break(()));
-        }
     }
 
     if intent.is_write()

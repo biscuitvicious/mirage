@@ -18,7 +18,11 @@ use crate::tracee::{
     syscall_info::{ProgramState, Syscall},
 };
 
-use super::{memory::scratch::ScratchAllocation, process_env::UtsField};
+use super::{
+    memory::scratch::ScratchAllocation,
+    process_env::{DetachedMountState, FsContextState, UtsField},
+    shared::Shared,
+};
 
 /// Temporary backing file held across an `open*` syscall targeting
 /// `/proc/sys/kernel/{hostname,domainname}` until the exit stop unlinks the
@@ -78,6 +82,26 @@ pub struct PendingCgroupOpen {
     pub initial_bytes: Vec<u8>,
 }
 
+/// Pending state held across a rewritten `fsopen(2)` or `fsmount(2)` syscall
+/// until `mount::mount_api_open_exit` binds the returned FD in `FdTable`.
+#[derive(Debug)]
+pub enum PendingMountApiOpen {
+    /// Register the opened FD as a `MountApiFd::FsContext`.
+    FsContext {
+        /// Shared filesystem context state.
+        state: Shared<FsContextState>,
+        /// Whether `FSOPEN_CLOEXEC` was requested.
+        cloexec: bool,
+    },
+    /// Register the opened FD as a `MountApiFd::DetachedMount`.
+    DetachedMount {
+        /// Shared detached mount state.
+        state: Shared<DetachedMountState>,
+        /// Whether `FSMOUNT_CLOEXEC` was requested.
+        cloexec: bool,
+    },
+}
+
 /// Ephemeral backing object held across an `open*` syscall targeting a purely
 /// virtual file until `open::track_exit` closes/removes the tracer's handle.
 #[derive(Debug)]
@@ -131,8 +155,23 @@ pub struct WorkState {
     pub pending_cgroup_open: Option<PendingCgroupOpen>,
 
     /// Ephemeral `memfd` or temp file backing an in-flight `open*` of a purely
-    /// virtual regular file, dropped in `open::track_exit`.
+    /// virtual regular file, dropped in `open::track_exit` (or promoted into
+    /// `FdTable::refreshable_virtual_files` when `pending_virtual_file_refreshable`
+    /// is `true`).
     pub pending_virtual_file_open: Option<PendingVirtualFileOpen>,
+
+    /// Whether `pending_virtual_file_open` should be kept open in
+    /// `FdTable::refreshable_virtual_files` for live `lseek(fd, 0, SEEK_SET)`
+    /// refresh (used for `/proc/mounts` and `/proc/*/mountinfo`).
+    pub pending_virtual_file_refreshable: bool,
+
+    /// Pending `fsopen(2)` / `fsmount(2)` registration consumed in
+    /// `mount::mount_api_open_exit`.
+    pub pending_mount_api_open: Option<PendingMountApiOpen>,
+
+    /// Pending sub-FD opened relative to an unattached detached mount FD:
+    /// `(mount, clamped_rel_path, is_cloexec)`. Consumed in `open::track_exit`.
+    pub pending_detached_subfd: Option<(Shared<DetachedMountState>, PathBuf, bool)>,
 
     /// Cross-stop pending actions (mmap injection, queued signals, clone flags,
     /// and captured `exit_group` status).

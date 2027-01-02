@@ -7,12 +7,29 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     let pending_comm = thread.work.pending_comm_open.take();
     let pending_loginuid = thread.work.pending_loginuid_open.take();
     let pending_cgroup = thread.work.pending_cgroup_open.take();
-    let _pending_virtual_file = thread.work.pending_virtual_file_open.take();
+    let pending_virtual_file = thread.work.pending_virtual_file_open.take();
+    let pending_virtual_file_refreshable =
+        std::mem::take(&mut thread.work.pending_virtual_file_refreshable);
+    let pending_detached_subfd = thread.work.pending_detached_subfd.take();
     let is_synthetic = syscall.tracked.open_is_synthetic;
     let is_cloexec = syscall.tracked.open_is_cloexec;
     let is_opath = syscall.tracked.open_is_opath;
     let is_writable_mount = syscall.tracked.open_is_writable_mount;
     let is_lower_overlay = syscall.tracked.open_is_lower_overlay;
+
+    if let Some((mount, rel_path, cloexec)) = pending_detached_subfd {
+        if let Ok(fd) = syscall.result {
+            let mut files = thread.env.files.lock();
+            files.close_fd(fd);
+            files.mount_api_fds.insert(
+                fd,
+                crate::tracer::process_env::MountApiFd::DetachedSubFd { mount, rel_path },
+            );
+            files.set_cloexec(fd, cloexec);
+            debug!(fd, cloexec, "open relative to detached mount succeeded");
+        }
+        return;
+    }
 
     if syscall.tracked.open_is_tmpfile {
         if let Ok(fd) = syscall.result {
@@ -72,6 +89,23 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
         // Fresh open gets a fresh open file description (never inherits a prior
         // readdir session that happened to reuse this FD number).
         files.dir_sessions.remove(&fd);
+        if pending_virtual_file_refreshable && let Some(pvf) = pending_virtual_file {
+            let backing_file = match pvf {
+                crate::tracer::work_state::PendingVirtualFileOpen::Memfd(owned) => {
+                    std::fs::File::from(owned)
+                }
+                crate::tracer::work_state::PendingVirtualFileOpen::TempFile(tf) => {
+                    let (file, temp_path) = tf.into_parts();
+                    drop(temp_path);
+                    file
+                }
+            };
+            files
+                .refreshable_virtual_files
+                .insert(fd, crate::tracer::shared::Shared::new(backing_file));
+        } else {
+            files.refreshable_virtual_files.remove(&fd);
+        }
     }
 
     if let Some(pending) = pending_uts {

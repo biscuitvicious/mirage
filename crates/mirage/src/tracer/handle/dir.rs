@@ -114,6 +114,42 @@ pub fn lseek_dir_entry(
     let whence = syscall.args[2] as i32;
 
     let cwd = thread.env.cwd();
+    let refreshable = if offset == 0 && whence == libc::SEEK_SET {
+        let files = thread.env.files.lock();
+        match (
+            files.refreshable_virtual_files.get(&fd).cloned(),
+            files.fd_paths.get(&fd).cloned(),
+        ) {
+            (Some(file), Some(path)) => Some((file, path)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((file_shared, guest_path)) = refreshable {
+        use std::io::{Seek, SeekFrom, Write};
+        let open_ctx = crate::tracer::vfs::VirtualOpenContext::default();
+        if let Some(content) = thread
+            .vfs_view()
+            .resolve_virtual_open_content(&guest_path, &open_ctx)
+        {
+            let mut f = file_shared.lock();
+            if f.set_len(0).is_ok()
+                && f.seek(SeekFrom::Start(0)).is_ok()
+                && f.write_all(&content).is_ok()
+            {
+                let _ = f.seek(SeekFrom::Start(0));
+            }
+            debug!(
+                fd,
+                path = ?guest_path,
+                len = content.len(),
+                "lseek(0, SEEK_SET): refreshed live virtual mount table"
+            );
+        }
+        return Ok(ControlFlow::Continue(()));
+    }
+
     let (path, handle) = {
         let mut files = thread.env.files.lock();
         let Some(path) = files.fd_paths.get(&fd).cloned() else {

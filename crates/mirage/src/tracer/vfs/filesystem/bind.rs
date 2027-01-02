@@ -3,7 +3,10 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+use tempfile::TempDir;
 
 use super::super::{
     AccessMode, Intent, ResolutionResult, VFS,
@@ -30,6 +33,9 @@ pub(in crate::tracer::vfs) struct BindFilesystem {
     resolved_mode: AccessMode,
     /// Optional `/proc/mounts` fstype override (e.g. `"sysfs"` / `"devtmpfs"`).
     fstype_override: Option<&'static str>,
+    /// Ephemeral backing tempdir for virtual-file `MS_BIND` mounts (deleted
+    /// automatically when the last `VFS` clone drops).
+    owned_temp_dir: Option<Arc<TempDir>>,
 }
 
 impl BindFilesystem {
@@ -47,6 +53,7 @@ impl BindFilesystem {
             resolved_host: AnchoredPath::new(host),
             resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
             fstype_override: None,
+            owned_temp_dir: None,
         }
     }
 
@@ -55,11 +62,17 @@ impl BindFilesystem {
         self
     }
 
+    pub(in crate::tracer::vfs) fn with_owned_temp_dir(mut self, dir: Arc<TempDir>) -> Self {
+        self.owned_temp_dir = Some(dir);
+        self
+    }
+
     pub(in crate::tracer::vfs) fn with_resolved(
         mount_point: PathBuf,
         resolved_host: AnchoredPath,
         mode: AccessMode,
         fstype_override: Option<&'static str>,
+        owned_temp_dir: Option<Arc<TempDir>>,
     ) -> Self {
         Self {
             origin: Mount::Bind {
@@ -70,6 +83,7 @@ impl BindFilesystem {
             resolved_host,
             resolved_mode: mode,
             fstype_override,
+            owned_temp_dir,
         }
     }
 
@@ -96,6 +110,7 @@ impl Filesystem for BindFilesystem {
             self.resolved_host.clone(),
             self.resolved_mode,
             self.fstype_override,
+            self.owned_temp_dir.clone(),
         ))
     }
 

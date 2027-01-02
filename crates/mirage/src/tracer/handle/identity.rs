@@ -683,6 +683,12 @@ pub(super) fn try_proc_uts_open_entry(
         return Ok(ControlFlow::Continue(()));
     };
 
+    // Respect bind mounts shadowing `/proc/sys/kernel/{hostname,domainname}`
+    // (e.g. systemd's `ProtectHostname=yes` read-only self-bind mount).
+    if thread.vfs.lock().is_path_mount_point(guest_path) {
+        return Ok(ControlFlow::Continue(()));
+    }
+
     // Determine open flags across open / openat / openat2 / creat.
     let flags = if syscall.nr == Sysnr::creat {
         (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64

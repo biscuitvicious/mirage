@@ -1385,7 +1385,7 @@ impl VFS {
     }
 
     /// Returns `true` if `guest_path` is an active, present mount point that
-    /// rejects deletion/rename/mount-root metadata mutation with `EBUSY`.
+    /// rejects structural deletion/rename with `EBUSY`.
     pub fn is_protected_mount_point(&self, guest_path: &Path) -> bool {
         self.find_mount(guest_path).is_some_and(|m| {
             m.mount_point() == guest_path && m.is_present() && !m.allows_root_unlink()
@@ -1573,6 +1573,39 @@ impl VFS {
             fs.set_mode(AccessMode::ReadOnly)?;
         }
         Ok(Box::new(fs))
+    }
+
+    /// Constructs and prepares an ephemeral single-file `BindFilesystem` backed
+    /// by a temporary file containing `content` (used when `MS_BIND` targets a
+    /// purely virtual file such as `/proc/sys/kernel/{hostname,domainname}`).
+    pub(in crate::tracer) fn make_ephemeral_file_bind_mount(
+        mount_point: PathBuf,
+        content: &[u8],
+        mode: AccessMode,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let temp_dir = tempfile::Builder::new().prefix("mirage-vbind-").tempdir()?;
+        let file_path = temp_dir.path().join("file");
+        std::fs::write(&file_path, content)?;
+        let mut fs = super::filesystem::BindFilesystem::new(mount_point, file_path, Some(mode))
+            .with_owned_temp_dir(std::sync::Arc::new(temp_dir));
+        fs.prepare(host_cwd, false)?;
+        Ok(Box::new(fs))
+    }
+
+    /// Returns the host root directory backing a prepared `Filesystem` (when
+    /// host-backed), without exposing concrete backend types outside `vfs/`.
+    pub(in crate::tracer) fn fs_root_host_path(&self, fs: &dyn Filesystem) -> Option<PathBuf> {
+        let mut ctx = super::resolve::ResolveContext::default();
+        fs.resolve(
+            self,
+            Path::new("/"),
+            Path::new(""),
+            super::Intent::Read,
+            &mut ctx,
+        )
+        .ok()
+        .and_then(|r| r.host_path().map(Path::to_path_buf))
     }
 
     /// Returns the canonical 1-based `mount_id` assigned to `guest_path`'s

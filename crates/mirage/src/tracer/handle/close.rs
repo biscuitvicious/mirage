@@ -69,6 +69,8 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             .keys()
             .chain(files.synthetic_fds.iter())
             .chain(files.dir_sessions.keys())
+            .chain(files.mount_api_fds.keys())
+            .chain(files.refreshable_virtual_files.keys())
             .copied()
             .filter(|&fd| fd >= first && fd <= last)
             .collect();
@@ -83,6 +85,8 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             .chain(files.synthetic_fds.iter())
             .chain(files.cloexec_fds.iter())
             .chain(files.dir_sessions.keys())
+            .chain(files.mount_api_fds.keys())
+            .chain(files.refreshable_virtual_files.keys())
             .copied()
             .filter(|&fd| fd >= first && fd <= last)
             .collect();

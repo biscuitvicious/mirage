@@ -2128,3 +2128,887 @@ fn test_virtual_mount_and_uts_namespaces_unshare_and_clone(
 
     Ok(())
 }
+
+/// Verifies the virtualized Linux fd-mount API (`fsopen`, `fsconfig`,
+/// `fsmount`, `move_mount`, `mount_setattr`) required by Arch Linux
+/// `systemd 263` (`step CREDENTIALS`): unprivileged `EPERM`, detached `tmpfs`
+/// population & escape clamping, `mount_setattr` RO/propagation updates,
+/// `move_mount` attach & move semantics, `ramfs` magic, `dup`/`fork`/`close`,
+/// validation errors, and `open_tree` still returning `ENOSYS`.
+#[apply(gauntlet_lib_test)]
+fn test_fd_mount_api_fsopen_fsmount_move_mount_and_setattr(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    // 1. Unprivileged caller gets EPERM on all 5 fd-mount syscalls.
+    let unpriv = gauntlet.with_uid(1000).with_gid(1000);
+    gauntlet_probe!(&unpriv, |p| {
+        const SYS_MOVE_MOUNT: libc::c_long = 429;
+        const SYS_FSOPEN: libc::c_long = 430;
+        const SYS_FSCONFIG: libc::c_long = 431;
+        const SYS_FSMOUNT: libc::c_long = 432;
+        const SYS_MOUNT_SETATTR: libc::c_long = 442;
+        const FSCONFIG_CMD_CREATE: libc::c_long = 6;
+        const AT_EMPTY_PATH: libc::c_long = 0x1000;
+        const MOVE_MOUNT_F_EMPTY_PATH: libc::c_long = 0x04;
+        let attr = [0u8; 32];
+
+        let raw_err = |rc: libc::c_long| {
+            if rc < 0 {
+                Err(Errno::from_raw(
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                ))
+            } else {
+                Ok(rc)
+            }
+        };
+
+        p.expect_eq(
+            "unpriv fsopen -> EPERM",
+            raw_err(unsafe { libc::syscall(SYS_FSOPEN, c"tmpfs".as_ptr(), 1 as libc::c_long) }),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "unpriv fsconfig -> EPERM",
+            raw_err(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    -1 as libc::c_long,
+                    FSCONFIG_CMD_CREATE,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "unpriv fsmount -> EPERM",
+            raw_err(unsafe {
+                libc::syscall(
+                    SYS_FSMOUNT,
+                    -1 as libc::c_long,
+                    1 as libc::c_long,
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "unpriv move_mount -> EPERM",
+            raw_err(unsafe {
+                libc::syscall(
+                    SYS_MOVE_MOUNT,
+                    -1 as libc::c_long,
+                    c"".as_ptr(),
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/".as_ptr(),
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                )
+            }),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "unpriv mount_setattr -> EPERM",
+            raw_err(unsafe {
+                libc::syscall(
+                    SYS_MOUNT_SETATTR,
+                    -1 as libc::c_long,
+                    c"".as_ptr(),
+                    AT_EMPTY_PATH,
+                    attr.as_ptr(),
+                    attr.len() as libc::c_long,
+                )
+            }),
+            Err(Errno::EPERM),
+        );
+    })?;
+
+    // 2. Virtual root in --init mode exercises the full fd-mount lifecycle.
+    let root_g = gauntlet
+        .with_root(true)
+        .with_init(true)
+        .with_mount(mirage::Mount::Proc {
+            mount_point: std::path::PathBuf::from("/proc"),
+        })
+        .with_tmp_bind_mount(
+            "/mnt_fdm",
+            mirage::tracer::vfs::AccessMode::ReadWrite,
+            |bind| {
+                std::fs::create_dir(bind.join("creds"))?;
+                std::fs::create_dir(bind.join("moved"))?;
+                std::fs::create_dir(bind.join("ram"))?;
+                Ok(())
+            },
+        );
+
+    gauntlet_probe!(&root_g, |p| {
+        const SYS_OPEN_TREE: libc::c_long = 428;
+        const SYS_MOVE_MOUNT: libc::c_long = 429;
+        const SYS_FSOPEN: libc::c_long = 430;
+        const SYS_FSCONFIG: libc::c_long = 431;
+        const SYS_FSMOUNT: libc::c_long = 432;
+        const SYS_MOUNT_SETATTR: libc::c_long = 442;
+
+        const FSOPEN_CLOEXEC: libc::c_long = 1;
+        const FSMOUNT_CLOEXEC: libc::c_long = 1;
+        const FSCONFIG_SET_FLAG: libc::c_long = 0;
+        const FSCONFIG_SET_STRING: libc::c_long = 1;
+        const FSCONFIG_CMD_CREATE: libc::c_long = 6;
+        const MOVE_MOUNT_F_EMPTY_PATH: libc::c_long = 0x04;
+        const AT_EMPTY_PATH: libc::c_long = 0x1000;
+        const AT_RECURSIVE: libc::c_long = 0x8000;
+
+        const MOUNT_ATTR_RDONLY: u64 = 0x01;
+        const MOUNT_ATTR_NOSUID: u64 = 0x02;
+        const MOUNT_ATTR_NODEV: u64 = 0x04;
+        const MOUNT_ATTR_NOEXEC: u64 = 0x08;
+        const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        const ST_RDONLY: u64 = 1;
+
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct MountAttr {
+            attr_set: u64,
+            attr_clr: u64,
+            propagation: u64,
+            userns_fd: u64,
+        }
+
+        let res = |rc: libc::c_long| {
+            if rc < 0 {
+                Err(Errno::from_raw(
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                ))
+            } else {
+                Ok(rc)
+            }
+        };
+
+        // 2a. Full systemd 263 fsmount_credentials_fs sequence.
+        let fs_fd =
+            match res(unsafe { libc::syscall(SYS_FSOPEN, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) }) {
+                Ok(fd) => fd as libc::c_int,
+                Err(e) => {
+                    p.fail(format!("fsopen(tmpfs) failed: {e}"));
+                    return Ok(());
+                }
+            };
+
+        // fsmount before CMD_CREATE -> EINVAL.
+        p.expect_eq(
+            "fsmount before CMD_CREATE -> EINVAL",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSMOUNT,
+                    fs_fd as libc::c_long,
+                    FSMOUNT_CLOEXEC,
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::EINVAL),
+        );
+
+        p.expect_eq(
+            "fsconfig mode=0700",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    fs_fd as libc::c_long,
+                    FSCONFIG_SET_STRING,
+                    c"mode".as_ptr(),
+                    c"0700".as_ptr(),
+                    0 as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "fsconfig size=1m",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    fs_fd as libc::c_long,
+                    FSCONFIG_SET_STRING,
+                    c"size".as_ptr(),
+                    c"1m".as_ptr(),
+                    0 as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "fsconfig noswap flag",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    fs_fd as libc::c_long,
+                    FSCONFIG_SET_FLAG,
+                    c"noswap".as_ptr(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "fsconfig CMD_CREATE",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    fs_fd as libc::c_long,
+                    FSCONFIG_CMD_CREATE,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "double CMD_CREATE -> EBUSY",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    fs_fd as libc::c_long,
+                    FSCONFIG_CMD_CREATE,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::EBUSY),
+        );
+
+        let mnt_fd = match res(unsafe {
+            libc::syscall(
+                SYS_FSMOUNT,
+                fs_fd as libc::c_long,
+                FSMOUNT_CLOEXEC,
+                (MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID) as libc::c_long,
+            )
+        }) {
+            Ok(fd) => fd as libc::c_int,
+            Err(e) => {
+                unsafe { libc::close(fs_fd) };
+                p.fail(format!("fsmount failed: {e}"));
+                return Ok(());
+            }
+        };
+        // Second fsmount on same fs_fd -> EBUSY.
+        p.expect_eq(
+            "double fsmount -> EBUSY",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSMOUNT,
+                    fs_fd as libc::c_long,
+                    FSMOUNT_CLOEXEC,
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::EBUSY),
+        );
+        // read(fs_fd) must return -1 (never 0 EOF), otherwise libmount's
+        // drain_messages() loops forever on util-linux mount(8).
+        let mut msg_buf = [0u8; 64];
+        p.expect_eq(
+            "read(fs_fd) returns -1",
+            unsafe { libc::read(fs_fd, msg_buf.as_mut_ptr().cast(), msg_buf.len()) },
+            -1,
+        );
+        unsafe { libc::close(fs_fd) };
+
+        // Populate detached mnt_fd BEFORE move_mount.
+        let sec_fd = unsafe {
+            libc::openat(
+                mnt_fd,
+                c"secret".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL,
+                0o400,
+            )
+        };
+        p.check(
+            "openat(mnt_fd, secret)",
+            sec_fd >= 0,
+            format!("rc={sec_fd}"),
+        );
+        if sec_fd >= 0 {
+            let msg = b"top-secret";
+            let w = unsafe { libc::write(sec_fd, msg.as_ptr().cast(), msg.len()) };
+            p.expect_eq("write secret", w, msg.len() as isize);
+            unsafe { libc::close(sec_fd) };
+        }
+        p.expect_eq(
+            "mkdirat(mnt_fd, sub)",
+            unsafe { libc::mkdirat(mnt_fd, c"sub".as_ptr(), 0o700) },
+            0,
+        );
+        let sub_fd = unsafe {
+            libc::openat(
+                mnt_fd,
+                c"sub".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        p.check("openat(mnt_fd, sub)", sub_fd >= 0, format!("rc={sub_fd}"));
+        if sub_fd >= 0 {
+            let nfd = unsafe {
+                libc::openat(
+                    sub_fd,
+                    c"nested".as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY,
+                    0o600,
+                )
+            };
+            p.check("openat(sub_fd, nested)", nfd >= 0, format!("rc={nfd}"));
+            if nfd >= 0 {
+                let inner = b"inner";
+                let _ = unsafe { libc::write(nfd, inner.as_ptr().cast(), inner.len()) };
+                unsafe { libc::close(nfd) };
+            }
+        }
+        p.expect_eq(
+            "fchmod(mnt_fd, 0500)",
+            unsafe { libc::fchmod(mnt_fd, 0o500) },
+            0,
+        );
+
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        p.expect_eq(
+            "fstatfs(mnt_fd) rw",
+            unsafe { libc::fstatfs(mnt_fd, &mut sfs) },
+            0,
+        );
+        p.expect_eq(
+            "fstatvfs(mnt_fd) rw",
+            unsafe { libc::fstatvfs(mnt_fd, &mut svfs) },
+            0,
+        );
+        p.expect_eq(
+            "fstatfs(mnt_fd) f_type == TMPFS_MAGIC",
+            sfs.f_type as i64,
+            TMPFS_MAGIC,
+        );
+        p.expect_eq(
+            "fstatvfs(mnt_fd) not ST_RDONLY",
+            (svfs.f_flag as u64) & ST_RDONLY,
+            0,
+        );
+
+        // Escape guard on detached mnt_fd.
+        p.expect_eq(
+            "openat(mnt_fd, ../../etc/passwd) clamped -> ENOENT",
+            res(unsafe {
+                libc::openat(mnt_fd, c"../../etc/passwd".as_ptr(), libc::O_RDONLY) as libc::c_long
+            }),
+            Err(Errno::ENOENT),
+        );
+
+        // mount_setattr(mnt_fd, "", AT_EMPTY_PATH, RDONLY) on detached mount.
+        let ro_attr = MountAttr {
+            attr_set: MOUNT_ATTR_RDONLY,
+            ..Default::default()
+        };
+        p.expect_eq(
+            "mount_setattr(mnt_fd, RDONLY)",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOUNT_SETATTR,
+                    mnt_fd as libc::c_long,
+                    c"".as_ptr(),
+                    AT_EMPTY_PATH,
+                    (&ro_attr as *const MountAttr).cast::<libc::c_void>(),
+                    std::mem::size_of::<MountAttr>() as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "openat(mnt_fd, blocked, O_CREAT) after RDONLY -> EROFS",
+            res(unsafe {
+                libc::openat(
+                    mnt_fd,
+                    c"blocked".as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY,
+                    0o600,
+                ) as libc::c_long
+            }),
+            Err(Errno::EROFS),
+        );
+        p.expect_eq(
+            "fstatfs(mnt_fd) ro",
+            unsafe { libc::fstatfs(mnt_fd, &mut sfs) },
+            0,
+        );
+        p.expect_eq(
+            "fstatvfs(mnt_fd) ro",
+            unsafe { libc::fstatvfs(mnt_fd, &mut svfs) },
+            0,
+        );
+        p.expect_eq(
+            "fstatvfs(mnt_fd) ST_RDONLY set",
+            (svfs.f_flag as u64) & ST_RDONLY,
+            ST_RDONLY,
+        );
+
+        // dup/fork check on detached mnt_fd before attaching.
+        let dup_mnt = unsafe { libc::dup(mnt_fd) };
+        p.check("dup(mnt_fd)", dup_mnt >= 0, format!("rc={dup_mnt}"));
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let mut csfs: libc::statfs = unsafe { std::mem::zeroed() };
+            let mut csvfs: libc::statvfs = unsafe { std::mem::zeroed() };
+            let ok = unsafe { libc::fstatfs(dup_mnt, &mut csfs) } == 0
+                && unsafe { libc::fstatvfs(dup_mnt, &mut csvfs) } == 0
+                && csfs.f_type as i64 == TMPFS_MAGIC
+                && ((csvfs.f_flag as u64) & ST_RDONLY) == ST_RDONLY;
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut wst = 0;
+        p.expect_eq(
+            "waitpid fork child",
+            unsafe { libc::waitpid(child, &mut wst, 0) },
+            child,
+        );
+        p.expect_eq(
+            "fork child saw detached mount fstatfs",
+            libc::WIFEXITED(wst) && libc::WEXITSTATUS(wst) == 0,
+            true,
+        );
+        if dup_mnt >= 0 {
+            unsafe { libc::close(dup_mnt) };
+        }
+
+        // Attach via move_mount.
+        p.expect_eq(
+            "move_mount attach /mnt_fdm/creds",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOVE_MOUNT,
+                    mnt_fd as libc::c_long,
+                    c"".as_ptr(),
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm/creds".as_ptr(),
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "second move_mount on attached fd -> EINVAL",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOVE_MOUNT,
+                    mnt_fd as libc::c_long,
+                    c"".as_ptr(),
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm/moved".as_ptr(),
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                )
+            }),
+            Err(Errno::EINVAL),
+        );
+
+        p.expect_eq(
+            "read /mnt_fdm/creds/secret",
+            std::fs::read_to_string("/mnt_fdm/creds/secret").ok(),
+            Some("top-secret".to_string()),
+        );
+        p.expect_eq(
+            "read /mnt_fdm/creds/sub/nested",
+            std::fs::read_to_string("/mnt_fdm/creds/sub/nested").ok(),
+            Some("inner".to_string()),
+        );
+        p.expect_eq(
+            "create /mnt_fdm/creds/new -> EROFS",
+            std::fs::write("/mnt_fdm/creds/new", b"x").map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EROFS)),
+        );
+        let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        p.check(
+            "mountinfo shows /mnt_fdm/creds ro tmpfs",
+            mi.lines()
+                .any(|l| l.contains(" /mnt_fdm/creds ro,") && l.contains(" - tmpfs ")),
+            mi.clone(),
+        );
+
+        if sub_fd >= 0 {
+            unsafe { libc::close(sub_fd) };
+        }
+        unsafe { libc::close(mnt_fd) };
+
+        // 2b. mount_setattr on attached mount: toggle rw & propagation.
+        let rw_shared = MountAttr {
+            attr_clr: MOUNT_ATTR_RDONLY,
+            propagation: MS_SHARED,
+            ..Default::default()
+        };
+        p.expect_eq(
+            "mount_setattr attached rw + MS_SHARED",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOUNT_SETATTR,
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm/creds".as_ptr(),
+                    AT_RECURSIVE,
+                    (&rw_shared as *const MountAttr).cast::<libc::c_void>(),
+                    std::mem::size_of::<MountAttr>() as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        let mi2 = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        p.check(
+            "mountinfo shows /mnt_fdm/creds rw shared",
+            mi2.lines()
+                .any(|l| l.contains(" /mnt_fdm/creds rw,") && l.contains("shared:")),
+            mi2.clone(),
+        );
+        let slave_attr = MountAttr {
+            propagation: MS_SLAVE,
+            ..Default::default()
+        };
+        p.expect_eq(
+            "mount_setattr attached MS_SLAVE",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOUNT_SETATTR,
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm/creds".as_ptr(),
+                    0 as libc::c_long,
+                    (&slave_attr as *const MountAttr).cast::<libc::c_void>(),
+                    std::mem::size_of::<MountAttr>() as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        let mi3 = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        p.check(
+            "mountinfo shows /mnt_fdm/creds master:",
+            mi3.lines()
+                .any(|l| l.contains(" /mnt_fdm/creds rw,") && l.contains("master:")),
+            mi3,
+        );
+        let priv_attr = MountAttr {
+            propagation: MS_PRIVATE,
+            ..Default::default()
+        };
+        let _ = unsafe {
+            libc::syscall(
+                SYS_MOUNT_SETATTR,
+                libc::AT_FDCWD as libc::c_long,
+                c"/mnt_fdm/creds".as_ptr(),
+                0 as libc::c_long,
+                (&priv_attr as *const MountAttr).cast::<libc::c_void>(),
+                std::mem::size_of::<MountAttr>() as libc::c_long,
+            )
+        };
+
+        // 2c. move_mount moving an already-attached mount.
+        p.expect_eq(
+            "move_mount attached /mnt_fdm/creds -> /mnt_fdm/moved",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOVE_MOUNT,
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm/creds".as_ptr(),
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm/moved".as_ptr(),
+                    0 as libc::c_long,
+                )
+            }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "read /mnt_fdm/moved/secret",
+            std::fs::read_to_string("/mnt_fdm/moved/secret").ok(),
+            Some("top-secret".to_string()),
+        );
+        p.expect_eq(
+            "umount2 /mnt_fdm/moved",
+            raw_umount2("/mnt_fdm/moved", 0),
+            Ok(()),
+        );
+
+        // 2d. proc via fsopen/fsconfig/fsmount/mount_setattr (must NOT fail EROFS
+        //     when MOUNT_ATTR_RDONLY is not touched).
+        let pfs_fd =
+            unsafe { libc::syscall(SYS_FSOPEN, c"proc".as_ptr(), FSOPEN_CLOEXEC) } as libc::c_int;
+        p.check("fsopen(proc)", pfs_fd >= 0, format!("rc={pfs_fd}"));
+        if pfs_fd >= 0 {
+            let _ = unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    pfs_fd as libc::c_long,
+                    FSCONFIG_CMD_CREATE,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            };
+            let pmnt_fd = unsafe {
+                libc::syscall(
+                    SYS_FSMOUNT,
+                    pfs_fd as libc::c_long,
+                    FSMOUNT_CLOEXEC,
+                    MOUNT_ATTR_NODEV as libc::c_long,
+                )
+            } as libc::c_int;
+            unsafe { libc::close(pfs_fd) };
+            p.check("fsmount(proc)", pmnt_fd >= 0, format!("rc={pmnt_fd}"));
+            if pmnt_fd >= 0 {
+                let noexec_attr = MountAttr {
+                    attr_set: MOUNT_ATTR_NOEXEC,
+                    ..Default::default()
+                };
+                p.expect_eq(
+                    "mount_setattr(proc, NOEXEC) succeeds (no EROFS)",
+                    res(unsafe {
+                        libc::syscall(
+                            SYS_MOUNT_SETATTR,
+                            pmnt_fd as libc::c_long,
+                            c"".as_ptr(),
+                            AT_EMPTY_PATH,
+                            (&noexec_attr as *const MountAttr).cast::<libc::c_void>(),
+                            std::mem::size_of::<MountAttr>() as libc::c_long,
+                        )
+                    }),
+                    Ok(0),
+                );
+                unsafe { libc::close(pmnt_fd) };
+            }
+        }
+
+        // 2e. ramfs via fsopen/fsconfig/fsmount/move_mount.
+        let rfs_fd =
+            unsafe { libc::syscall(SYS_FSOPEN, c"ramfs".as_ptr(), FSOPEN_CLOEXEC) } as libc::c_int;
+        p.check("fsopen(ramfs)", rfs_fd >= 0, format!("rc={rfs_fd}"));
+        if rfs_fd >= 0 {
+            let _ = unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    rfs_fd as libc::c_long,
+                    FSCONFIG_CMD_CREATE,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            };
+            let rmnt_fd = unsafe {
+                libc::syscall(
+                    SYS_FSMOUNT,
+                    rfs_fd as libc::c_long,
+                    FSMOUNT_CLOEXEC,
+                    0 as libc::c_long,
+                )
+            } as libc::c_int;
+            unsafe { libc::close(rfs_fd) };
+            p.check("fsmount(ramfs)", rmnt_fd >= 0, format!("rc={rmnt_fd}"));
+            if rmnt_fd >= 0 {
+                let mut rsfs: libc::statfs = unsafe { std::mem::zeroed() };
+                p.expect_eq(
+                    "fstatfs(ramfs)",
+                    unsafe { libc::fstatfs(rmnt_fd, &mut rsfs) },
+                    0,
+                );
+                p.expect_eq(
+                    "fstatfs(ramfs) f_type == RAMFS_MAGIC",
+                    rsfs.f_type as i64,
+                    RAMFS_MAGIC,
+                );
+                unsafe { libc::close(rmnt_fd) };
+            }
+        }
+
+        // 2e. Validation edge cases + open_tree still ENOSYS.
+        p.expect_eq(
+            "fsopen unknown flag -> EINVAL",
+            res(unsafe { libc::syscall(SYS_FSOPEN, c"tmpfs".as_ptr(), 0x80 as libc::c_long) }),
+            Err(Errno::EINVAL),
+        );
+        p.expect_eq(
+            "fsopen unsupported fstype in --init -> ENODEV",
+            res(unsafe { libc::syscall(SYS_FSOPEN, c"mirage_bogus_fs".as_ptr(), FSOPEN_CLOEXEC) }),
+            Err(Errno::ENODEV),
+        );
+        p.expect_eq(
+            "fsconfig bad fd -> EBADF",
+            res(unsafe {
+                libc::syscall(
+                    SYS_FSCONFIG,
+                    9999 as libc::c_long,
+                    FSCONFIG_CMD_CREATE,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_void>(),
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::EBADF),
+        );
+        p.expect_eq(
+            "mount_setattr size < 32 -> EINVAL",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOUNT_SETATTR,
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm".as_ptr(),
+                    0 as libc::c_long,
+                    (&rw_shared as *const MountAttr).cast::<libc::c_void>(),
+                    16 as libc::c_long,
+                )
+            }),
+            Err(Errno::EINVAL),
+        );
+        let idmap_attr = MountAttr {
+            attr_set: MOUNT_ATTR_IDMAP,
+            ..Default::default()
+        };
+        p.expect_eq(
+            "mount_setattr MOUNT_ATTR_IDMAP -> EPERM",
+            res(unsafe {
+                libc::syscall(
+                    SYS_MOUNT_SETATTR,
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm".as_ptr(),
+                    0 as libc::c_long,
+                    (&idmap_attr as *const MountAttr).cast::<libc::c_void>(),
+                    std::mem::size_of::<MountAttr>() as libc::c_long,
+                )
+            }),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "open_tree still ENOSYS",
+            res(unsafe {
+                libc::syscall(
+                    SYS_OPEN_TREE,
+                    libc::AT_FDCWD as libc::c_long,
+                    c"/mnt_fdm".as_ptr(),
+                    0 as libc::c_long,
+                )
+            }),
+            Err(Errno::ENOSYS),
+        );
+    })?;
+
+    Ok(())
+}
+
+/// Verifies that:
+/// 1. Rewinding an already-open `/proc/self/mountinfo` (or `/proc/mounts`) FD
+///    with `lseek(fd, 0, SEEK_SET)` refreshes its contents so newly mounted
+///    filesystems appear (required by systemd's `bind_remount_recursive`).
+/// 2. `MS_BIND` + `MS_REMOUNT | MS_BIND | MS_RDONLY` of a virtual file
+///    (`/proc/sys/kernel/domainname`, used by `ProtectHostname=yes`) succeeds,
+///    preserves its virtual content, and enforces `EROFS` on write opens.
+#[apply(gauntlet_lib_test)]
+fn test_proc_mountinfo_rewind_and_virtual_file_bind_mount(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    let g = gauntlet
+        .with_root(true)
+        .with_init(true)
+        .with_domainname("mirage.local")
+        .with_mount(mirage::Mount::Proc {
+            mount_point: std::path::PathBuf::from("/proc"),
+        })
+        .with_tmp_bind_mount(
+            "/mnt_rw",
+            mirage::tracer::vfs::AccessMode::ReadWrite,
+            |bind| {
+                std::fs::create_dir(bind.join("sub"))?;
+                Ok(())
+            },
+        );
+
+    gauntlet_probe!(&g, |p| {
+        // 1. Open /proc/self/mountinfo once, mount tmpfs, rewind, verify live refresh.
+        let mi_fd = unsafe { libc::open(c"/proc/self/mountinfo".as_ptr(), libc::O_RDONLY) };
+        if mi_fd < 0 {
+            p.fail(format!("open mountinfo failed: {}", p.last_errno()));
+            return Ok(());
+        }
+        let read_all = |fd: libc::c_int| {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let before = read_all(mi_fd);
+        p.check(
+            "mountinfo before does not contain /mnt_rw/sub",
+            !before.contains(" /mnt_rw/sub "),
+            before,
+        );
+        p.expect_eq(
+            "mount tmpfs /mnt_rw/sub",
+            raw_mount(Some("tmpfs"), "/mnt_rw/sub", Some("tmpfs"), 0, None),
+            Ok(()),
+        );
+        p.expect_eq(
+            "lseek mountinfo back to 0",
+            unsafe { libc::lseek(mi_fd, 0, libc::SEEK_SET) },
+            0,
+        );
+        let after = read_all(mi_fd);
+        p.check(
+            "mountinfo after rewind contains /mnt_rw/sub",
+            after.contains(" /mnt_rw/sub "),
+            after,
+        );
+        unsafe { libc::close(mi_fd) };
+
+        // 2. Bind-mount /proc/sys/kernel/domainname onto itself and remount RO.
+        p.expect_eq(
+            "MS_BIND /proc/sys/kernel/domainname",
+            raw_mount(
+                Some("/proc/sys/kernel/domainname"),
+                "/proc/sys/kernel/domainname",
+                None,
+                libc::MS_BIND,
+                None,
+            ),
+            Ok(()),
+        );
+        p.expect_eq(
+            "MS_REMOUNT|MS_BIND|MS_RDONLY /proc/sys/kernel/domainname",
+            raw_mount(
+                None,
+                "/proc/sys/kernel/domainname",
+                None,
+                libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                None,
+            ),
+            Ok(()),
+        );
+        p.expect_eq(
+            "read /proc/sys/kernel/domainname after RO bind",
+            std::fs::read_to_string("/proc/sys/kernel/domainname").ok(),
+            Some("mirage.local\n".to_string()),
+        );
+        p.expect_eq(
+            "write open /proc/sys/kernel/domainname after RO bind -> EROFS",
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/proc/sys/kernel/domainname")
+                .map(|_| ())
+                .map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EROFS)),
+        );
+    })?;
+
+    Ok(())
+}
