@@ -21,7 +21,7 @@ use std::{
 
 use super::{
     DirEntry, Intent, Links, ResolutionResult, VFS, VirtualEntry, VirtualKind, VirtualStat,
-    normalize_path,
+    cache::ResolutionFingerprint, normalize_path,
 };
 
 /// Caller identity (`pid`, `tgid`, `uts_ns_id`) threaded into caller-sensitive VFS
@@ -298,25 +298,53 @@ impl VfsView<&VFS> {
     pub(super) fn merged_dir_nlink_inner(&self, guest_path: &Path, cwd: &Path) -> Option<u32> {
         let norm = normalize_path(guest_path);
         let is_ancestor = self.vfs.is_ancestor_of_mount(&norm);
-        let is_overlay = self
-            .vfs
-            .find_mount(&norm)
-            .is_some_and(|m| m.has_merged_layers());
-        let has_hidden_child = self
-            .vfs
-            .mount_stack
-            .active_filesystems()
-            .any(|fs| !fs.is_present() && fs.mount_point().parent() == Some(norm.as_path()));
-        if !is_ancestor && !is_overlay && !has_hidden_child {
+        let mut has_hidden_child = false;
+        let mut has_dynamic_child = false;
+        for fs in self.vfs.mount_stack.active_filesystems() {
+            if fs.mount_point().parent() == Some(norm.as_path()) {
+                if !fs.is_present() {
+                    has_hidden_child = true;
+                }
+                if fs.has_dynamic_presence() {
+                    has_dynamic_child = true;
+                }
+            }
+        }
+        let overlay_sources = self.vfs.find_mount(&norm).and_then(|m| {
+            let sub = norm.strip_prefix(m.mount_point()).ok()?;
+            m.merged_dir_nlink_sources(sub)
+        });
+        if !is_ancestor && !has_hidden_child && overlay_sources.is_none() {
             return None;
+        }
+        let epoch = self.vfs.resolution_cache.epoch();
+        if !has_dynamic_child
+            && let Some(cached) = self.vfs.resolution_cache.lookup_nlink(&norm, epoch)
+        {
+            return Some(cached);
         }
         let entries = self.readdir(&norm, cwd).ok()?;
         let nlink = entries
             .iter()
             .filter(|e| e.d_type == libc::DT_DIR)
             .count()
-            .max(2);
-        Some(nlink as u32)
+            .max(2) as u32;
+        if !has_dynamic_child {
+            let mut fp = ResolutionFingerprint::new();
+            if let Some(sources) = overlay_sources {
+                for p in sources {
+                    fp.record_dir_chain(&p);
+                }
+            } else if let Ok(res) = self.resolve(&norm, Intent::Read, Links::Stop, cwd)
+                && let Some(hp) = res.host_path()
+            {
+                fp.record_dir_chain(hp);
+            }
+            self.vfs
+                .resolution_cache
+                .insert_nlink(norm, nlink, fp, epoch);
+        }
+        Some(nlink)
     }
 
     pub(super) fn is_read_only_inner(&self, guest_path: &Path, cwd: &Path) -> io::Result<bool> {

@@ -1147,3 +1147,170 @@ fn test_readonly_virtual_mounts_reject_thaw_with_erofs() {
         assert_eq!(fs.mode(), AccessMode::ReadOnly, "mount {mp}");
     }
 }
+
+#[test]
+fn test_merged_dir_nlink_fast_path_caching_and_invalidation() {
+    use crate::tracer::{shared::Shared, stats::ProgramStats, vfs::OverlayLayer};
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lower = tmp.path().join("lower");
+    let upper = tmp.path().join("upper");
+    let parent = tmp.path().join("parent");
+    let child = tmp.path().join("child");
+    fs::create_dir_all(lower.join("only_lower/sub1")).unwrap();
+    fs::create_dir_all(lower.join("only_lower/sub2")).unwrap();
+    fs::create_dir_all(lower.join("both/sub1")).unwrap();
+    fs::create_dir_all(upper.join("both/sub2")).unwrap();
+    fs::create_dir_all(lower.join("masked/keep")).unwrap();
+    fs::create_dir_all(lower.join("masked/hidden")).unwrap();
+    fs::create_dir_all(parent.join("existing")).unwrap();
+    fs::create_dir_all(&child).unwrap();
+
+    let mut vfs = VFS::new(Shared::new(ProgramStats::default()));
+    vfs.push_mount(
+        Mount::Overlay {
+            mount_point: PathBuf::from("/ovl"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: lower.clone(),
+                },
+                OverlayLayer::Upper {
+                    path: upper.clone(),
+                },
+                OverlayLayer::Absent {
+                    path: PathBuf::from("masked/hidden"),
+                },
+            ],
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/anc"),
+            host: parent.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/anc/child"),
+            host: child.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    let present = Arc::new(AtomicBool::new(true));
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/dyn"),
+            host: parent.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.mount_stack.push_last(Box::new(MockPresenceFs {
+        mount_point: PathBuf::from("/dyn/toggle"),
+        present: present.clone(),
+        allow_unlink: false,
+        dynamic: true,
+    }) as Box<dyn Filesystem>);
+
+    let readdir_count = |v: &VFS| v.stats.lock().vfs.readdir.count;
+
+    // 1. Single-layer overlay directory skips readdir completely and returns None.
+    let c0 = readdir_count(&vfs);
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/ovl/only_lower"), Path::new("/")),
+        None
+    );
+    assert_eq!(
+        readdir_count(&vfs),
+        c0,
+        "single-layer overlay dir must not call readdir"
+    );
+
+    // 2. Multi-layer overlay directory computes merged nlink once and hits cache on repeat.
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/ovl/both"), Path::new("/")),
+        Some(4)
+    );
+    let c1 = readdir_count(&vfs);
+    assert_eq!(c1, c0 + 1);
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/ovl/both"), Path::new("/")),
+        Some(4)
+    );
+    assert_eq!(
+        readdir_count(&vfs),
+        c1,
+        "repeat merged_dir_nlink must hit cache"
+    );
+
+    // 3. Creating a subdir in upper invalidates the cached nlink.
+    fs::create_dir_all(upper.join("both/sub3")).unwrap();
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/ovl/both"), Path::new("/")),
+        Some(5)
+    );
+    assert_eq!(readdir_count(&vfs), c1 + 1);
+
+    // 4. Creating an upper counterpart turns a single-layer dir into a merged dir.
+    fs::create_dir_all(upper.join("only_lower/sub3")).unwrap();
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/ovl/only_lower"), Path::new("/")),
+        Some(5)
+    );
+
+    // 5. Absent-layer mask prevents fast-path even when only one host layer exists.
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/ovl/masked"), Path::new("/")),
+        Some(3)
+    );
+
+    // 6. Mount ancestor caches nlink and invalidates on clear_cache().
+    let c2 = readdir_count(&vfs);
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/anc"), Path::new("/")),
+        Some(4)
+    );
+    let c3 = readdir_count(&vfs);
+    assert_eq!(c3, c2 + 1);
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/anc"), Path::new("/")),
+        Some(4)
+    );
+    assert_eq!(readdir_count(&vfs), c3);
+    vfs.clear_cache();
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/anc"), Path::new("/")),
+        Some(4)
+    );
+    assert_eq!(readdir_count(&vfs), c3 + 1);
+
+    // 7. Dynamic child mount bypasses nlink cache so flips take effect immediately.
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/dyn"), Path::new("/")),
+        Some(4)
+    );
+    present.store(false, Ordering::SeqCst);
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/dyn"), Path::new("/")),
+        Some(3)
+    );
+}

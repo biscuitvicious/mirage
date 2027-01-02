@@ -158,13 +158,15 @@ impl ResolutionFingerprint {
 // ── Resolution Cache ────────────────────────────────────────────────────────
 
 const DEFAULT_CAPACITY: usize = 2048;
+const NLINK_CACHE_CAPACITY: usize = 512;
 
-/// LRU cache for path resolution results with directory/target stamp validation
-/// and **epoch-based invalidation**.
+/// LRU cache for path resolution results and merged directory `st_nlink`
+/// counts with directory/target stamp validation and **epoch-based invalidation**.
 #[derive(Debug)]
 pub(super) struct ResolutionCache {
     cache: RefCell<LruCache<CacheKey, ResolutionFingerprint>>,
     results: RefCell<LruCache<CacheKey, (u64, ResolutionResult)>>,
+    nlink_cache: RefCell<LruCache<PathBuf, (u64, ResolutionFingerprint, u32)>>,
     epoch: AtomicU64,
 }
 
@@ -173,6 +175,9 @@ impl Clone for ResolutionCache {
         Self {
             cache: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
             results: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
+            nlink_cache: RefCell::new(LruCache::new(
+                NonZeroUsize::new(NLINK_CACHE_CAPACITY).unwrap(),
+            )),
             epoch: AtomicU64::new(self.epoch.load(Ordering::Relaxed)),
         }
     }
@@ -183,6 +188,9 @@ impl ResolutionCache {
         Self {
             cache: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
             results: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
+            nlink_cache: RefCell::new(LruCache::new(
+                NonZeroUsize::new(NLINK_CACHE_CAPACITY).unwrap(),
+            )),
             epoch: AtomicU64::new(0),
         }
     }
@@ -223,6 +231,31 @@ impl ResolutionCache {
         self.results.borrow_mut().put(key, (epoch, result));
     }
 
+    pub fn lookup_nlink(&self, guest_path: &Path, epoch: u64) -> Option<u32> {
+        let (entry_epoch, fingerprint, nlink) = self.nlink_cache.borrow().peek(guest_path)?.clone();
+        if entry_epoch != epoch || !fingerprint.is_valid() {
+            self.nlink_cache.borrow_mut().pop(guest_path);
+            return None;
+        }
+        let _ = self.nlink_cache.borrow_mut().get(guest_path);
+        Some(nlink)
+    }
+
+    pub fn insert_nlink(
+        &self,
+        guest_path: PathBuf,
+        nlink: u32,
+        fingerprint: ResolutionFingerprint,
+        epoch: u64,
+    ) {
+        if fingerprint.is_empty() || self.epoch.load(Ordering::Relaxed) != epoch {
+            return;
+        }
+        self.nlink_cache
+            .borrow_mut()
+            .put(guest_path, (epoch, fingerprint, nlink));
+    }
+
     /// Invalidate every cached entry. Epoch-based: a single atomic bump makes
     /// all entries computed under an older epoch stale at lookup — race-free
     /// even against an in-flight resolution inserting after this call.
@@ -230,6 +263,7 @@ impl ResolutionCache {
         self.epoch.fetch_add(1, Ordering::Relaxed);
         self.cache.borrow_mut().clear();
         self.results.borrow_mut().clear();
+        self.nlink_cache.borrow_mut().clear();
     }
 }
 

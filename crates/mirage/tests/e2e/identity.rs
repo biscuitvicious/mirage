@@ -1483,6 +1483,16 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
         // 6. Virtual ancestor /virt_s21 with 2 child mounts has st_nlink == 4 (2 + 2).
         let virt_meta = fs::metadata("/virt_s21").map_err(|e| e.to_string())?;
         p.expect_eq("virtual ancestor /virt_s21 st_nlink", virt_meta.nlink(), 4);
+
+        // 7. Single-layer lower-only dir reflects mkdir/rmdir immediately (fast-path).
+        let lo_before = fs::metadata("/ovl_s21/dir_lo").map_err(|e| e.to_string())?;
+        p.expect_eq("dir_lo initial st_nlink", lo_before.nlink(), 2);
+        fs::create_dir("/ovl_s21/dir_lo/nested").map_err(|e| e.to_string())?;
+        let lo_after_mk = fs::metadata("/ovl_s21/dir_lo").map_err(|e| e.to_string())?;
+        p.expect_eq("dir_lo after mkdir st_nlink", lo_after_mk.nlink(), 3);
+        fs::remove_dir("/ovl_s21/dir_lo/nested").map_err(|e| e.to_string())?;
+        let lo_after_rm = fs::metadata("/ovl_s21/dir_lo").map_err(|e| e.to_string())?;
+        p.expect_eq("dir_lo after rmdir st_nlink", lo_after_rm.nlink(), 2);
     })?;
     Ok(())
 }

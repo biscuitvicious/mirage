@@ -358,6 +358,14 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Returns the host layer directory paths backing `sub_path` when multiple
+    /// layers or absent-layer masks require merged `st_nlink` computation via
+    /// `readdir`. Returns `None` when a single host layer's `st_nlink` is
+    /// already exact (no merge or absent-layer masking needed).
+    fn merged_dir_nlink_sources(&self, _sub_path: &Path) -> Option<Vec<PathBuf>> {
+        None
+    }
+
     /// Returns `true` if `host_path` resides in a read-only lower layer
     /// beneath a writable upper layer of this filesystem (requiring copy-up
     /// before in-place mutation or hard-linking).

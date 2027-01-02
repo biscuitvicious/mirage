@@ -638,6 +638,26 @@ impl Filesystem for OverlayFilesystem {
         true
     }
 
+    fn merged_dir_nlink_sources(&self, sub_path: &Path) -> Option<Vec<PathBuf>> {
+        let has_absent_mask = self.layers.iter().any(|l| {
+            l.is_absent() && (sub_path.starts_with(l.path()) || l.path().parent() == Some(sub_path))
+        });
+        let layer_paths: Vec<PathBuf> = self
+            .layers
+            .iter()
+            .filter(|l| !l.is_absent())
+            .map(|l| join_overlay_encoded(l.path(), sub_path))
+            .collect();
+        let existing_count = layer_paths
+            .iter()
+            .filter(|p| fs::symlink_metadata(p).is_ok())
+            .count();
+        if !has_absent_mask && existing_count <= 1 {
+            return None;
+        }
+        Some(layer_paths)
+    }
+
     fn is_lower_layer_host(&self, host_path: &Path) -> bool {
         self.writable_host_for(Path::new(""))
             .is_some_and(|uh| !host_path.starts_with(&uh))
