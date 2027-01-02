@@ -827,6 +827,18 @@ mod tests {
             "expected short path: {}",
             host.display()
         );
+        assert!(
+            !host.starts_with(g_tmp.dir()),
+            "expected short path outside main temp dir ({}): {}",
+            g_tmp.dir().display(),
+            host.display()
+        );
+        assert!(
+            host.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("m-")),
+            "expected m- prefix: {}",
+            host.display()
+        );
 
         let ovl_m =
             MountSpec::from(MountSpec::basic_overlay("/ovl").short_path()).materialize(&g_tmp);

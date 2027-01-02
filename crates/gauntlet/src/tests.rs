@@ -887,3 +887,45 @@ fn test_short_dir_cleanup_and_preservation() {
     );
     let _ = std::fs::remove_dir_all(preserved);
 }
+
+#[test]
+fn test_create_short_dir_in_selection_and_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let short_sys = root.path().join("s");
+    let long_sys = root.path().join("longer_sys_tmp");
+    let missing_sys = root.path().join("m");
+    let short_env = root.path().join("e");
+    let long_env = root.path().join("longer_env_tmp");
+
+    for dir in [&short_sys, &long_sys, &short_env, &long_env] {
+        std::fs::create_dir(dir).unwrap();
+    }
+
+    // 1. Shorter writable sys_tmp is selected with "m-" prefix.
+    let d1 = create_short_dir_in(&short_sys, &long_env).unwrap();
+    assert!(d1.path().starts_with(&short_sys));
+    assert!(
+        d1.path()
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("m-"))
+    );
+
+    // 2. sys_tmp longer than env_tmp selects env_tmp.
+    let d2 = create_short_dir_in(&long_sys, &short_env).unwrap();
+    assert!(d2.path().starts_with(&short_env));
+
+    // 3. Missing sys_tmp selects env_tmp.
+    let d3 = create_short_dir_in(&missing_sys, &long_env).unwrap();
+    assert!(d3.path().starts_with(&long_env));
+
+    // 4. Shorter existing but unwritable sys_tmp falls back to env_tmp.
+    if unsafe { libc::geteuid() != 0 } {
+        std::fs::set_permissions(&short_sys, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = create_short_dir_in(&short_sys, &long_env);
+        std::fs::set_permissions(&short_sys, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d4 = res.unwrap();
+        assert!(d4.path().starts_with(&long_env));
+    }
+}

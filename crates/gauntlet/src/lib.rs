@@ -455,25 +455,34 @@ impl GauntletTemp {
         self.create_mnt_pt_dir(mount_point, &format!("{label}-{seq}"))
     }
 
-    /// Create a short-path temp directory (under `/tmp` when shorter than the
-    /// default temp dir) so `AF_UNIX` socket paths stay under `UNIX_PATH_MAX`.
-    /// Preserved on panic/`keep()` alongside the main `GauntletTemp` directory.
+    /// Create a short-path temp directory (under `/tmp`, or `/data/local/tmp` on
+    /// Android, when shorter than the default temp dir and writable) so `AF_UNIX`
+    /// socket paths stay under `UNIX_PATH_MAX`. Preserved on panic/`keep()`
+    /// alongside the main `GauntletTemp` directory.
     pub fn create_short_dir(&self) -> PathBuf {
         let env_tmp = env::temp_dir();
-        let sys_tmp = Path::new("/tmp");
-        let base = if sys_tmp.is_dir() && sys_tmp.as_os_str().len() <= env_tmp.as_os_str().len() {
-            sys_tmp
+        let sys_tmp = if cfg!(target_os = "android") {
+            Path::new("/data/local/tmp")
         } else {
-            env_tmp.as_path()
+            Path::new("/tmp")
         };
-        let dir = tempfile::Builder::new()
-            .prefix("m-")
-            .tempdir_in(base)
-            .with_context(|| format!("Failed to create short temp dir in '{}'", base.display()))
+        let dir = create_short_dir_in(sys_tmp, &env_tmp)
+            .with_context(|| {
+                format!(
+                    "Failed to create short temp dir in '{}' or '{}'",
+                    sys_tmp.display(),
+                    env_tmp.display()
+                )
+            })
             .unwrap();
         let path = dir.path().to_path_buf();
         self.inner.short_dirs.lock().unwrap().push(dir);
         path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dir(&self) -> &Path {
+        self.inner.tmp_dir.path()
     }
 
     /// Register a directory whose restrictive mode (e.g. `0o555`) must be
@@ -504,6 +513,17 @@ impl GauntletTemp {
             .join(self.inner.run_name_builder.lock().unwrap().next());
 
         self.inner.base_dir.relativize(path)
+    }
+}
+
+pub(crate) fn create_short_dir_in(sys_tmp: &Path, env_tmp: &Path) -> std::io::Result<TempDir> {
+    if sys_tmp.is_dir() && sys_tmp.as_os_str().len() <= env_tmp.as_os_str().len() {
+        tempfile::Builder::new()
+            .prefix("m-")
+            .tempdir_in(sys_tmp)
+            .or_else(|_| tempfile::Builder::new().prefix("m-").tempdir_in(env_tmp))
+    } else {
+        tempfile::Builder::new().prefix("m-").tempdir_in(env_tmp)
     }
 }
 
