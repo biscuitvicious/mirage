@@ -545,6 +545,7 @@ impl RootfsTar {
 
         let res = (|| -> Result<()> {
             TarArchive::new(&archive_path).extract(&staging)?;
+            ensure_shadow_files_readable(&staging)?;
             fs::write(staging.join(".ready"), format!("{fingerprint}\n"))?;
             if target_dir.exists() {
                 fs::remove_dir_all(&target_dir)?;
@@ -559,6 +560,28 @@ impl RootfsTar {
         }
         Ok(target_dir)
     }
+}
+
+/// Ensures shadow database files extracted from upstream rootfs archives
+/// (e.g., Fedora ships `0o000` `etc/shadow` and `etc/gshadow`) are
+/// owner-readable so unprivileged test setup and virtual-root `login` can read
+/// them without host `CAP_DAC_OVERRIDE`.
+fn ensure_shadow_files_readable(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for rel in ["etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-"] {
+        let path = root.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            let mode = meta.permissions().mode();
+            if mode & 0o400 == 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o400))
+                    .with_context(|| format!("failed to make {} owner-readable", path.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -703,5 +726,79 @@ ubuntu;noble;arm64;default;20261222_07:42;/images/ubuntu/noble/arm64/default/202
             "version-two"
         );
         assert!(!out2.join("extra").exists());
+    }
+
+    #[test]
+    fn test_ensure_extracted_makes_unreadable_shadow_files_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let src_dir = tmp.path().join("src");
+        let etc_dir = src_dir.join("etc");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&etc_dir).unwrap();
+
+        let shadow = etc_dir.join("shadow");
+        let gshadow = etc_dir.join("gshadow");
+        let hosts = etc_dir.join("hosts");
+        fs::write(&shadow, b"root:*:20000:0:99999:7:::\n").unwrap();
+        fs::write(&gshadow, b"root:*::\n").unwrap();
+        fs::write(&hosts, b"127.0.0.1 localhost\n").unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Build archive via python3 tarfile so 0o000 members are stored cleanly
+        // even when running unprivileged (GNU tar cannot open 0o000 source files).
+        let archive = cache_dir.join("shadow-x86_64.tar.gz");
+        let status = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import io, sys, tarfile
+dst = sys.argv[1]
+with tarfile.open(dst, "w:gz") as tf:
+    for name, mode, data in [
+        ("etc/shadow", 0o000, b"root:*:20000:0:99999:7:::\n"),
+        ("etc/gshadow", 0o000, b"root:*::\n"),
+        ("etc/hosts", 0o644, b"127.0.0.1 localhost\n"),
+    ]:
+        info = tarfile.TarInfo(name=name)
+        info.mode = mode
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+"#,
+            ])
+            .arg(&archive)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let spec = RootfsSpec {
+            name: "shadow".to_string(),
+            arch: "x86_64".to_string(),
+            extension: "tar.gz",
+            source: RootfsSource::LocalOnly,
+        };
+        let tar = RootfsTar::for_spec(spec, &cache_dir);
+        let out = tar.ensure_extracted().unwrap();
+
+        for rel in ["etc/shadow", "etc/gshadow"] {
+            let path = out.join(rel);
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_ne!(
+                mode & 0o400,
+                0,
+                "expected {rel} to be owner-readable, got mode {mode:#o}"
+            );
+            assert!(fs::read_to_string(&path).unwrap().starts_with("root:*:"));
+        }
+        assert_eq!(
+            fs::metadata(out.join("etc/hosts"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }

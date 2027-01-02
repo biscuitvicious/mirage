@@ -214,6 +214,7 @@ sync_if_newer() {
 # Repacks a Linux rootfs .tar.xz into an Android toybox-safe .tar.gz:
 #   - materializes hardlinks as regular file copies (SELinux denies link(2) in /data/local/tmp)
 #   - ensures directories have owner rwx (0o700) so toybox tar can extract into 0o555 roots (Fedora/Arch)
+#   - ensures regular files have owner read (0o400) so 0o000 files like Fedora's etc/shadow are readable under unprivileged Android shell
 #   - drops device nodes/FIFOs (unprivileged shell cannot mknod them; Mirage seeds /dev)
 #   - strips extra PAX headers (atime/ctime/xattrs) to avoid toybox `bad header` errors
 repack_tar_xz_for_android() {
@@ -266,6 +267,7 @@ with tempfile.TemporaryDirectory(prefix="mirage-repack-") as spill:
                 seen_files[norm_name(member.name)] = (t_path, t_size, t_mode)
             elif member.isreg():
                 out.type = tarfile.REGTYPE
+                out.mode = member.mode | 0o400
                 out.size = member.size
                 fobj = src.extractfile(member)
                 if fobj is None:
@@ -275,7 +277,7 @@ with tempfile.TemporaryDirectory(prefix="mirage-repack-") as spill:
                     shutil.copyfileobj(fobj, sp)
                 with open(spill_path, "rb") as sp:
                     dst.addfile(out, sp)
-                seen_files[norm_name(member.name)] = (spill_path, member.size, member.mode)
+                seen_files[norm_name(member.name)] = (spill_path, member.size, out.mode)
 PY
 }
 
@@ -292,7 +294,7 @@ sync_cached_asset() {
     local local_sha cache_key upload_path tmp_gz=""
     local_sha=$(sha256sum "$local_path" | awk '{print $1}')
     if [ "$convert_xz_to_gz" = "1" ]; then
-        cache_key="android-v1:$local_sha"
+        cache_key="android-v2:$local_sha"
     else
         cache_key="$local_sha"
     fi
