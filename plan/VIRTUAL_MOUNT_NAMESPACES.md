@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Experiment)** — [Empirical `container=mirage` Boot Probe (with `lxc` Generator Masked)](#step-1-experiment--empirical-containermirage-boot-probe-with-lxc-generator-masked)
+- [x] **Step 1 (Experiment)** — [Empirical `container=mirage` Boot Probe (with `lxc` Generator Masked)](#step-1-experiment--empirical-containermirage-boot-probe-with-lxc-generator-masked) *(promoted → Steps 2–3)*
 - [ ] **Step 2 (Action)** — [Virtual `CLONE_NEWNS` & `CLONE_NEWUTS` Namespaces (`unshare`, `clone`/`clone3`, `MountNamespace`, `/proc/<pid>/ns/{mnt,uts}`)](#step-2-action--virtual-clone_newns--clone_newuts-namespaces-unshare-cloneclone3-mountnamespace-procpidnsmntuts)
 - [ ] **Step 3 (Action)** — [Systemd `CREDENTIALS` (`EBUSY`) & Mount-Namespace Sandboxing Primitives](#step-3-action--systemd-credentials-ebusy--mount-namespace-sandboxing-primitives)
 - [ ] **Step 4 (Action)** — [Switch `--boot` Default to `container=mirage` & Multi-Distro Verification](#step-4-action--switch---boot-default-to-containermirage--multi-distro-verification)
@@ -66,7 +66,22 @@ This plan makes **`container=mirage` work natively** across both stock Incus ima
   1. **Stock `container=mirage`:** Incus image with `lxc` generator present (exits early on `container=mirage`).
   2. **Masked `lxc` generator + `container=mirage`:** Same images with `etc/systemd/system-generators/lxc:absent` layered over `:lo,:scratch` to simulate raw `debootstrap` / `pacstrap` / `dnf --installroot` / OCI rootfs images.
 - **Probe:** Run both variants under `mirage --rootfs ... --console -e container=mirage -- /sbin/init --log-target=console` with debug syscall logging on `unshare`/`clone`/`clone3`/`mount`/`umount2` failures; record every distinct failing syscall, errno, and systemd unit name for each distro.
-- **Result:** *(Pending — populate after probe with verdict `Promote → Step 2/3 (Action)` or `Pivot`, exact failing units/syscalls/errnos, and whether `CLONE_NEWCGROUP` is needed.)*
+- **Result:** **`Promote → Steps 2–3 (Action)`** — Empirical probes ran across 5 cases (`ubuntu-stock`, `ubuntu-masked`, `fedora-masked`, `arch-masked`, and `fedora-masked-noseccomp`) using `MIRAGE_LOG_FILE` debug logs:
+
+  | Case | `login:` | `[FAILED]` | `step CREDENTIALS` | `unshare` Flags | `chroot`/`pivot_root`/`setns` |
+  |------|----------|------------|--------------------|-----------------|-------------------------------|
+  | `ubuntu-stock` (systemd 255) | No | 10 | `EBUSY` (`console-getty`, `tmpfiles*`, `resolved`) | `CLONE_NEWNS` (`0x20000`) | None |
+  | `ubuntu-masked` (systemd 255) | No | 10 | `EBUSY` (same) | `CLONE_NEWNS` (3×) | None |
+  | `fedora-masked` (systemd 258) | No | 18 | `EBUSY` (8 units incl. `journald`, `agetty`) | `CLONE_NEWNS` (7×) | None |
+  | `arch-masked` (systemd 263) | No | 22 | `ENOSYS` (10 units incl. `journald`, `agetty`) | `CLONE_NEWNS` (8×) | None |
+  | `fedora-masked-noseccomp` | No | 18 | `EBUSY` (8 units) | `CLONE_NEWNS` (7×) | None |
+
+  **Key invariants & surprises discovered:**
+  1. **Zero non-mount namespace calls:** Only `CLONE_NEWNS` (`0x20000`) was ever called across all distros — zero `CLONE_NEWUTS`, `CLONE_NEWCGROUP`, `CLONE_NEWNET`, `CLONE_NEWUSER`, `CLONE_NEWIPC`, or `CLONE_NEWPID` calls, and zero `chroot`/`pivot_root`/`setns` calls (even under `--no-seccomp`). **`CLONE_NEWCGROUP` is not needed.**
+  2. **Exact `step CREDENTIALS` `EBUSY` root cause (Ubuntu 255 & Fedora 258):** Not `mount`/`umount2` at all — systemd mounts `ramfs` on `/run/systemd/temporary-credentials/<unit>`, opens the mount root FD, and calls `fsetxattr(fd, ...)`. **`crates/mirage/src/tracer/handle/fd.rs:414` blankets all FD-based mutating syscalls on directory mount points (including `fsetxattr`) with `EBUSY`** (100% of `fd.rs:414` hits: `13/13` Ubuntu, `26/26` Fedora). That causes systemd to abort and call `rmdir` (also `EBUSY` while still mounted). On Linux, metadata updates (`fsetxattr`/`fchmod`/`fchown`/`futimens`) on a writable mount root succeed — only unlink/rmdir on a mount point is `EBUSY`.
+  3. **Exact `step CREDENTIALS` `ENOSYS` root cause (Arch Linux, systemd 263):** `seccomp.rs` returns `ENOSYS` for the modern Linux fd-mount API (`fsopen`/`fsconfig`/`fsmount`/`move_mount`/`open_tree`/`mount_setattr`). Fedora (systemd 258) hit `fsopen` `ENOSYS` 27× and `mount_setattr` `ENOSYS` 24× before falling back to legacy `mount(2)`; Arch (systemd 263) requires the modern API (or at least `fsopen`/`mount_setattr` fallback) during credential setup without legacy `mount(2)` fallback.
+  4. **`umount2` `EINVAL` in `--init` mode:** Observed 13× (Ubuntu) and 26× (Fedora) on `/run/credentials/<unit>` (`handle/mount.rs:871`: `Rejecting non-virtual umount2 in --init mode with EINVAL`) during failed credential teardown because the unit never finished mounting there.
+  5. **`ubuntu-stock` == `ubuntu-masked`:** Because the `lxc` generator exits immediately on `container=mirage`, masking it produced identical behavior on Ubuntu Noble.
 
 ---
 
@@ -92,13 +107,14 @@ Implement the virtual namespace abstractions in Mirage's tracer:
 
 ---
 
-## Step 3 (Action) — Systemd `CREDENTIALS` (`EBUSY`) & Mount-Namespace Sandboxing Primitives
+## Step 3 (Action) — Systemd `CREDENTIALS` (`EBUSY` & `ENOSYS`) & Mount-Namespace Sandboxing Primitives
 
-*(Scope finalized from Step 1's empirical findings.)*
+*(Finalized from Step 1's empirical findings — `CLONE_NEWCGROUP` dropped as unused.)*
 
-- Fix `step CREDENTIALS` `EBUSY` on `/run/credentials/...` (inspect exact `mount`/`umount2` sequence and resolve any false-positive busy check or overlay/bind sub-mount interaction in `crates/mirage/src/tracer/handle/mount.rs`).
-- Address any remaining concrete blockers surfaced in Step 1 (e.g. `CLONE_NEWCGROUP` if a core unit requires it, `MS_BIND | MS_REMOUNT | MS_RDONLY` for `BindReadOnlyPaths=`, `mount(tmpfs)` options for `PrivateTmp=`/`PrivateDevices=`, or `ProcSubset=`/`ProtectProc=`).
-- Verify each fix with targeted reproducing E2E tests in `crates/mirage/tests/e2e/mount.rs` / `pid_namespace.rs`.
+- **Fix `handle/fd.rs:414` false-positive `EBUSY` on writable directory mount points (Ubuntu 255 & Fedora 258):** Allow non-structural metadata operations (`fsetxattr`, `fremovexattr`, `fchmod`, `fchown`, `futimens`) on real FDs referencing a writable directory mount root instead of blanket-suppressing all mutating FD syscalls with `EBUSY`. Keep `EBUSY` for synthetic FDs and structural ops (`rmdir`, `rename`).
+- **Support minimal fd-mount API or confirm `systemd 263` fallback requirement (Arch Linux):** Investigate which exact fd-mount calls (`fsopen`/`fsconfig`/`fsmount`/`move_mount`/`open_tree`/`mount_setattr`) Arch's `systemd 263` requires during `step CREDENTIALS` (it returned `ENOSYS` without falling back to `mount(2)`). Implement the minimal virtualized subset in `handle/mount.rs` (backing onto the same virtual `MountStack` ops as `mount(2)`) — starting with `tmpfs`/`ramfs` via `fsopen`/`fsconfig`/`fsmount`/`move_mount` and `mount_setattr` (`AT_RECURSIVE` / `MOUNT_ATTR_RDONLY` / `MOUNT_ATTR_NOSUID` / `MOUNT_ATTR_NODEV` / `MOUNT_ATTR_NOEXEC`) if required.
+- **Re-probe `container=mirage` after Steps 2–3:** Verify whether any remaining sandboxing options (`BindReadOnlyPaths=`, `ProtectSystem=`, `PrivateTmp=`, `PrivateDevices=`, `umount2` cleanup on `/run/credentials/<unit>`) trigger follow-on failures once `CLONE_NEWNS` and `CREDENTIALS` succeed.
+- Verify each fix with targeted reproducing E2E tests in `crates/mirage/tests/e2e/mount.rs` / `fs_metadata.rs`.
 
 ---
 
