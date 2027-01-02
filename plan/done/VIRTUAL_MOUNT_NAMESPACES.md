@@ -6,7 +6,7 @@
 - [x] **Step 2 (Action)** — [Virtual `CLONE_NEWNS` & `CLONE_NEWUTS` Namespaces (`unshare`, `clone`/`clone3`, `MountNamespace`, `/proc/<pid>/ns/{mnt,uts}`)](#step-2-action--virtual-clone_newns--clone_newuts-namespaces-unshare-cloneclone3-mountnamespace-procpidnsmntuts)
 - [x] **Step 3 (Action)** — [Systemd `CREDENTIALS` (`EBUSY`) & Mount-Namespace Sandboxing Primitives](#step-3-action--systemd-credentials-ebusy--mount-namespace-sandboxing-primitives)
 - [x] **Step 4 (Action)** — [Switch `--boot` Default to `container=mirage` & Multi-Distro Verification](#step-4-action--switch---boot-default-to-containermirage--multi-distro-verification)
-- [ ] **Step 5 (Action)** — [Docs Sync & Plan Archive](#step-5-action--docs-sync--plan-archive)
+- [x] **Step 5 (Action)** — [Docs Sync & Plan Archive](#step-5-action--docs-sync--plan-archive)
 
 ---
 

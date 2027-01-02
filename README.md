@@ -109,7 +109,7 @@ Process creation uses `posix_spawn` and an ELF `.init_array` trampoline (`__mira
 Mirage uses `ptrace` in **SEIZE mode** with `TRACESYSGOOD` and `TRACESECCOMP`. The BPF filter (generated in `crates/mirage/src/tracer/seccomp.rs`) optimizes which syscalls cause stops:
 
 - **Allowed syscalls** pass through with zero overhead
-- **Trace syscalls** trigger a seccomp stop; Mirage inspects arguments and handles virtual paths, identity/capabilities, `--init` PID/signal/wait/`cgroup2`/`SCM_CREDENTIALS` virtualization, and guest `mount(2)`/`umount2(2)`
+- **Trace syscalls** trigger a seccomp stop; Mirage inspects arguments and handles virtual paths, identity/capabilities, `--init` PID/signal/wait/`cgroup2`/`SCM_CREDENTIALS` virtualization, virtual `CLONE_NEWNS`/`CLONE_NEWUTS` namespaces, and guest `mount(2)`/`umount2(2)` plus the fd-mount API (`fsopen`/`fsconfig`/`fsmount`/`move_mount`/`mount_setattr`)
 - **Mode-aware filtering** keeps `--init` PID/signal/mount/cgroup syscalls out of the stop path when not needed in non-`--init` mode
 
 The key insight: **the BPF filter is purely an optimization**. If you remove it (or pass `--no-seccomp`), every syscall triggers a ptrace stop and the handlers process them the same way. Handlers never rely on filtering for correctness.
@@ -175,7 +175,7 @@ crates/mirage/
       fs_metadata.rs   stat/statx/statfs, xattr, chmod/chown/utimens/truncate/link/mknod/fallocate
       fs_paths.rs      open/openat2/O_TMPFILE, readdir/lseek/getdents, symlinks, chdir/getcwd
       identity.rs      UID/GID, capabilities/prctl, UTS/hostname, /proc/sys/kernel/*, rlimits
-      mount.rs         Dynamic guest mount(2)/umount2(2) and cgroup2 virtualization
+      mount.rs         Dynamic guest mount(2)/umount2(2), fd-mount API, CLONE_NEWNS/CLONE_NEWUTS, and cgroup2 virtualization
       mounts.rs        Identity, bind, file bind, empty/absent/shadow/scratch/proc, rootfs
       overlay.rs       CoW, whiteout, opaque dirs, snapshots, NAME_MAX, rename, :absent layers
       pid_namespace.rs --init PID/signal/wait/PGID/SID/pidfd/SO_PEERCRED/SCM_CREDENTIALS/loginuid
@@ -238,7 +238,7 @@ Options:
       --boot                Boot the root filesystem as PID 1: implies
                             `--console`, `--init` (unless `--no-init`), and
                             `--root` (unless `--no-root`), seeds
-                            `container=lxc` (unless overridden), and launches
+                            `container=mirage` (unless overridden), and launches
                             `/sbin/init` (or systemd fallback) when
                             `<CMD_AND_ARGS>` is omitted
       --no-seccomp          Disable seccomp-bpf syscall filtering (intercept all
