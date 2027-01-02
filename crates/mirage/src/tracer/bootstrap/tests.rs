@@ -1561,12 +1561,15 @@ fn test_boot_init_resolution_and_container_env_seeding() {
     seed_boot_container_env(&mut env);
     assert_eq!(
         env,
-        vec![OsString::from("FOO=bar"), OsString::from("container=lxc")]
+        vec![
+            OsString::from("FOO=bar"),
+            OsString::from("container=mirage")
+        ]
     );
 
-    let mut explicit = vec![OsString::from("container=mirage")];
+    let mut explicit = vec![OsString::from("container=lxc")];
     seed_boot_container_env(&mut explicit);
-    assert_eq!(explicit, vec![OsString::from("container=mirage")]);
+    assert_eq!(explicit, vec![OsString::from("container=lxc")]);
 
     let mut inherited = vec![OsString::from("container")];
     seed_boot_container_env(&mut inherited);

@@ -146,7 +146,7 @@ pub struct Args {
 
     /// Boot the root filesystem as PID 1: implies `--console`, `--init`
     /// (unless `--no-init`), and `--root` (unless `--no-root`), seeds
-    /// `container=lxc` (unless overridden via `-e container=...`), and
+    /// `container=mirage` (unless overridden via `-e container=...`), and
     /// launches the first init binary found in the VFS (`/sbin/init`,
     /// `/usr/sbin/init`, `/lib/systemd/systemd`, `/usr/lib/systemd/systemd`)
     /// when `<CMD_AND_ARGS>` is omitted.

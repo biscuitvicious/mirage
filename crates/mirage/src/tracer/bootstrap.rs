@@ -282,8 +282,8 @@ pub struct BootstrapOptions {
     pub stderr: Stdio,
     pub seccomp: bool,
     pub init_mode: bool,
-    /// When `true`, seeds `container=lxc` (unless the caller already passed a
-    /// `container` entry) and auto-selects `/sbin/init` (or systemd fallback)
+    /// When `true`, seeds `container=mirage` (unless the caller already passed
+    /// a `container` entry) and auto-selects `/sbin/init` (or systemd fallback)
     /// when `cmd` is empty.
     pub boot: bool,
     /// When `true`, the trampoline detaches from any host controlling terminal
@@ -661,7 +661,7 @@ impl Mirage {
     }
 
     /// Boot the guest as PID 1 (mirroring CLI `--boot`): defaults `init` and
-    /// `root` to `true` (if unset), seeds `container=lxc` (unless overridden
+    /// `root` to `true` (if unset), seeds `container=mirage` (unless overridden
     /// via [`Self::env`]), and launches the first init candidate found in the
     /// VFS (`/sbin/init`, `/usr/sbin/init`, `/lib/systemd/systemd`,
     /// `/usr/lib/systemd/systemd`).
@@ -1191,20 +1191,22 @@ pub(super) fn expand_rootfs_mounts(
     Ok(mounts)
 }
 
-/// Seeds `container=lxc` in PID 1's environment during `--boot` unless the
+/// Seeds `container=mirage` in PID 1's environment during `--boot` unless the
 /// caller already passed `container` or `container=...`.
 ///
-/// `container=lxc` is recognized natively by systemd (`VIRTUALIZATION_LXC`),
-/// OpenRC (`RC_SYS=lxc`), and LinuxContainers.org/Incus systemd generators
-/// (which grep `/proc/1/environ` for `container=lxc`), and ignored harmlessly
-/// by BusyBox `init`, `runit`, and SysVinit.
+/// `container=mirage` is recognized by systemd as
+/// `VIRTUALIZATION_CONTAINER_OTHER` without triggering Incus/LinuxContainers.org
+/// `lxc` generator workarounds (allowing systemd's native mount-namespace
+/// sandboxing to run on Mirage's virtual `CLONE_NEWNS`/`CLONE_NEWUTS`), and is
+/// ignored harmlessly by BusyBox `init`, `runit`, and SysVinit. Callers can
+/// still override it via `-e container=...` / [`Mirage::env`].
 fn seed_boot_container_env(env_vars: &mut Vec<OsString>) {
     let already_set = env_vars.iter().any(|entry| {
         let bytes = entry.as_bytes();
         bytes == b"container" || bytes.starts_with(b"container=")
     });
     if !already_set {
-        env_vars.push(OsString::from("container=lxc"));
+        env_vars.push(OsString::from("container=mirage"));
     }
 }
 

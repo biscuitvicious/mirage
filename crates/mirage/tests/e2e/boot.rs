@@ -30,6 +30,31 @@ fn read_pty_until(pty: &ConsolePty, acc: &mut String, needle: &str, timeout: Dur
     acc.contains(needle)
 }
 
+fn read_pty_until_login(pty: &ConsolePty, acc: &mut String, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    let mut firstboot_cursor = 0usize;
+    let prompt_marker = "empty to skip):";
+
+    while Instant::now() < deadline {
+        if acc.contains("login:") {
+            return Ok(true);
+        }
+        while let Some(rel) = acc[firstboot_cursor..].find(prompt_marker) {
+            firstboot_cursor += rel + prompt_marker.len();
+            // Answer each interactive systemd-firstboot prompt once with an empty line.
+            pty.write_all_input(b"\n")?;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match pty.read_timeout(&mut buf, rem.min(Duration::from_millis(50))) {
+            Ok(0) => continue,
+            Ok(n) => acc.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    Ok(acc.contains("login:"))
+}
+
 /// Boots Alpine minirootfs as PID 1 (`/sbin/init` → `syslogd` + `getty 38400
 /// tty1` → `login`), logs in as `root`, verifies `/dev/tty` job control,
 /// daemons, `stat -f` magics, `Ctrl+C` targeting only foreground `sleep 30`
@@ -91,7 +116,7 @@ tty1::respawn:/sbin/getty 38400 tty1
     );
 
     pty.write_all_input(
-        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=lxc' && echo id_\"\"ok\n",
+        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo id_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "id_ok", Duration::from_secs(5)),
@@ -155,7 +180,7 @@ tty1::respawn:/sbin/getty 38400 tty1
 
 /// Verifies the zero-boilerplate CLI `--boot` invocation with an ephemeral
 /// `:scratch` overlay upper layer (no `-- /sbin/init`, `--console`, `--root`,
-/// or `-e container=lxc` needed) over a PTY.
+/// or `-e container=mirage` needed) over a PTY.
 #[test]
 fn test_alpine_cli_boot_with_scratch_overlay() -> Result<()> {
     use std::os::fd::AsRawFd;
@@ -209,7 +234,7 @@ tty1::respawn:/sbin/getty 38400 tty1
         "expected root prompt from CLI --boot, got:\n{out}"
     );
     pty.write_all_input(
-        b"test \"$(id -u):$(id -g)\" = 0:0 && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=lxc' && echo cli_boot_\"\"ok\n",
+        b"test \"$(id -u):$(id -g)\" = 0:0 && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo cli_boot_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "cli_boot_ok", Duration::from_secs(5)),
@@ -231,15 +256,21 @@ tty1::respawn:/sbin/getty 38400 tty1
 /// Void Linux) as PID 1 via `Mirage::boot()` and an ephemeral `:scratch` overlay
 /// upper layer (zero extra systemd flags or explicit `container=` env) so the
 /// pre-extracted base images under `$MIRAGE_ROOTFS_DIR` are never mutated.
+/// Systemd distros are tested both stock and with `/etc/systemd/system-generators/lxc`
+/// masked via `Mount::Absent` to simulate raw non-Incus rootfs images.
 #[rstest]
-#[case::ubuntu_noble("ubuntu-noble", "systemd")]
-#[case::fedora_43("fedora-43", "systemd")]
-#[case::archlinux("archlinux", "systemd")]
-#[case::voidlinux("voidlinux", "runit")]
+#[case::ubuntu_noble("ubuntu-noble", "systemd", false)]
+#[case::ubuntu_noble_masked_lxc("ubuntu-noble", "systemd", true)]
+#[case::fedora_43("fedora-43", "systemd", false)]
+#[case::fedora_43_masked_lxc("fedora-43", "systemd", true)]
+#[case::archlinux("archlinux", "systemd", false)]
+#[case::archlinux_masked_lxc("archlinux", "systemd", true)]
+#[case::voidlinux("voidlinux", "runit", false)]
 #[ignore = "requires MIRAGE_ROOTFS_DIR pointing to pre-extracted distro rootfs images (run with --ignored)"]
 fn test_external_distro_rootfs_boot_login_and_poweroff(
     #[case] distro: &str,
     #[case] expected_pid1_substr: &str,
+    #[case] mask_lxc_generator: bool,
 ) -> Result<()> {
     let rootfs_root = PathBuf::from(std::env::var_os("MIRAGE_ROOTFS_DIR").expect(
         "set MIRAGE_ROOTFS_DIR to a directory containing pre-extracted distro rootfs images",
@@ -263,34 +294,52 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
     let pty = ConsolePty::open()?;
     pty.set_winsize(30, 100)?;
 
-    let child = Mirage::new()
+    let mut builder = Mirage::new()
         .rootfs_mount(root_overlay)
         .hostname(&hostname)
         .seccomp(true)
-        .console_pty(&pty)?
-        .boot()?;
+        .console_pty(&pty)?;
+    if mask_lxc_generator {
+        builder = builder.mount(Mount::Absent {
+            mount_point: PathBuf::from("/etc/systemd/system-generators/lxc"),
+        });
+    }
+    let child = builder.boot()?;
 
     let mut out = String::new();
     assert!(
-        read_pty_until(&pty, &mut out, "login:", Duration::from_secs(90)),
-        "expected login: prompt for {distro}, got:\n{out}"
+        read_pty_until_login(&pty, &mut out, Duration::from_secs(90))?,
+        "expected login: prompt for {distro} (mask_lxc_generator={mask_lxc_generator}), got:\n{out}"
     );
 
     pty.write_all_input(b"root\n")?;
+    // Allow >25s for pam_systemd.so's D-Bus activation timeout on systems
+    // where dbus.service is active while systemd-logind fails (e.g. Ubuntu Noble).
     assert!(
-        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(15)),
-        "expected root shell prompt for {distro}, got:\n{out}"
+        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(45)),
+        "expected root shell prompt for {distro} (mask_lxc_generator={mask_lxc_generator}), got:\n{out}"
     );
 
     // Stock Incus/LXC images call sethostname(2) from /etc/hostname during boot
-    // (e.g. LXCNAME/LXC_NAME), so verify uid 0 and a non-empty virtual hostname.
+    // (e.g. LXCNAME/LXC_NAME), so verify uid 0, a non-empty virtual hostname,
+    // and container=mirage in PID 1's environment.
     pty.write_all_input(
-        b"test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test -n \"$(uname -n)\" && echo boot_id_\"\"ok\n",
+        b"test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test -n \"$(uname -n)\" && tr '\\0' '\\n' < /proc/1/environ | grep -qx 'container=mirage' && echo boot_id_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "boot_id_ok", Duration::from_secs(10)),
-        "expected boot_id_ok for {distro}, got:\n{out}"
+        "expected boot_id_ok for {distro} (mask_lxc_generator={mask_lxc_generator}), got:\n{out}"
     );
+
+    if mask_lxc_generator {
+        pty.write_all_input(
+            b"test ! -e /etc/systemd/system-generators/lxc && echo masked_lxc_\"\"ok\n",
+        )?;
+        assert!(
+            read_pty_until(&pty, &mut out, "masked_lxc_ok", Duration::from_secs(10)),
+            "expected masked_lxc_ok for {distro}, got:\n{out}"
+        );
+    }
 
     pty.write_all_input(b"cat /proc/1/comm && echo pid1_\"\"ok\n")?;
     assert!(

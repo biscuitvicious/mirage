@@ -5,7 +5,7 @@
 - [x] **Step 1 (Experiment)** — [Empirical `container=mirage` Boot Probe (with `lxc` Generator Masked)](#step-1-experiment--empirical-containermirage-boot-probe-with-lxc-generator-masked) *(promoted → Steps 2–3)*
 - [x] **Step 2 (Action)** — [Virtual `CLONE_NEWNS` & `CLONE_NEWUTS` Namespaces (`unshare`, `clone`/`clone3`, `MountNamespace`, `/proc/<pid>/ns/{mnt,uts}`)](#step-2-action--virtual-clone_newns--clone_newuts-namespaces-unshare-cloneclone3-mountnamespace-procpidnsmntuts)
 - [x] **Step 3 (Action)** — [Systemd `CREDENTIALS` (`EBUSY`) & Mount-Namespace Sandboxing Primitives](#step-3-action--systemd-credentials-ebusy--mount-namespace-sandboxing-primitives)
-- [ ] **Step 4 (Action)** — [Switch `--boot` Default to `container=mirage` & Multi-Distro Verification](#step-4-action--switch---boot-default-to-containermirage--multi-distro-verification)
+- [x] **Step 4 (Action)** — [Switch `--boot` Default to `container=mirage` & Multi-Distro Verification](#step-4-action--switch---boot-default-to-containermirage--multi-distro-verification)
 - [ ] **Step 5 (Action)** — [Docs Sync & Plan Archive](#step-5-action--docs-sync--plan-archive)
 
 ---
@@ -125,6 +125,11 @@ Implement the virtual namespace abstractions in Mirage's tracer:
   - Assert `container=mirage` in `/proc/1/environ` for Alpine (`seccomp_on` / `seccomp_off`), CLI `--boot`, and external distros (`ubuntu-noble`, `fedora-43`, `archlinux`, `voidlinux`).
   - Add masked-`lxc`-generator coverage (layering `etc/systemd/system-generators/lxc:absent` over `:lo,:scratch`) for the systemd distros to confirm raw non-Incus rootfs compatibility under `container=mirage`.
 - Run full verification across host, cross-targets, and all 5 distros (including masked `lxc` generator). Also inspect whether `systemd-journald` and `dbus-broker` on Fedora 43 / Arch Linux now pass under virtual mount namespaces.
+- **Verification note:**
+  - All 5 distros (`alpine`, `ubuntu-noble`, `fedora-43`, `archlinux`, `voidlinux`, including `/etc/systemd/system-generators/lxc:absent` on all 3 systemd distros) booted to `login:`, verified `container=mirage` in `/proc/1/environ`, and completed `poweroff` (`rc=0`).
+  - `ubuntu-noble`: `systemd-journald.service` and `dbus.service` now run `active (running)`; `pam_systemd.so` waits 25s on `systemd-logind` D-Bus activation before yielding `# ` (test prompt timeout widened to 45s).
+  - `fedora-43` & `archlinux`: `systemd-journald` (`status=1/FAILURE`, `Operation not permitted`) and `dbus-broker` (`226/NAMESPACE` on Fedora, `127` on Arch) still fail; `systemd-logind` and other `226/NAMESPACE` units fail at `chroot(".")` (`EPERM` in `seccomp.rs`) immediately after `MS_MOVE`, deferred to a follow-up plan.
+  - `archlinux`: uninitialized rootfs legitimately runs `systemd-firstboot` on `/dev/console`, skipped cleanly by `read_pty_until_login` in `crates/mirage/tests/e2e/boot.rs`.
 
 ---
 
