@@ -1869,7 +1869,8 @@ fn test_root_flag_and_rootfs_root_default_with_no_root_override(
     // and supports --root with single-field --uid/--gid overrides.
     let plain_alpine = base
         .with_mount(MountSpec::bind("/").host(&alpine_path))
-        .with_workdir("/");
+        .with_workdir("/")
+        .with_env("PATH", "/usr/bin:/bin");
     plain_alpine
         .run_sh("printf '%s:%s' \"$(id -u)\" \"$(id -g)\"")
         .ok()
