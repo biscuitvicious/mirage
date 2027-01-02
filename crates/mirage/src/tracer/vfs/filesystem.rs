@@ -77,6 +77,7 @@ pub fn fstype_magic(fstype: &str) -> Option<i64> {
 pub struct VirtualOpenContext {
     pub hostname: Option<OsString>,
     pub domainname: Option<OsString>,
+    pub rlimits: Option<crate::tracer::process_env::VirtualResourceLimits>,
 }
 
 /// A mountable filesystem backend in the VFS.

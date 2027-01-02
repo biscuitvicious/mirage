@@ -19,7 +19,8 @@ use std::{
 
 use nix::errno::Errno;
 
-use super::process_env::{PidCreds, VirtualIdentity};
+use super::process_env::{PidCreds, VirtualIdentity, VirtualResourceLimits};
+use super::shared::Shared;
 
 fn write_file_if_changed(path: &Path, content: &[u8]) {
     if fs::read(path).ok().as_deref() == Some(content) {
@@ -219,6 +220,9 @@ pub struct PidMap {
     cmdlines: HashMap<i32, Vec<u8>>,
     /// Virtual cgroup2 relative path (leading `/`, default `"/"`) keyed by `host_tgid`.
     cgroup_paths: HashMap<i32, PathBuf>,
+    /// Shared virtual resource limits per process keyed by `host_tgid` (used
+    /// to synthesize `/proc/<pid>/limits`).
+    rlimits: HashMap<i32, Shared<VirtualResourceLimits>>,
     /// Active writable `/proc/*/comm` backing files awaiting eager flush.
     pending_comm_writes: Vec<PendingCommWrite>,
     /// Active writable `/proc/*/loginuid` backing files awaiting eager flush.
@@ -274,6 +278,7 @@ impl PidMap {
             by_guest,
             cmdlines: HashMap::new(),
             cgroup_paths: HashMap::new(),
+            rlimits: HashMap::new(),
             pending_comm_writes: Vec::new(),
             pending_loginuid_writes: Vec::new(),
             pending_cgroup_writes: Vec::new(),
@@ -296,6 +301,25 @@ impl PidMap {
         if let Some(cl) = cmdline {
             self.cmdlines.insert(root_host_pid, cl);
         }
+    }
+
+    /// Associates a process's shared [`VirtualResourceLimits`] with `host_tgid`
+    /// so `/proc/<pid>/limits` reflects live virtual `setrlimit`/`prlimit64` calls.
+    pub fn set_rlimits(&mut self, host_tgid: i32, rlimits: Shared<VirtualResourceLimits>) {
+        self.rlimits.insert(host_tgid, rlimits);
+    }
+
+    /// Returns the shared [`VirtualResourceLimits`] associated with `host_tgid`, if any.
+    pub fn rlimits_of_host_tgid(&self, host_tgid: i32) -> Option<Shared<VirtualResourceLimits>> {
+        self.rlimits.get(&host_tgid).cloned()
+    }
+
+    /// Returns the number of tracked threads currently in [`ThreadState::Alive`].
+    pub fn alive_thread_count(&self) -> usize {
+        self.by_host
+            .values()
+            .filter(|e| e.state == ThreadState::Alive)
+            .count()
     }
 
     /// Returns the entry for a real `host_tid`, if tracked.

@@ -2605,3 +2605,272 @@ fn test_ro_mount_special_file_open_and_access(#[case] gauntlet: Gauntlet) -> Res
     })?;
     Ok(())
 }
+
+/// Verifies extended `ProcFilesystem` virtual files (`/proc/uptime`,
+/// `/proc/sys/kernel/random/boot_id`, `/proc/filesystems`, `/proc/stat`,
+/// `/proc/sys/fs/{nr_open,file-max}`, `/proc/kmsg`, `/proc/kallsyms`,
+/// `/proc/modules`, and `/proc/*/limits`), `MS_BIND` over `/proc/kmsg` and
+/// `/proc/kallsyms`, and read DAC enforcement (`0o400`) on `/proc/kmsg`.
+#[apply(gauntlet_lib_test)]
+fn test_procfs_extended_virtual_files_and_dac(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let bind_dir = gauntlet.tmp.create_dir("proc_bind_stubs");
+    let empty_stub = bind_dir.join("empty");
+    fs::write(&empty_stub, b"")?;
+
+    let gauntlet = gauntlet
+        .with_init(true)
+        .with_root(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/stubs").ro().host(&bind_dir));
+
+    gauntlet_probe!(&gauntlet, |p| {
+        use std::os::unix::fs::MetadataExt;
+
+        let expect_errno = |p: &mut Probe, label: &str, rc: i32, expected: i32| {
+            let err = p.last_errno();
+            if rc != -1 || err != expected {
+                p.fail(format!(
+                    "{label}: expected (-1, {expected}), got ({rc}, {err})"
+                ));
+            }
+        };
+        let is_uuid_v4 = |s: &str| -> bool {
+            let b = s.as_bytes();
+            b.len() == 36
+                && b[8] == b'-'
+                && b[13] == b'-'
+                && b[18] == b'-'
+                && b[23] == b'-'
+                && b[14] == b'4'
+                && matches!(b[19], b'8' | b'9' | b'a' | b'b')
+                && b.iter().enumerate().all(|(i, &c)| {
+                    matches!(i, 8 | 13 | 18 | 23)
+                        || c.is_ascii_hexdigit() && !c.is_ascii_uppercase()
+                })
+        };
+
+        // 1. /proc/uptime: two non-negative floats, monotonic.
+        let up1 = fs::read_to_string("/proc/uptime").map_err(|e| e.to_string())?;
+        let parts1: Vec<f64> = up1
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if parts1.len() != 2 || parts1[0] < 0.0 || parts1[1] < 0.0 {
+            p.fail(format!("invalid /proc/uptime: {up1:?}"));
+        } else {
+            let up2 = fs::read_to_string("/proc/uptime").map_err(|e| e.to_string())?;
+            let parts2: Vec<f64> = up2
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if parts2.len() != 2 || parts2[0] < parts1[0] {
+                p.fail(format!("non-monotonic /proc/uptime: {up1:?} -> {up2:?}"));
+            }
+        }
+
+        // 2. /proc/sys/kernel/random/boot_id: valid UUID v4, stable across reads & CLONE_NEWNS.
+        let boot_id_1 =
+            fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
+        let boot_id_trimmed = boot_id_1.trim_end_matches('\n');
+        if !boot_id_1.ends_with('\n') || !is_uuid_v4(boot_id_trimmed) {
+            p.fail(format!(
+                "invalid /proc/sys/kernel/random/boot_id: {boot_id_1:?}"
+            ));
+        }
+        let boot_id_2 =
+            fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
+        p.expect_eq("boot_id stable across reads", boot_id_2, boot_id_1.clone());
+
+        // 3. /proc/filesystems includes all virtualized fs types.
+        let filesystems = fs::read_to_string("/proc/filesystems").map_err(|e| e.to_string())?;
+        for fstype in [
+            "tmpfs", "ramfs", "proc", "cgroup2", "overlay", "devpts", "sysfs", "devtmpfs",
+        ] {
+            if !filesystems
+                .lines()
+                .any(|l| l.split_whitespace().last() == Some(fstype))
+            {
+                p.fail(format!(
+                    "/proc/filesystems missing {fstype}: {filesystems:?}"
+                ));
+            }
+        }
+
+        // 4. /proc/stat contains core counters.
+        let gstat = fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?;
+        for prefix in [
+            "cpu ",
+            "btime ",
+            "processes ",
+            "procs_running ",
+            "procs_blocked ",
+        ] {
+            if !gstat.lines().any(|l| l.starts_with(prefix)) {
+                p.fail(format!("/proc/stat missing line starting with {prefix:?}"));
+            }
+        }
+
+        // 5. /proc/sys/fs/{nr_open,file-max}: positive integers, read-only.
+        for sys_file in ["/proc/sys/fs/nr_open", "/proc/sys/fs/file-max"] {
+            let txt = fs::read_to_string(sys_file).map_err(|e| e.to_string())?;
+            if txt.trim().parse::<u64>().ok().is_none_or(|v| v == 0) {
+                p.fail(format!("invalid {sys_file}: {txt:?}"));
+            }
+            let cpath = std::ffi::CString::new(sys_file).unwrap();
+            expect_errno(
+                &mut p,
+                &format!("open({sys_file}, O_WRONLY) -> EROFS"),
+                unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY) },
+                libc::EROFS,
+            );
+        }
+
+        // 6. /proc/self/limits and /proc/1/limits reflect virtual setrlimit(RLIMIT_NOFILE).
+        let new_rl = libc::rlimit {
+            rlim_cur: 512,
+            rlim_max: 1024,
+        };
+        p.expect_eq(
+            "setrlimit(RLIMIT_NOFILE, 512/1024)",
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE as _, &new_rl) },
+            0,
+        );
+        for lp in ["/proc/self/limits", "/proc/1/limits"] {
+            let limits = fs::read_to_string(lp).map_err(|e| e.to_string())?;
+            if !limits.lines().next().is_some_and(|h| {
+                h.starts_with("Limit")
+                    && h.contains("Soft Limit")
+                    && h.contains("Hard Limit")
+                    && h.contains("Units")
+            }) {
+                p.fail(format!("{lp} missing header: {limits:?}"));
+            }
+            let nofile_line = limits
+                .lines()
+                .find(|l| l.starts_with("Max open files"))
+                .unwrap_or("");
+            let nums: Vec<&str> = nofile_line.split_whitespace().collect();
+            if !(nums.contains(&"512") && nums.contains(&"1024")) {
+                p.fail(format!(
+                    "{lp} did not reflect RLIMIT_NOFILE 512/1024: {nofile_line:?}"
+                ));
+            }
+        }
+
+        // 7. /proc readdir contains all new virtual entries.
+        let mut names = Vec::new();
+        for e in fs::read_dir("/proc").map_err(|e| e.to_string())?.flatten() {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        for required in [
+            "uptime",
+            "stat",
+            "filesystems",
+            "kmsg",
+            "kallsyms",
+            "modules",
+        ] {
+            if !names.iter().any(|n| n == required) {
+                p.fail(format!("/proc readdir missing {required:?}"));
+            }
+        }
+
+        // 8. /proc/kmsg (0o400 root:root) and /proc/{kallsyms,modules} (0o444 root:root).
+        let kmsg_meta = fs::symlink_metadata("/proc/kmsg").map_err(|e| e.to_string())?;
+        p.expect_eq(
+            "/proc/kmsg mode/uid/gid",
+            (
+                kmsg_meta.mode() & 0o177777,
+                kmsg_meta.uid(),
+                kmsg_meta.gid(),
+            ),
+            (0o100400, 0, 0),
+        );
+        p.expect_eq(
+            "root read /proc/kmsg empty",
+            fs::read("/proc/kmsg").map_err(|e| e.to_string())?,
+            Vec::<u8>::new(),
+        );
+        for ro_stub in ["/proc/kallsyms", "/proc/modules"] {
+            let meta = fs::symlink_metadata(ro_stub).map_err(|e| e.to_string())?;
+            p.expect_eq(
+                &format!("{ro_stub} mode/uid/gid"),
+                (meta.mode() & 0o177777, meta.uid(), meta.gid()),
+                (0o100444, 0, 0),
+            );
+            p.expect_eq(
+                &format!("root read {ro_stub} empty"),
+                fs::read(ro_stub).map_err(|e| e.to_string())?,
+                Vec::<u8>::new(),
+            );
+        }
+
+        // 9. Virtual CLONE_NEWNS preserves boot_id and allows MS_BIND over /proc/kmsg & /proc/kallsyms.
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            p.fail(format!("unshare(CLONE_NEWNS) failed: {}", p.last_errno()));
+        } else {
+            let boot_id_ns =
+                fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
+            p.expect_eq("boot_id stable across CLONE_NEWNS", boot_id_ns, boot_id_1);
+
+            for target in [c"/proc/kmsg", c"/proc/kallsyms"] {
+                let rc = unsafe {
+                    libc::mount(
+                        c"/stubs/empty".as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND as libc::c_ulong,
+                        std::ptr::null(),
+                    )
+                };
+                if rc != 0 {
+                    p.fail(format!(
+                        "MS_BIND over {:?} failed: {}",
+                        target,
+                        p.last_errno()
+                    ));
+                }
+            }
+            // Restore original view? Unmount both so step 10 tests the real virtual /proc/kmsg & /proc/kallsyms.
+            let _ = unsafe { libc::umount2(c"/proc/kmsg".as_ptr(), 0) };
+            let _ = unsafe { libc::umount2(c"/proc/kallsyms".as_ptr(), 0) };
+        }
+
+        // 10. Non-root DAC on /proc/kmsg (EACCES on read/open, O_PATH ok) vs /proc/{kallsyms,modules} (readable).
+        p.expect_eq(
+            "setreuid(1000, 1000)",
+            unsafe { libc::setreuid(1000, 1000) },
+            0,
+        );
+        expect_errno(
+            &mut p,
+            "non-root open(/proc/kmsg, O_RDONLY) -> EACCES",
+            unsafe { libc::open(c"/proc/kmsg".as_ptr(), libc::O_RDONLY) },
+            libc::EACCES,
+        );
+        expect_errno(
+            &mut p,
+            "non-root access(/proc/kmsg, R_OK) -> EACCES",
+            unsafe { libc::access(c"/proc/kmsg".as_ptr(), libc::R_OK) },
+            libc::EACCES,
+        );
+        let opath_fd =
+            unsafe { libc::open(c"/proc/kmsg".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if opath_fd < 0 {
+            p.fail(format!(
+                "non-root open(/proc/kmsg, O_PATH) failed: {}",
+                p.last_errno()
+            ));
+        } else {
+            unsafe { libc::close(opath_fd) };
+        }
+        for ro_stub in ["/proc/kallsyms", "/proc/modules"] {
+            p.expect_eq(
+                &format!("non-root read {ro_stub} empty"),
+                fs::read(ro_stub).map_err(|e| e.to_string())?,
+                Vec::<u8>::new(),
+            );
+        }
+    })?;
+    Ok(())
+}

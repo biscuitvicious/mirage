@@ -12,15 +12,18 @@
 //! permanently out of the seccomp BPF filter.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::tracer::{
     pid_map::{PidEntry, PidMap},
+    process_env::VirtualResourceLimits,
     shared::Shared,
 };
 
@@ -43,16 +46,28 @@ pub(in crate::tracer::vfs) struct ProcFilesystem {
     /// and synthesize guest-PID views. `None` keeps default host-transparent
     /// VFS mode behavior.
     pid_map: Option<Shared<PidMap>>,
+    /// Monotonic boot timestamp for `/proc/uptime`.
+    boot_instant: Instant,
+    /// Wall-clock boot epoch (seconds) for `/proc/stat`'s `btime` field.
+    boot_epoch_secs: u64,
+    /// Per-boot random RFC 4122 v4 UUID for `/proc/sys/kernel/random/boot_id`.
+    boot_id: String,
 }
 
 impl ProcFilesystem {
     pub(in crate::tracer::vfs) fn new(mount_point: impl Into<PathBuf>) -> Self {
+        let boot_epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         Self {
             origin: Mount::Proc {
                 mount_point: mount_point.into(),
             },
             host_proc: PathBuf::from("/proc"),
             pid_map: None,
+            boot_instant: Instant::now(),
+            boot_epoch_secs,
+            boot_id: generate_uuid_v4(),
         }
     }
 
@@ -60,6 +75,211 @@ impl ProcFilesystem {
     /// operates in `--init` mode.
     pub(in crate::tracer::vfs) fn set_pid_map(&mut self, pid_map: Shared<PidMap>) {
         self.pid_map = Some(pid_map);
+    }
+}
+
+static FALLBACK_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a lowercase RFC 4122 version 4 UUID string, reading entropy from
+/// `/dev/urandom` with a monotonic-time/PID fallback.
+fn generate_uuid_v4() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let got_urandom = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !got_urandom {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let seq = FALLBACK_UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let lo = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let hi = (pid << 32) ^ nanos.rotate_left(17) ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bytes[..8].copy_from_slice(&lo.to_ne_bytes());
+        bytes[8..].copy_from_slice(&hi.to_ne_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+fn format_proc_uptime(boot_instant: Instant) -> Vec<u8> {
+    let up = boot_instant.elapsed().as_secs_f64();
+    format!("{up:.2} {up:.2}\n").into_bytes()
+}
+
+fn format_proc_filesystems(host_raw: Option<&str>) -> Vec<u8> {
+    const VIRTUALIZED_FSTYPES: &[&str] = &[
+        "tmpfs", "ramfs", "proc", "cgroup2", "overlay", "devpts", "sysfs", "devtmpfs",
+    ];
+    let mut seen = HashSet::new();
+    let mut out = String::new();
+    if let Some(raw) = host_raw {
+        for line in raw.lines() {
+            if let Some(name) = line.split_whitespace().last() {
+                seen.insert(name.to_string());
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for &ft in VIRTUALIZED_FSTYPES {
+        if !seen.contains(ft) {
+            out.push_str("nodev\t");
+            out.push_str(ft);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+fn format_proc_global_stat(
+    host_raw: Option<&str>,
+    boot_epoch_secs: u64,
+    processes: u64,
+    procs_running: u64,
+) -> Vec<u8> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let (mut saw_btime, mut saw_procs, mut saw_running, mut saw_blocked) =
+        (false, false, false, false);
+    if let Some(raw) = host_raw {
+        for line in raw.lines() {
+            if line.starts_with("btime ") {
+                let _ = writeln!(out, "btime {boot_epoch_secs}");
+                saw_btime = true;
+            } else if line.starts_with("processes ") {
+                let _ = writeln!(out, "processes {processes}");
+                saw_procs = true;
+            } else if line.starts_with("procs_running ") {
+                let _ = writeln!(out, "procs_running {procs_running}");
+                saw_running = true;
+            } else if line.starts_with("procs_blocked ") {
+                let _ = writeln!(out, "procs_blocked 0");
+                saw_blocked = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    } else {
+        out.push_str("cpu  0 0 0 0 0 0 0 0 0 0\n");
+        out.push_str("cpu0 0 0 0 0 0 0 0 0 0 0\n");
+        out.push_str("intr 0\n");
+        out.push_str("ctxt 0\n");
+        out.push_str("softirq 0 0 0 0 0 0 0 0 0 0 0\n");
+    }
+    if !saw_btime {
+        let _ = writeln!(out, "btime {boot_epoch_secs}");
+    }
+    if !saw_procs {
+        let _ = writeln!(out, "processes {processes}");
+    }
+    if !saw_running {
+        let _ = writeln!(out, "procs_running {procs_running}");
+    }
+    if !saw_blocked {
+        let _ = writeln!(out, "procs_blocked 0");
+    }
+    out.into_bytes()
+}
+
+fn format_proc_limits(limits: &VirtualResourceLimits) -> Vec<u8> {
+    use std::fmt::Write;
+    // Android Bionic's `libc` omits `RLIMIT_RTTIME` (universal Linux UAPI = 15).
+    const LINUX_RLIMIT_RTTIME: i32 = 15;
+    #[allow(clippy::unnecessary_cast)]
+    const ROWS: &[(i32, &str, &str)] = &[
+        (libc::RLIMIT_CPU as i32, "Max cpu time", "seconds"),
+        (libc::RLIMIT_FSIZE as i32, "Max file size", "bytes"),
+        (libc::RLIMIT_DATA as i32, "Max data size", "bytes"),
+        (libc::RLIMIT_STACK as i32, "Max stack size", "bytes"),
+        (libc::RLIMIT_CORE as i32, "Max core file size", "bytes"),
+        (libc::RLIMIT_RSS as i32, "Max resident set", "bytes"),
+        (libc::RLIMIT_NPROC as i32, "Max processes", "processes"),
+        (libc::RLIMIT_NOFILE as i32, "Max open files", "files"),
+        (libc::RLIMIT_MEMLOCK as i32, "Max locked memory", "bytes"),
+        (libc::RLIMIT_AS as i32, "Max address space", "bytes"),
+        (libc::RLIMIT_LOCKS as i32, "Max file locks", "locks"),
+        (
+            libc::RLIMIT_SIGPENDING as i32,
+            "Max pending signals",
+            "signals",
+        ),
+        (libc::RLIMIT_MSGQUEUE as i32, "Max msgqueue size", "bytes"),
+        (libc::RLIMIT_NICE as i32, "Max nice priority", ""),
+        (libc::RLIMIT_RTPRIO as i32, "Max realtime priority", ""),
+        (LINUX_RLIMIT_RTTIME, "Max realtime timeout", "us"),
+    ];
+    let mut out = String::with_capacity(16 * 80);
+    let _ = writeln!(
+        out,
+        "{:<25} {:<20} {:<20} {:<10}",
+        "Limit", "Soft Limit", "Hard Limit", "Units"
+    );
+    let fmt_val = |v: u64| {
+        if v == libc::RLIM_INFINITY {
+            "unlimited".to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    for &(res, label, unit) in ROWS {
+        let lim = limits.get(res);
+        let soft = fmt_val(lim.cur);
+        let hard = fmt_val(lim.max);
+        let _ = writeln!(out, "{label:<25} {soft:<20} {hard:<20} {unit:<10}");
+    }
+    out.into_bytes()
+}
+
+/// Wraps `resolve_simple` for host `/proc` passthrough so SELinux `EACCES`
+/// denials on unreadable host entries surface as `ENOENT` (allowing systemd
+/// sandboxing to ignore them instead of failing with `226/NAMESPACE`).
+fn resolve_proc_passthrough(
+    vfs: &VFS,
+    host_root: &Path,
+    guest_root: &Path,
+    guest_path: &Path,
+    op: Intent,
+    writable: bool,
+    ctx: &mut ResolveContext,
+) -> io::Result<ResolutionResult> {
+    let res = resolve_simple(vfs, host_root, guest_root, guest_path, op, writable, ctx);
+    match res {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }
+        Ok(r) => {
+            if !writable
+                && let Some(hp) = r.host_path()
+                && let Err(e) = fs::symlink_metadata(hp)
+                && e.kind() == io::ErrorKind::PermissionDenied
+            {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            Ok(r)
+        }
+        other => other,
     }
 }
 
@@ -93,6 +313,19 @@ enum ProcNode<'a> {
     SelfLink,
     ThreadSelfLink,
     LoadAvg,
+    Uptime,
+    BootId,
+    Filesystems,
+    GlobalStat,
+    SysFsNrOpen,
+    SysFsFileMax,
+    Kmsg,
+    Kallsyms,
+    Modules,
+    LimitsFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
     MountsFile {
         pid: &'a [u8],
     },
@@ -180,8 +413,28 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
         [b"self"] => ProcNode::SelfLink,
         [b"thread-self"] => ProcNode::ThreadSelfLink,
         [b"loadavg"] => ProcNode::LoadAvg,
+        [b"uptime"] => ProcNode::Uptime,
+        [b"filesystems"] => ProcNode::Filesystems,
+        [b"stat"] => ProcNode::GlobalStat,
+        [b"kmsg"] => ProcNode::Kmsg,
+        [b"kallsyms"] => ProcNode::Kallsyms,
+        [b"modules"] => ProcNode::Modules,
         [b"sys", b"kernel", b"hostname"] => ProcNode::UtsHostname,
         [b"sys", b"kernel", b"domainname"] => ProcNode::UtsDomainname,
+        [b"sys", b"kernel", b"random", b"boot_id"] => ProcNode::BootId,
+        [b"sys", b"fs", b"nr_open"] => ProcNode::SysFsNrOpen,
+        [b"sys", b"fs", b"file-max"] => ProcNode::SysFsFileMax,
+        [b"self", b"limits"] | [b"thread-self", b"limits"] => ProcNode::LimitsFile {
+            pid: b"self",
+            tid: None,
+        },
+        [pid, b"limits"] if is_ascii_digits(pid) => ProcNode::LimitsFile { pid, tid: None },
+        [pid, b"task", tid, b"limits"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::LimitsFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
         [b"self", b"mounts"] | [b"thread-self", b"mounts"] => ProcNode::MountsFile { pid: b"self" },
         [b"self", b"mountinfo"] | [b"thread-self", b"mountinfo"] => {
             ProcNode::MountInfoFile { pid: b"self" }
@@ -334,7 +587,21 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
         }),
         ProcNode::MountsLink => Some(VirtualEntry::symlink("self/mounts")),
         ProcNode::SelfLink | ProcNode::ThreadSelfLink => Some(VirtualEntry::symlink("")),
+        ProcNode::Kmsg => Some(VirtualEntry {
+            kind: VirtualKind::File,
+            mode: 0o100400,
+            writable: false,
+            size: Some(0),
+            ino: None,
+        }),
         ProcNode::LoadAvg
+        | ProcNode::Uptime
+        | ProcNode::BootId
+        | ProcNode::Filesystems
+        | ProcNode::GlobalStat
+        | ProcNode::Kallsyms
+        | ProcNode::Modules
+        | ProcNode::LimitsFile { .. }
         | ProcNode::MountsFile { .. }
         | ProcNode::MountInfoFile { .. }
         | ProcNode::StatusFile { .. }
@@ -351,7 +618,9 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
         ProcNode::CommFile { .. }
         | ProcNode::LoginUidFile { .. }
         | ProcNode::UtsHostname
-        | ProcNode::UtsDomainname => Some(VirtualEntry {
+        | ProcNode::UtsDomainname
+        | ProcNode::SysFsNrOpen
+        | ProcNode::SysFsFileMax => Some(VirtualEntry {
             kind: VirtualKind::File,
             mode: 0o100644,
             writable: false,
@@ -570,18 +839,22 @@ fn resolve_init_numeric_proc(
     };
 
     match &parts[1..] {
-        [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] | [b"cmdline"] | [b"cgroup"] => {
-            read_only_file(
-                op,
-                VirtualEntry {
-                    kind: VirtualKind::File,
-                    mode: 0o100444,
-                    writable: false,
-                    size: Some(0),
-                    ino: None,
-                },
-            )
-        }
+        [b"mounts"]
+        | [b"mountinfo"]
+        | [b"status"]
+        | [b"stat"]
+        | [b"cmdline"]
+        | [b"cgroup"]
+        | [b"limits"] => read_only_file(
+            op,
+            VirtualEntry {
+                kind: VirtualKind::File,
+                mode: 0o100444,
+                writable: false,
+                size: Some(0),
+                ino: None,
+            },
+        ),
         [b"comm"] | [b"loginuid"] => read_only_file(
             op,
             VirtualEntry {
@@ -693,7 +966,8 @@ fn resolve_init_numeric_proc(
                 | [b"status"]
                 | [b"stat"]
                 | [b"cmdline"]
-                | [b"cgroup"] => read_only_file(
+                | [b"cgroup"]
+                | [b"limits"] => read_only_file(
                     op,
                     VirtualEntry {
                         kind: VirtualKind::File,
@@ -750,7 +1024,15 @@ fn resolve_init_numeric_proc(
                         .join(guest_pid.to_string())
                         .join("task")
                         .join(guest_tid.to_string());
-                    resolve_simple(vfs, &host_root, &guest_root, guest_path, op, writable, ctx)
+                    resolve_proc_passthrough(
+                        vfs,
+                        &host_root,
+                        &guest_root,
+                        guest_path,
+                        op,
+                        writable,
+                        ctx,
+                    )
                 }
             }
         }
@@ -781,7 +1063,7 @@ fn resolve_init_numeric_proc(
             ) || matches!(other, [b"oom_score_adj"]);
             let host_root = fs.host_proc.join(proc_entry.host_tid.to_string());
             let guest_root = fs.mount_point().join(guest_pid.to_string());
-            resolve_simple(vfs, &host_root, &guest_root, guest_path, op, writable, ctx)
+            resolve_proc_passthrough(vfs, &host_root, &guest_root, guest_path, op, writable, ctx)
         }
     }
 }
@@ -1074,6 +1356,9 @@ impl Filesystem for ProcFilesystem {
             },
             host_proc: self.host_proc.clone(),
             pid_map: self.pid_map.clone(),
+            boot_instant: self.boot_instant,
+            boot_epoch_secs: self.boot_epoch_secs,
+            boot_id: self.boot_id.clone(),
         })
     }
 
@@ -1163,6 +1448,33 @@ impl Filesystem for ProcFilesystem {
                 )),
                 _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
             },
+            ProcNode::Uptime
+            | ProcNode::BootId
+            | ProcNode::Filesystems
+            | ProcNode::GlobalStat
+            | ProcNode::SysFsNrOpen
+            | ProcNode::SysFsFileMax
+            | ProcNode::Kmsg
+            | ProcNode::Kallsyms
+            | ProcNode::Modules => match op {
+                Intent::Read => Ok(virtual_result(
+                    guest_path,
+                    virtual_entry_for_node(&node).unwrap(),
+                )),
+                _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+            },
+            ProcNode::LimitsFile { pid, .. } => {
+                if !pid_exists_in_host_proc(&self.host_proc, pid) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                match op {
+                    Intent::Read => Ok(virtual_result(
+                        guest_path,
+                        virtual_entry_for_node(&node).unwrap(),
+                    )),
+                    _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                }
+            }
             ProcNode::LoadAvg if self.pid_map.is_some() => match op {
                 Intent::Read => Ok(virtual_result(
                     guest_path,
@@ -1269,7 +1581,7 @@ impl Filesystem for ProcFilesystem {
             | ProcNode::CmdlineFile { .. }
             | ProcNode::FdInfoFile { .. }
             | ProcNode::TaskDir { .. }
-            | ProcNode::HostPassthrough => resolve_simple(
+            | ProcNode::HostPassthrough => resolve_proc_passthrough(
                 vfs,
                 &self.host_proc,
                 self.mount_point(),
@@ -1350,7 +1662,15 @@ impl Filesystem for ProcFilesystem {
             ProcNode::MountsLink => (0o120777, 1, "self/mounts".len() as u64),
             ProcNode::SelfLink | ProcNode::ThreadSelfLink => (0o120777, 1, 0),
             ProcNode::NsLink { .. } => (entry.mode, 1, 0),
+            ProcNode::Kmsg => (0o100400, 1, 0),
             ProcNode::LoadAvg
+            | ProcNode::Uptime
+            | ProcNode::BootId
+            | ProcNode::Filesystems
+            | ProcNode::GlobalStat
+            | ProcNode::Kallsyms
+            | ProcNode::Modules
+            | ProcNode::LimitsFile { .. }
             | ProcNode::MountsFile { .. }
             | ProcNode::MountInfoFile { .. }
             | ProcNode::StatusFile { .. }
@@ -1361,7 +1681,9 @@ impl Filesystem for ProcFilesystem {
             ProcNode::CommFile { .. }
             | ProcNode::LoginUidFile { .. }
             | ProcNode::UtsHostname
-            | ProcNode::UtsDomainname => (0o100644, 1, 0),
+            | ProcNode::UtsDomainname
+            | ProcNode::SysFsNrOpen
+            | ProcNode::SysFsFileMax => (0o100644, 1, 0),
             ProcNode::WritableHostPassthrough | ProcNode::HostPassthrough => {
                 return Some(VirtualStat {
                     ino,
@@ -1466,6 +1788,12 @@ impl Filesystem for ProcFilesystem {
             ("thread-self", libc::DT_LNK),
             ("sys", libc::DT_DIR),
             ("loadavg", libc::DT_REG),
+            ("uptime", libc::DT_REG),
+            ("stat", libc::DT_REG),
+            ("filesystems", libc::DT_REG),
+            ("kmsg", libc::DT_REG),
+            ("kallsyms", libc::DT_REG),
+            ("modules", libc::DT_REG),
         ] {
             let os_name = OsString::from(name);
             by_name.entry(os_name.clone()).or_insert_with(|| {
@@ -1698,6 +2026,55 @@ impl Filesystem for ProcFilesystem {
                 };
                 cmdline.or_else(|| fs::read(host_file).ok())
             }
+            ProcNode::Uptime => Some(format_proc_uptime(self.boot_instant)),
+            ProcNode::BootId => Some(format!("{}\n", self.boot_id).into_bytes()),
+            ProcNode::Filesystems => {
+                let raw = fs::read_to_string(self.host_proc.join("filesystems")).ok();
+                Some(format_proc_filesystems(raw.as_deref()))
+            }
+            ProcNode::GlobalStat => {
+                let raw = fs::read_to_string(self.host_proc.join("stat")).ok();
+                let (processes, procs_running) = if let Some(pid_map) = &self.pid_map {
+                    let pm = pid_map.lock();
+                    (
+                        pm.last_allocated_guest_pid().max(1) as u64,
+                        pm.alive_thread_count().max(1) as u64,
+                    )
+                } else {
+                    (1, 1)
+                };
+                Some(format_proc_global_stat(
+                    raw.as_deref(),
+                    self.boot_epoch_secs,
+                    processes,
+                    procs_running,
+                ))
+            }
+            ProcNode::SysFsNrOpen => fs::read(self.host_proc.join("sys/fs/nr_open"))
+                .ok()
+                .or_else(|| Some(b"1048576\n".to_vec())),
+            ProcNode::SysFsFileMax => fs::read(self.host_proc.join("sys/fs/file-max"))
+                .ok()
+                .or_else(|| Some(b"9223372036854775807\n".to_vec())),
+            ProcNode::Kmsg | ProcNode::Kallsyms | ProcNode::Modules => Some(Vec::new()),
+            ProcNode::LimitsFile { pid, tid } => {
+                if let Some(pid_map) = &self.pid_map
+                    && let Some(guest_pid) = parse_strict_positive_pid(pid)
+                {
+                    let pm = pid_map.lock();
+                    let entry = if let Some(tid_bytes) = tid {
+                        let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                        pm.lookup_proc_task_entry(guest_pid, guest_tid)?
+                    } else {
+                        pm.lookup_proc_entry(guest_pid)?
+                    };
+                    if let Some(shared) = pm.rlimits_of_host_tgid(entry.host_tgid) {
+                        let limits = shared.lock().clone();
+                        return Some(format_proc_limits(&limits));
+                    }
+                }
+                ctx.rlimits.as_ref().map(format_proc_limits)
+            }
             ProcNode::UtsHostname => Some(synthesize_uts_bytes(
                 ctx.hostname.as_ref(),
                 Path::new("/proc/sys/kernel/hostname"),
@@ -1896,5 +2273,103 @@ CapAmb:\t0000000000000000
         assert!(out.contains("CapEff:\t0000000000000010\n"), "{out}");
         assert!(out.contains("CapBnd:\t01ffffffffdfffff\n"), "{out}");
         assert!(out.contains("CapAmb:\t0000000000000004\n"), "{out}");
+    }
+
+    #[test]
+    fn test_generate_uuid_v4_and_proc_formatters() {
+        let u1 = generate_uuid_v4();
+        let u2 = generate_uuid_v4();
+        assert_ne!(u1, u2);
+        for u in [&u1, &u2] {
+            let b = u.as_bytes();
+            assert_eq!(b.len(), 36, "{u}");
+            assert_eq!(b[8], b'-');
+            assert_eq!(b[13], b'-');
+            assert_eq!(b[14], b'4');
+            assert_eq!(b[18], b'-');
+            assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'), "{u}");
+            assert_eq!(b[23], b'-');
+        }
+
+        // format_proc_limits renders header, finite values, and unlimited.
+        let mut limits = VirtualResourceLimits::default();
+        #[allow(clippy::unnecessary_cast)]
+        limits.set(
+            libc::RLIMIT_NOFILE as i32,
+            crate::tracer::process_env::VirtualResourceLimit {
+                cur: 512,
+                max: 1024,
+            },
+        );
+        let lim_txt = String::from_utf8(format_proc_limits(&limits)).unwrap();
+        assert!(lim_txt.starts_with("Limit"), "{lim_txt}");
+        assert!(lim_txt.contains("Max open files"));
+        assert!(lim_txt.contains("512"));
+        assert!(lim_txt.contains("1024"));
+        assert!(lim_txt.contains("unlimited"));
+        assert_eq!(lim_txt.lines().count(), 17);
+
+        // format_proc_filesystems merges host entries without duplicates and handles None.
+        let fs_none = String::from_utf8(format_proc_filesystems(None)).unwrap();
+        for ft in [
+            "tmpfs", "ramfs", "proc", "cgroup2", "overlay", "devpts", "sysfs", "devtmpfs",
+        ] {
+            assert!(fs_none.contains(&format!("nodev\t{ft}\n")), "{fs_none}");
+        }
+        let fs_merged =
+            String::from_utf8(format_proc_filesystems(Some("nodev\ttmpfs\n\text4\n"))).unwrap();
+        assert_eq!(fs_merged.matches("\ttmpfs\n").count(), 1);
+        assert!(fs_merged.contains("\text4\n"));
+        assert!(fs_merged.contains("nodev\toverlay\n"));
+
+        // format_proc_global_stat rewrites existing counters and synthesizes fallback.
+        let stat_rw = String::from_utf8(format_proc_global_stat(
+            Some("cpu  1 2 3 4\nbtime 100\nprocesses 999\nprocs_running 8\nprocs_blocked 3\n"),
+            1700000000,
+            42,
+            5,
+        ))
+        .unwrap();
+        assert!(stat_rw.contains("cpu  1 2 3 4\n"));
+        assert!(stat_rw.contains("btime 1700000000\n"));
+        assert!(stat_rw.contains("processes 42\n"));
+        assert!(stat_rw.contains("procs_running 5\n"));
+        assert!(stat_rw.contains("procs_blocked 0\n"));
+
+        let stat_none = String::from_utf8(format_proc_global_stat(None, 1700000000, 7, 2)).unwrap();
+        assert!(stat_none.contains("cpu  0 0 0 0 0 0 0 0 0 0\n"));
+        assert!(stat_none.contains("btime 1700000000\n"));
+        assert!(stat_none.contains("processes 7\n"));
+        assert!(stat_none.contains("procs_running 2\n"));
+        assert!(stat_none.contains("procs_blocked 0\n"));
+    }
+
+    #[test]
+    fn test_proc_passthrough_maps_eacces_to_enoent() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let restricted = tmp.path().join("restricted");
+        fs::create_dir_all(&restricted).unwrap();
+        fs::write(restricted.join("secret"), b"nope").unwrap();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mut proc_fs = ProcFilesystem::new("/proc");
+        proc_fs.host_proc = tmp.path().to_path_buf();
+        let vfs = VFS::new(Shared::new(crate::tracer::stats::ProgramStats::default()));
+        let mut ctx = ResolveContext::new(super::super::super::VfsCaller::new(1, 1));
+        let err = proc_fs
+            .resolve(
+                &vfs,
+                Path::new("/proc/restricted/secret"),
+                Path::new("restricted/secret"),
+                Intent::Read,
+                &mut ctx,
+            )
+            .unwrap_err();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
     }
 }

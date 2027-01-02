@@ -1230,6 +1230,26 @@ fn auto_resolve_path_arg(
             syscall.suppress(Err(Errno::EROFS), &regs)?;
             return Ok(());
         }
+        if !open_info.is_opath()
+            && !open_info.wants_write_open()
+            && let Some(entry) = resolved.virtual_entry()
+        {
+            let id = thread.env.identity.lock().clone();
+            if let Err(errno) = evaluate_access_permissions(
+                libc::R_OK,
+                LINUX_AT_EACCESS,
+                false,
+                false,
+                entry.mode,
+                0,
+                0,
+                &id,
+            ) {
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(errno), &regs)?;
+                return Ok(());
+            }
+        }
     } else if virtual_open_backing && open_info.is_dir_incompatible_write_open() {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Err(Errno::EISDIR), &regs)?;
@@ -1306,9 +1326,11 @@ fn auto_resolve_path_arg(
             && resolved.virtual_entry().is_some_and(|v| v.is_file())
         {
             let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
+            let rlimits = Some(thread.env.rlimits.lock().clone());
             let open_ctx = vfs::VirtualOpenContext {
                 hostname: Some(hostname),
                 domainname,
+                rlimits,
             };
             let content = thread
                 .vfs_view()

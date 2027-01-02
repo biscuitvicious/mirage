@@ -850,6 +850,7 @@ fn test_procfs_mount_tables_escaping_uts_and_no_cache() {
     let open_ctx = super::super::VirtualOpenContext {
         hostname: Some(OsString::from("testbox")),
         domainname: Some(OsString::from("example.test")),
+        ..Default::default()
     };
     let mounts_txt = String::from_utf8(
         vfs.resolve_virtual_open_content(Path::new("/proc/self/mounts"), &open_ctx)
@@ -892,6 +893,7 @@ fn test_procfs_mount_tables_escaping_uts_and_no_cache() {
     let none_domain = super::super::VirtualOpenContext {
         hostname: Some(OsString::from("testbox")),
         domainname: None,
+        ..Default::default()
     };
     let domain_bytes = vfs
         .resolve_virtual_open_content(Path::new("/proc/sys/kernel/domainname"), &none_domain)

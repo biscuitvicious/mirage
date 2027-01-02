@@ -3312,6 +3312,9 @@ impl BootstrapForkParent {
                     pid_map
                         .lock()
                         .set_root_image(guest_comm.as_deref(), guest_cmdline);
+                    pid_map
+                        .lock()
+                        .set_rlimits(child_pid.as_raw(), root_thread.env.rlimits.clone());
                     pid_map.lock().set_ns_ids(
                         child_pid.as_raw(),
                         vfs.lock().mnt_ns_id(),

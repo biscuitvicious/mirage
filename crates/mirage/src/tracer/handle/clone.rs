@@ -83,6 +83,7 @@ pub fn clone_fork_event_stop(
                     child_thread.env.uts_ns_id(),
                 );
                 if !is_thread {
+                    pm.set_rlimits(child_tgid, child_thread.env.rlimits.clone());
                     pm.fork_pending_loginuid_fds(thread.tgid, child_tgid);
                 }
                 if !is_thread && let Some((host_root, cg_rel)) = pending_cgroup {

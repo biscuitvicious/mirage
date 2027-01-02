@@ -529,6 +529,7 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             let open_ctx = crate::tracer::vfs::VirtualOpenContext {
                 hostname: Some(hostname),
                 domainname,
+                ..Default::default()
             };
             let content = vfs
                 .resolve_virtual_open_content(&source_guest, &open_ctx)
