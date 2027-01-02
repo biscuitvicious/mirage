@@ -148,6 +148,21 @@ fn accept_or_shutdown(
     listener: &TcpListener,
     shutdown_rx: &PipeReader,
 ) -> anyhow::Result<Option<TcpStream>> {
+    accept_or_shutdown_with(listener, shutdown_rx, |pfds, timeout| {
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    })
+}
+
+fn accept_or_shutdown_with(
+    listener: &TcpListener,
+    shutdown_rx: &PipeReader,
+    mut poll_fn: impl FnMut(&mut [libc::pollfd], libc::c_int) -> io::Result<libc::c_int>,
+) -> anyhow::Result<Option<TcpStream>> {
     let mut pfds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -162,13 +177,10 @@ fn accept_or_shutdown(
     ];
 
     loop {
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("Failed to poll TCP log listener");
+        match poll_fn(&mut pfds, -1) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("Failed to poll TCP log listener"),
         }
         if pfds[0].revents != 0 {
             let (stream, _) = listener
@@ -222,31 +234,90 @@ pub fn forward_socket_with_tee<W: Write + Send + 'static>(
 mod tests {
     use super::*;
     use os_pipe::pipe;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
-    fn test_forward_socket_with_tee_receives_data_without_sleep() {
+    fn test_accept_or_shutdown_blocks_retries_eintr_and_shuts_down() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (shutdown_rx, _shutdown_tx) = pipe().unwrap();
+        let expected_fds = [listener.as_raw_fd(), shutdown_rx.as_raw_fd()];
+
+        let mut calls = 0;
+        let result = accept_or_shutdown_with(&listener, &shutdown_rx, |pfds, timeout| {
+            calls += 1;
+            assert_eq!(timeout, -1, "poll must block indefinitely without sleeping");
+            assert_eq!(pfds.len(), 2);
+            assert_eq!([pfds[0].fd, pfds[1].fd], expected_fds);
+            assert_eq!(pfds[0].events, libc::POLLIN);
+            assert_eq!(pfds[1].events, libc::POLLIN);
+
+            match calls {
+                1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                2 => Ok(0),
+                3 => {
+                    pfds[1].revents = libc::POLLHUP;
+                    Ok(1)
+                }
+                _ => panic!("unexpected extra poll call {calls}"),
+            }
+        })
+        .unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn test_accept_or_shutdown_prefers_listener_over_simultaneous_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_rx, _shutdown_tx) = pipe().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+
+        let result = accept_or_shutdown_with(&listener, &shutdown_rx, |pfds, timeout| {
+            assert_eq!(timeout, -1);
+            pfds[0].revents = libc::POLLIN;
+            pfds[1].revents = libc::POLLHUP;
+            Ok(2)
+        })
+        .unwrap();
+
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_accept_or_shutdown_propagates_poll_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (shutdown_rx, _shutdown_tx) = pipe().unwrap();
+
+        let err = accept_or_shutdown_with(&listener, &shutdown_rx, |_pfds, _timeout| {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        })
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("Failed to poll TCP log listener"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_forward_socket_with_tee_receives_data() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_rx, _shutdown_tx) = pipe().unwrap();
         let (tx, rx) = mpsc::channel();
 
-        let start = Instant::now();
         let handle = forward_socket_with_tee(listener, Vec::new(), tx, shutdown_rx);
         {
             let mut client = TcpStream::connect(addr).unwrap();
             client.write_all(b"hello log\n").unwrap();
         }
         let captured = handle.join().unwrap().unwrap();
-        let elapsed = start.elapsed();
 
         assert_eq!(captured, b"hello log\n");
         let forwarded: Vec<u8> = rx.try_iter().flat_map(|(_, bytes)| bytes).collect();
         assert_eq!(forwarded, b"hello log\n");
-        assert!(
-            elapsed < Duration::from_millis(25),
-            "expected zero-sleep accept, took {elapsed:?}"
-        );
     }
 
     #[test]
@@ -255,18 +326,53 @@ mod tests {
         let (shutdown_rx, shutdown_tx) = pipe().unwrap();
         let (tx, rx) = mpsc::channel();
 
-        let start = Instant::now();
         let handle = forward_socket_with_tee(listener, Vec::new(), tx, shutdown_rx);
         drop(shutdown_tx);
         let captured = handle.join().unwrap().unwrap();
-        let elapsed = start.elapsed();
 
         assert!(captured.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_forward_socket_with_tee_hang_guard() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            // (a) Real connect + write + capture/forward.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (shutdown_rx, _shutdown_tx) = pipe().unwrap();
+            let (tx, rx) = mpsc::channel();
+
+            let handle = forward_socket_with_tee(listener, Vec::new(), tx, shutdown_rx);
+            {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(b"hello log\n").unwrap();
+            }
+            let captured = handle.join().unwrap().unwrap();
+            assert_eq!(captured, b"hello log\n");
+            let forwarded: Vec<u8> = rx.try_iter().flat_map(|(_, bytes)| bytes).collect();
+            assert_eq!(forwarded, b"hello log\n");
+
+            // (b) Shutdown wakeup without any connection.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (shutdown_rx, shutdown_tx) = pipe().unwrap();
+            let (tx, rx) = mpsc::channel();
+
+            let handle = forward_socket_with_tee(listener, Vec::new(), tx, shutdown_rx);
+            drop(shutdown_tx);
+            let captured = handle.join().unwrap().unwrap();
+            assert!(captured.is_empty());
+            assert!(rx.try_recv().is_err());
+
+            let _ = done_tx.send(());
+        });
+
         assert!(
-            elapsed < Duration::from_millis(25),
-            "expected immediate shutdown wake, took {elapsed:?}"
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "forward_socket_with_tee chain hung past 2s"
         );
+        worker.join().unwrap();
     }
 
     #[test]
