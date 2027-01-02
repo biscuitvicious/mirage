@@ -267,7 +267,8 @@ pub struct BootstrapOptions {
     /// Optional `--rootfs` layout macro root (must be `Mount::Bind` or
     /// `Mount::Overlay` anchored at `/`). Expands into root + `/proc`,
     /// `/sys:ro` (if present), `/dev`, ephemeral RW `/tmp` (unless overridden
-    /// by a user mount at `/tmp`), followed by `mounts`.
+    /// by a user mount at `/tmp`), default `/etc/resolv.conf` and `/etc/hosts`
+    /// seeding (unless explicitly mounted), followed by `mounts`.
     pub rootfs: Option<Mount>,
     pub stats: Shared<ProgramStats>,
     pub host_cwd: PathBuf,
@@ -436,7 +437,8 @@ impl Mirage {
 
     /// Mount a host directory at `/` via the `--rootfs` layout macro:
     /// automatically wires `/proc`, `/sys:ro` (if present), `/dev`, and an
-    /// ephemeral RW `/tmp`, sets default `workdir` to `/`, and defaults
+    /// ephemeral RW `/tmp`, seeds default `/etc/resolv.conf` and `/etc/hosts`
+    /// (unless explicitly mounted), sets default `workdir` to `/`, and defaults
     /// `clear_env`, `init` (`--init` mode), and `root` (`uid=0, gid=0`) to
     /// `true` (unless overridden by [`Self::clear_env`] / [`Self::init`] /
     /// [`Self::root`] / [`Self::uid`] / [`Self::gid`]).
@@ -1203,6 +1205,177 @@ pub(super) fn expand_rootfs_mounts(
     Ok(mounts)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvConfSource {
+    HostFile(PathBuf),
+    Ephemeral(Vec<u8>),
+}
+
+fn resolve_default_resolv_conf(
+    host_resolv_path: &Path,
+    fallback_nameservers: &[std::net::IpAddr],
+) -> Option<ResolvConfSource> {
+    if let Ok(canonical) = fs::canonicalize(host_resolv_path)
+        && canonical.is_file()
+        && fs::File::open(&canonical).is_ok()
+    {
+        return Some(ResolvConfSource::HostFile(canonical));
+    }
+    if !fallback_nameservers.is_empty() {
+        let mut content = String::new();
+        for ip in fallback_nameservers {
+            content.push_str("nameserver ");
+            content.push_str(&ip.to_string());
+            content.push('\n');
+        }
+        return Some(ResolvConfSource::Ephemeral(content.into_bytes()));
+    }
+    None
+}
+
+#[cfg(target_os = "android")]
+fn default_fallback_nameservers() -> Vec<std::net::IpAddr> {
+    use std::ffi::CStr;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    unsafe extern "C" {
+        fn __system_property_get(
+            name: *const libc::c_char,
+            value: *mut libc::c_char,
+        ) -> libc::c_int;
+    }
+
+    const PROP_VALUE_MAX: usize = 92;
+    let mut servers = Vec::new();
+    for prop in [c"net.dns1", c"net.dns2", c"net.dns3", c"net.dns4"] {
+        let mut buf = [0 as libc::c_char; PROP_VALUE_MAX];
+        let len = unsafe { __system_property_get(prop.as_ptr(), buf.as_mut_ptr()) };
+        if len > 0
+            && let Ok(val) = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str()
+            && let Ok(ip) = val.trim().parse::<IpAddr>()
+            && !servers.contains(&ip)
+        {
+            servers.push(ip);
+        }
+    }
+    if servers.is_empty() {
+        servers.push(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+        servers.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+    servers
+}
+
+#[cfg(not(target_os = "android"))]
+fn default_fallback_nameservers() -> Vec<std::net::IpAddr> {
+    Vec::new()
+}
+
+fn build_seeded_etc_hosts(existing: Option<&str>, hostname: &str) -> Option<Vec<u8>> {
+    let existing = existing.unwrap_or("");
+    let mut has_localhost = false;
+    let mut has_hostname = false;
+
+    for line in existing.lines() {
+        let uncommented = line.split('#').next().unwrap_or("");
+        let mut tokens = uncommented.split_ascii_whitespace();
+        if tokens.next().is_none() {
+            continue;
+        }
+        for name in tokens {
+            if name == "localhost" {
+                has_localhost = true;
+            }
+            if !hostname.is_empty() && name == hostname {
+                has_hostname = true;
+            }
+        }
+    }
+
+    let need_hostname = !hostname.is_empty() && hostname != "localhost" && !has_hostname;
+    if has_localhost && !need_hostname {
+        return None;
+    }
+
+    let mut out = String::from(existing);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !has_localhost {
+        out.push_str("127.0.0.1\tlocalhost\n::1\tlocalhost\n");
+    }
+    if need_hostname {
+        out.push_str("127.0.1.1\t");
+        out.push_str(hostname);
+        out.push('\n');
+    }
+    Some(out.into_bytes())
+}
+
+fn seed_rootfs_network_files(
+    vfs: &mut VFS,
+    user_mounted_resolv: bool,
+    user_mounted_hosts: bool,
+    hostname: &OsStr,
+    host_cwd: &Path,
+) -> Result<()> {
+    if !vfs.is_dir_path(Path::new("/etc"), Path::new("/")) {
+        return Ok(());
+    }
+
+    if !user_mounted_resolv {
+        match resolve_default_resolv_conf(
+            Path::new("/etc/resolv.conf"),
+            &default_fallback_nameservers(),
+        ) {
+            Some(ResolvConfSource::HostFile(canonical)) => {
+                let resolv_mount = VFS::make_file_bind_mount(
+                    PathBuf::from("/etc/resolv.conf"),
+                    canonical,
+                    vfs::AccessMode::ReadOnly,
+                    host_cwd,
+                )?;
+                vfs.push_prepared_mount(resolv_mount);
+            }
+            Some(ResolvConfSource::Ephemeral(bytes)) => {
+                let resolv_mount = VFS::make_ephemeral_file_bind_mount(
+                    PathBuf::from("/etc/resolv.conf"),
+                    &bytes,
+                    vfs::AccessMode::ReadWrite,
+                    host_cwd,
+                )?;
+                vfs.push_prepared_mount(resolv_mount);
+            }
+            None => {}
+        }
+    }
+
+    if !user_mounted_hosts {
+        let existing = vfs
+            .resolve(
+                Path::new("/etc/hosts"),
+                Intent::Read,
+                Links::Follow,
+                Path::new("/"),
+            )
+            .ok()
+            .and_then(|r| r.try_into_host_path().ok())
+            .filter(|host| host.is_file())
+            .and_then(|host| fs::read_to_string(host).ok());
+        let hostname_str = hostname.to_str().unwrap_or("");
+        if let Some(bytes) = build_seeded_etc_hosts(existing.as_deref(), hostname_str) {
+            let hosts_mount = VFS::make_ephemeral_file_bind_mount(
+                PathBuf::from("/etc/hosts"),
+                &bytes,
+                vfs::AccessMode::ReadWrite,
+                host_cwd,
+            )?;
+            vfs.push_prepared_mount(hosts_mount);
+        }
+    }
+
+    Ok(())
+}
+
 /// Seeds `container=mirage` in PID 1's environment during `--boot` unless the
 /// caller already passed `container` or `container=...`.
 ///
@@ -1662,9 +1835,10 @@ impl Bootstrap {
         } = opts;
         Self::validate_identity_names(&identity)?;
 
-        let user_mounted_etc_hostname = mounts
-            .iter()
-            .any(|m| m.mount_point() == Path::new("/etc/hostname"));
+        let has_rootfs = rootfs.is_some();
+        let user_mounted_etc_hostname = has_user_mount(&mounts, Path::new("/etc/hostname"));
+        let user_mounted_etc_resolv = has_user_mount(&mounts, Path::new("/etc/resolv.conf"));
+        let user_mounted_etc_hosts = has_user_mount(&mounts, Path::new("/etc/hosts"));
 
         // Construct the VFS from the caller's mount list (expanding `--rootfs`
         // macro mounts first when configured). Relative host paths are resolved
@@ -1672,6 +1846,16 @@ impl Bootstrap {
         // created (`mkdir`).
         let (mut vfs, work_dir) =
             build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
+
+        if has_rootfs {
+            seed_rootfs_network_files(
+                &mut vfs,
+                user_mounted_etc_resolv,
+                user_mounted_etc_hosts,
+                &identity.hostname,
+                &host_cwd,
+            )?;
+        }
 
         let cmd = if boot {
             seed_boot_container_env(&mut env_vars);

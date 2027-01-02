@@ -2318,3 +2318,125 @@ done
 
     Ok(())
 }
+
+/// `--rootfs` seeds default `/etc/resolv.conf` (canonicalized host file `:ro`
+/// on Linux, ephemeral DNS fallback on Android) and ensures `/etc/hosts`
+/// resolves `localhost` and any non-`localhost` `--hostname`, without mutating
+/// the host rootfs or overriding explicit user `-m` mounts.
+#[test]
+fn test_rootfs_default_resolv_conf_and_etc_hosts() -> Result<()> {
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let ephemeral_parent = base.tmp.create_dir("ephemeral_parent");
+
+    let host_resolv_exists_before = alpine_path.join("etc/resolv.conf").exists();
+    assert!(
+        !host_resolv_exists_before,
+        "raw Alpine rootfs should not ship /etc/resolv.conf"
+    );
+
+    // 1. Raw Alpine `--rootfs` gets readable `/etc/resolv.conf` with a `nameserver ` line.
+    let rootfs_g = base.with_rootfs(&alpine_path);
+    let resolv_report = rootfs_g
+        .run_sh("set -e; test -r /etc/resolv.conf; cat /etc/resolv.conf")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
+    #[cfg_attr(target_os = "android", allow(unused_variables))]
+    let resolv_report = resolv_report.stdout(|o| o.contains("nameserver "));
+    #[cfg(not(target_os = "android"))]
+    {
+        let canonical = fs::canonicalize("/etc/resolv.conf")?;
+        let expected = fs::read_to_string(canonical)?;
+        let actual: Vec<String> = resolv_report
+            .capture
+            .stdout
+            .read_lines_ok()
+            .map(|l| l.into_owned())
+            .collect();
+        let expected_lines: Vec<&str> = expected.lines().collect();
+        assert_eq!(
+            actual, expected_lines,
+            "guest /etc/resolv.conf must match host canonical /etc/resolv.conf"
+        );
+        rootfs_g
+            .run_sh("! sh -c 'echo nameserver 9.9.9.9 >> /etc/resolv.conf' 2>/dev/null")
+            .tracer_env("TMPDIR", &ephemeral_parent)
+            .ok();
+    }
+    assert!(
+        !alpine_path.join("etc/resolv.conf").exists(),
+        "seeding /etc/resolv.conf must not mutate host rootfs"
+    );
+
+    // 2. Dangling `/etc/resolv.conf` symlink inside a rootfs is shadowed by default.
+    let dangling_upper = base.tmp.create_dir("dangling_upper");
+    fs::create_dir_all(dangling_upper.join("etc"))?;
+    std::os::unix::fs::symlink(
+        "../run/systemd/resolve/stub-resolv.conf",
+        dangling_upper.join("etc/resolv.conf"),
+    )?;
+    base.with_rootfs_mount(
+        MountSpec::overlay("/")
+            .lower_dir(&alpine_path)
+            .upper_dir(&dangling_upper),
+    )
+    .run_sh("set -e; test -r /etc/resolv.conf; cat /etc/resolv.conf")
+    .tracer_env("TMPDIR", &ephemeral_parent)
+    .ok()
+    .stdout(|o| o.contains("nameserver "));
+
+    // 3. `--hostname custom-mirage-box` seeds `/etc/hosts` without mutating host rootfs.
+    rootfs_g
+        .with_hostname("custom-mirage-box")
+        .run_sh("set -e; cat /etc/hosts")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok()
+        .stdout(|o| {
+            o.contains("localhost")
+                .contains("127.0.1.1")
+                .contains("custom-mirage-box")
+        });
+    if alpine_path.join("etc/hosts").exists() {
+        let host_hosts = fs::read_to_string(alpine_path.join("etc/hosts"))?;
+        assert!(
+            !host_hosts.contains("custom-mirage-box"),
+            "seeding /etc/hosts must not mutate host rootfs"
+        );
+    }
+
+    // 4. Explicit user overrides win over default seeding (including :absent).
+    let custom_dir = base.tmp.create_dir("custom_net");
+    let custom_resolv = custom_dir.join("resolv.conf");
+    let custom_hosts = custom_dir.join("hosts");
+    fs::write(&custom_resolv, "nameserver 192.0.2.53\n")?;
+    fs::write(&custom_hosts, "127.0.0.1 custom-only\n")?;
+
+    rootfs_g
+        .with_hostname("custom-mirage-box")
+        .with_mount(
+            MountSpec::bind("/etc/resolv.conf")
+                .ro()
+                .host(&custom_resolv),
+        )
+        .with_mount(MountSpec::bind("/etc/hosts").ro().host(&custom_hosts))
+        .run_sh("set -e; cat /etc/resolv.conf; echo ---; cat /etc/hosts")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok()
+        .stdout(|o| {
+            o.contains("nameserver 192.0.2.53")
+                .contains("127.0.0.1 custom-only")
+                .not_contains("custom-mirage-box")
+        });
+
+    rootfs_g
+        .with_mount(MountSpec::absent("/etc/resolv.conf"))
+        .run_sh("! test -e /etc/resolv.conf")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
+
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-vbind-");
+    Ok(())
+}

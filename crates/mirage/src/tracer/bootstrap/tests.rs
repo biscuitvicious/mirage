@@ -1628,3 +1628,114 @@ fn test_mirage_boot_hostname_default_and_override() {
     let exp_opts = explicit.into_options("c".into(), vec![]);
     assert_eq!(exp_opts.identity.hostname, OsString::from("localhost"));
 }
+
+#[test]
+fn test_resolve_default_resolv_conf_branches() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let etc = tmp.path().join("etc");
+    let run = tmp.path().join("run");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+
+    // 1. Regular file -> HostFile(canonical).
+    let regular = etc.join("resolv.regular");
+    std::fs::write(&regular, b"nameserver 1.1.1.1\n").unwrap();
+    assert_eq!(
+        resolve_default_resolv_conf(&regular, &[]),
+        Some(ResolvConfSource::HostFile(
+            std::fs::canonicalize(&regular).unwrap()
+        ))
+    );
+
+    // 2. Relative symlink -> HostFile(canonical target).
+    let stub = run.join("stub.conf");
+    std::fs::write(&stub, b"nameserver 127.0.0.53\n").unwrap();
+    let link = etc.join("resolv.link");
+    symlink("../run/stub.conf", &link).unwrap();
+    assert_eq!(
+        resolve_default_resolv_conf(&link, &[]),
+        Some(ResolvConfSource::HostFile(
+            std::fs::canonicalize(&stub).unwrap()
+        ))
+    );
+
+    // 3. Missing path with fallback IPs -> Ephemeral.
+    let missing = etc.join("missing.conf");
+    let v4_a = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    let v4_b = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    assert_eq!(
+        resolve_default_resolv_conf(&missing, &[v4_a, v4_b]),
+        Some(ResolvConfSource::Ephemeral(
+            b"nameserver 8.8.8.8\nnameserver 1.1.1.1\n".to_vec()
+        ))
+    );
+
+    // 4. Dangling symlink with IPv6 fallback -> Ephemeral.
+    let dangling = etc.join("dangling.conf");
+    symlink("../run/nonexistent.conf", &dangling).unwrap();
+    let v6 = IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap());
+    assert_eq!(
+        resolve_default_resolv_conf(&dangling, &[v6]),
+        Some(ResolvConfSource::Ephemeral(
+            b"nameserver 2001:4860:4860::8888\n".to_vec()
+        ))
+    );
+
+    // 5. Directory (non-file) or missing path with empty fallback -> None.
+    assert_eq!(resolve_default_resolv_conf(&etc, &[]), None);
+    assert_eq!(resolve_default_resolv_conf(&missing, &[]), None);
+}
+
+#[test]
+fn test_build_seeded_etc_hosts_branches() {
+    // 1. Existing localhost + hostname == "localhost" -> None.
+    assert_eq!(
+        build_seeded_etc_hosts(Some("127.0.0.1 localhost\n"), "localhost"),
+        None
+    );
+
+    // 2. Existing localhost + custom hostname -> appends 127.0.1.1 entry.
+    assert_eq!(
+        build_seeded_etc_hosts(Some("127.0.0.1 localhost\n"), "eager-turing"),
+        Some(b"127.0.0.1 localhost\n127.0.1.1\teager-turing\n".to_vec())
+    );
+
+    // 3. Already contains custom hostname -> None.
+    assert_eq!(
+        build_seeded_etc_hosts(
+            Some("127.0.0.1 localhost\n127.0.1.1 eager-turing\n"),
+            "eager-turing"
+        ),
+        None
+    );
+
+    // 4. Comment mentioning hostname + no trailing newline -> adds newline and entry.
+    assert_eq!(
+        build_seeded_etc_hosts(Some("127.0.0.1 localhost # eager-turing"), "eager-turing"),
+        Some(b"127.0.0.1 localhost # eager-turing\n127.0.1.1\teager-turing\n".to_vec())
+    );
+
+    // 5. Substring token does not satisfy exact hostname match.
+    assert_eq!(
+        build_seeded_etc_hosts(
+            Some("127.0.0.1 localhost\n127.0.1.1 my-box-extra\n"),
+            "my-box"
+        ),
+        Some(b"127.0.0.1 localhost\n127.0.1.1 my-box-extra\n127.0.1.1\tmy-box\n".to_vec())
+    );
+
+    // 6. Missing /etc/hosts with localhost.
+    assert_eq!(
+        build_seeded_etc_hosts(None, "localhost"),
+        Some(b"127.0.0.1\tlocalhost\n::1\tlocalhost\n".to_vec())
+    );
+
+    // 7. Missing /etc/hosts with custom hostname.
+    assert_eq!(
+        build_seeded_etc_hosts(None, "my-box"),
+        Some(b"127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.1.1\tmy-box\n".to_vec())
+    );
+}

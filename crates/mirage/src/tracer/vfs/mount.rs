@@ -1596,6 +1596,19 @@ impl VFS {
         Ok(Box::new(fs))
     }
 
+    /// Constructs and prepares a single-file `BindFilesystem` pointing at an
+    /// existing host file (e.g. canonicalized host `/etc/resolv.conf`).
+    pub(in crate::tracer) fn make_file_bind_mount(
+        mount_point: PathBuf,
+        host_path: PathBuf,
+        mode: AccessMode,
+        host_cwd: &Path,
+    ) -> io::Result<Box<dyn Filesystem>> {
+        let mut fs = super::filesystem::BindFilesystem::new(mount_point, host_path, Some(mode));
+        fs.prepare(host_cwd, false)?;
+        Ok(Box::new(fs))
+    }
+
     /// Returns the host root directory backing a prepared `Filesystem` (when
     /// host-backed), without exposing concrete backend types outside `vfs/`.
     pub(in crate::tracer) fn fs_root_host_path(&self, fs: &dyn Filesystem) -> Option<PathBuf> {
