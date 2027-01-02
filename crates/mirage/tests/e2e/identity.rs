@@ -1840,3 +1840,91 @@ fn test_prctl_capabilities_bounding_ambient_securebits_and_exec(
 
     Ok(())
 }
+
+/// Verifies `--root` / `--no-root` and that `--rootfs` defaults to virtual root
+/// (`uid=0, gid=0, groups=0`) with `--no-root` and explicit `--uid`/`--gid`
+/// overrides working identically in both CLI and library backends.
+#[rstest]
+#[case::binary(true)]
+#[case::library(false)]
+fn test_root_flag_and_rootfs_root_default_with_no_root_override(
+    #[case] use_binary: bool,
+) -> Result<()> {
+    let base = if use_binary {
+        Gauntlet::bare(&GAUNTLET_ENV).via_binary()
+    } else {
+        Gauntlet::bare(&GAUNTLET_ENV).via_library()
+    };
+    let host_uid = nix::unistd::getuid().as_raw();
+    let host_gid = nix::unistd::getgid().as_raw();
+    let expected_host = format!("{host_uid}:{host_gid}");
+
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+
+    // Standalone bind mount (non---rootfs) keeps host identity by default,
+    // and supports --root with single-field --uid/--gid overrides.
+    let plain_alpine = base
+        .with_mount(MountSpec::bind("/").host(&alpine_path))
+        .with_workdir("/");
+    plain_alpine
+        .run_sh("printf '%s:%s' \"$(id -u)\" \"$(id -g)\"")
+        .ok()
+        .stdout(|o| o.trim_eq(&expected_host));
+    plain_alpine
+        .with_root(true)
+        .run_sh("printf '%s:%s:%s' \"$(id -u)\" \"$(id -g)\" \"$(id -G)\"")
+        .ok()
+        .stdout(|o| o.trim_eq("0:0:0"));
+    plain_alpine
+        .with_root(true)
+        .with_gid(1234)
+        .run_sh("printf '%s:%s:%s' \"$(id -u)\" \"$(id -g)\" \"$(id -G)\"")
+        .ok()
+        .stdout(|o| o.trim_eq("0:1234:1234"));
+    plain_alpine
+        .with_root(true)
+        .with_uid(1234)
+        .run_sh("printf '%s:%s:%s' \"$(id -u)\" \"$(id -g)\" \"$(id -G)\"")
+        .ok()
+        .stdout(|o| o.trim_eq("1234:0:0"));
+
+    // --rootfs defaults to --root (0:0:0), overridable by --no-root or --uid/--gid.
+    let rootfs = base.with_rootfs(&alpine_path);
+
+    rootfs
+        .run_sh("printf '%s:%s:%s' \"$(id -u)\" \"$(id -g)\" \"$(id -G)\"")
+        .ok()
+        .stdout(|o| o.trim_eq("0:0:0"));
+
+    rootfs
+        .with_root(false)
+        .run_sh("printf '%s:%s' \"$(id -u)\" \"$(id -g)\"")
+        .ok()
+        .stdout(|o| o.trim_eq(&expected_host));
+
+    rootfs
+        .with_uid(2345)
+        .run_sh("printf '%s:%s' \"$(id -u)\" \"$(id -g)\"")
+        .ok()
+        .stdout(|o| o.trim_eq("2345:0"));
+
+    if use_binary {
+        let out = std::process::Command::new(&GAUNTLET_ENV.mirage_cmd_path)
+            .args(["--root", "--no-root", "--", "/bin/true"])
+            .output()?;
+        assert!(
+            !out.status.success(),
+            "expected --root --no-root conflict to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--root") && stderr.contains("--no-root"),
+            "expected conflict message mentioning --root and --no-root, got:\n{stderr}"
+        );
+    }
+
+    Ok(())
+}

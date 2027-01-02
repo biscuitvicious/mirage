@@ -51,6 +51,7 @@ pub struct Command {
     execution: Execution,
     seccomp: bool,
     init_mode: Option<bool>,
+    root_identity: Option<bool>,
     clear_env: Option<bool>,
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<OsString, OsString>,
@@ -114,6 +115,7 @@ impl Command {
             execution: gauntlet.execution,
             seccomp: gauntlet.seccomp,
             init_mode: gauntlet.init_mode,
+            root_identity: gauntlet.root_identity,
             clear_env: gauntlet.clear_env,
             gauntlet_mounts: gauntlet.mounts.clone(),
             gauntlet_envs: gauntlet.envs.clone(),
@@ -284,6 +286,12 @@ impl Command {
     /// Inherit an open FD into the guest (embedder/library backend).
     pub fn inherit_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
         self.inherit_fds.push(fd);
+        self
+    }
+
+    /// Enable or disable virtual root identity (`--root` / `--no-root`).
+    pub fn root(mut self, root: bool) -> Self {
+        self.root_identity = Some(root);
         self
     }
 
@@ -588,6 +596,9 @@ impl Command {
         if let Some(init) = self.init_mode {
             mirage = mirage.init(init);
         }
+        if let Some(root) = self.root_identity {
+            mirage = mirage.root(root);
+        }
         if let Some(clear) = self.clear_env {
             mirage = mirage.clear_env(clear);
         }
@@ -717,6 +728,9 @@ impl Command {
                     .stderr_fd(stderr_raw_fd);
                 if let Some(init) = self.init_mode {
                     mirage = mirage.init(init);
+                }
+                if let Some(root) = self.root_identity {
+                    mirage = mirage.root(root);
                 }
                 if let Some(clear) = self.clear_env {
                     mirage = mirage.clear_env(clear);
@@ -923,6 +937,12 @@ impl Command {
         match self.init_mode {
             Some(true) => args.push(OsStr::new("--init").to_os_string()),
             Some(false) => args.push(OsStr::new("--no-init").to_os_string()),
+            None => {}
+        }
+
+        match self.root_identity {
+            Some(true) => args.push(OsStr::new("--root").to_os_string()),
+            Some(false) => args.push(OsStr::new("--no-root").to_os_string()),
             None => {}
         }
 

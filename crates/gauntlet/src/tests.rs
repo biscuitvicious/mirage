@@ -807,6 +807,29 @@ fn test_clear_env_option_preserves_rootfs_default() {
     assert_eq!(g.clear_env(false).clear_env, Some(false));
     assert_eq!(g.with_init(true).init_mode, Some(true));
     assert_eq!(g.with_init(false).init_mode, Some(false));
+    assert_eq!(g.root_identity, None);
+    assert!(
+        !args.contains(&"--root".to_string()) && !args.contains(&"--no-root".to_string()),
+        "with_rootfs must leave root_identity unset in CLI args: {args:?}"
+    );
+    let root_args: Vec<String> = g
+        .with_root(true)
+        .run_cmd("/bin/sh")
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(root_args.contains(&"--root".to_string()));
+    let no_root_args: Vec<String> = g
+        .with_root(false)
+        .run_cmd("/bin/sh")
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(no_root_args.contains(&"--no-root".to_string()));
+    assert_eq!(g.with_root(true).root_identity, Some(true));
+    assert_eq!(g.with_root(false).root_identity, Some(false));
 }
 
 #[test]

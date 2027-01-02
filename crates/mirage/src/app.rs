@@ -115,8 +115,8 @@ pub struct Args {
 
     /// Root filesystem layout macro: mount SPEC (directory bind or overlay) at
     /// `/`, wire `/proc`, `/sys:ro` (if present), `/dev`, and ephemeral RW
-    /// `/tmp`, default `workdir` to `/`, and imply `--clear-env` and `--init`
-    /// (override with `--no-init`).
+    /// `/tmp`, default `workdir` to `/`, and imply `--clear-env`, `--init`
+    /// (override with `--no-init`), and `--root` (override with `--no-root`).
     /// User `-m` mounts apply after the macro mounts so overrides always win.
     #[arg(long, value_parser = RootfsValueParser, value_name = "SPEC")]
     rootfs: Option<Mount>,
@@ -159,17 +159,28 @@ pub struct Args {
     #[arg(long, conflicts_with = "init")]
     no_init: bool,
 
+    /// Simulate virtual root identity (`uid=0, gid=0, groups=[0]`).
+    /// Implied by `--rootfs` unless `--no-root` is passed. Explicit
+    /// `--uid`/`--gid` override the individual fields.
+    #[arg(long, conflicts_with = "no_root")]
+    root: bool,
+
+    /// Disable default virtual root identity (keep host UID/GID) even when
+    /// `--rootfs` is set.
+    #[arg(long, conflicts_with = "root")]
+    no_root: bool,
+
     #[arg(short, long)]
     verbose: bool,
 
     #[arg(short = 'w', long)]
     work_dir: Option<OsString>,
 
-    /// Virtual UID for the tracee (default: host UID)
+    /// Virtual UID for the tracee (default: host UID, or 0 under --root/--rootfs)
     #[arg(long, value_name = "UID")]
     uid: Option<u32>,
 
-    /// Virtual GID for the tracee (default: host GID)
+    /// Virtual GID for the tracee (default: host GID, or 0 under --root/--rootfs)
     #[arg(long, value_name = "GID")]
     gid: Option<u32>,
 
@@ -307,7 +318,16 @@ where
 }
 
 fn build_identity(args: &Args) -> IdentityConfig {
-    let mut identity = IdentityConfig::from_host();
+    let use_root = if args.no_root {
+        false
+    } else {
+        args.root || args.rootfs.is_some()
+    };
+    let mut identity = if use_root {
+        IdentityConfig::root()
+    } else {
+        IdentityConfig::from_host()
+    };
     if let Some(uid) = args.uid {
         identity.uid = uid;
         identity.euid = uid;
@@ -716,6 +736,70 @@ mod tests {
 
         let err =
             Args::try_parse_from(["mirage", "--init", "--no-init", "--", "/bin/sh"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_cli_root_and_no_root_identity_resolution() {
+        let host = IdentityConfig::from_host();
+
+        let default_args = Args::parse_from(["mirage", "--", "/bin/sh"]);
+        assert!(!default_args.root);
+        assert!(!default_args.no_root);
+        assert_eq!(build_identity(&default_args), host);
+
+        let root_args = Args::parse_from(["mirage", "--root", "--", "/bin/sh"]);
+        assert!(root_args.root);
+        let id = build_identity(&root_args);
+        assert_eq!((id.uid, id.euid, id.ruid, id.suid), (0, 0, 0, 0));
+        assert_eq!((id.gid, id.egid, id.rgid, id.sgid), (0, 0, 0, 0));
+        assert_eq!(id.groups, vec![0]);
+
+        let no_root_args = Args::parse_from(["mirage", "--no-root", "--", "/bin/sh"]);
+        assert!(no_root_args.no_root);
+        assert_eq!(build_identity(&no_root_args), host);
+
+        let rootfs_args = Args::parse_from(["mirage", "--rootfs", "/tmp", "--", "/bin/sh"]);
+        let id = build_identity(&rootfs_args);
+        assert_eq!((id.uid, id.gid, id.groups.as_slice()), (0, 0, &[0][..]));
+
+        let rootfs_no_root =
+            Args::parse_from(["mirage", "--rootfs", "/tmp", "--no-root", "--", "/bin/sh"]);
+        assert_eq!(build_identity(&rootfs_no_root), host);
+
+        let root_uid = Args::parse_from(["mirage", "--root", "--uid", "123", "--", "/bin/sh"]);
+        let id = build_identity(&root_uid);
+        assert_eq!((id.uid, id.euid, id.ruid, id.suid), (123, 123, 123, 123));
+        assert_eq!((id.gid, id.groups.as_slice()), (0, &[0][..]));
+
+        let root_gid = Args::parse_from(["mirage", "--root", "--gid", "456", "--", "/bin/sh"]);
+        let id = build_identity(&root_gid);
+        assert_eq!((id.uid, id.gid, id.groups.as_slice()), (0, 456, &[456][..]));
+
+        let rootfs_uid = Args::parse_from([
+            "mirage", "--rootfs", "/tmp", "--uid", "789", "--", "/bin/sh",
+        ]);
+        let id = build_identity(&rootfs_uid);
+        assert_eq!((id.uid, id.gid, id.groups.as_slice()), (789, 0, &[0][..]));
+
+        let rootfs_no_root_uid = Args::parse_from([
+            "mirage",
+            "--rootfs",
+            "/tmp",
+            "--no-root",
+            "--uid",
+            "789",
+            "--",
+            "/bin/sh",
+        ]);
+        let id = build_identity(&rootfs_no_root_uid);
+        assert_eq!(
+            (id.uid, id.gid, id.groups.as_slice()),
+            (789, host.gid, host.groups.as_slice())
+        );
+
+        let err =
+            Args::try_parse_from(["mirage", "--root", "--no-root", "--", "/bin/sh"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

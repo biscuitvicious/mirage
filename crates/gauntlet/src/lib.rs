@@ -505,7 +505,7 @@ impl GauntletTemp {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Gauntlet {
     pub mounts: Vec<Mount>,
     pub rootfs: Option<Mount>,
@@ -523,6 +523,7 @@ pub struct Gauntlet {
     pub execution: Execution,
     pub seccomp: bool,
     pub init_mode: Option<bool>,
+    pub root_identity: Option<bool>,
     pub clear_env: Option<bool>,
 }
 
@@ -554,6 +555,7 @@ impl Gauntlet {
             execution: Execution::default(),
             seccomp: true,
             init_mode: None,
+            root_identity: None,
             clear_env: None,
         }
     }
@@ -647,73 +649,64 @@ impl Gauntlet {
     }
 
     fn clone_with(&self, mounts: Vec<Mount>) -> Self {
-        Self {
-            mounts,
-            rootfs: self.rootfs.clone(),
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            mkdir: self.mkdir,
-            uid: self.uid,
-            gid: self.gid,
-            hostname: self.hostname.clone(),
-            domainname: self.domainname.clone(),
-            inherit_fds: self.inherit_fds.clone(),
-            timeout: self.timeout,
-            execution: self.execution,
-            seccomp: self.seccomp,
-            init_mode: self.init_mode,
-            clear_env: self.clear_env,
-        }
+        let mut g = self.clone();
+        g.mounts = mounts;
+        g
     }
 
     /// Set a guest environment variable (accepts owned or borrowed string-likes).
     pub fn with_env(&self, key: impl Into<OsString>, val: impl Into<OsString>) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.envs.insert(key.into(), val.into());
         g
     }
 
     /// Create missing host mount directories on startup (`--mkdir` / `-p`).
     pub fn with_mkdir(&self, mkdir: bool) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.mkdir = mkdir;
         g
     }
 
     /// Set the virtual UID seen by the guest (`--uid`).
     pub fn with_uid(&self, uid: u32) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.uid = Some(uid);
         g
     }
 
     /// Set the virtual GID seen by the guest (`--gid`).
     pub fn with_gid(&self, gid: u32) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.gid = Some(gid);
         g
     }
 
     /// Set the virtual hostname seen by the guest (`--hostname`).
     pub fn with_hostname(&self, hostname: impl Into<OsString>) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.hostname = Some(hostname.into());
         g
     }
 
     /// Set the virtual NIS domainname seen by the guest (`--domainname`).
     pub fn with_domainname(&self, domainname: impl Into<OsString>) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.domainname = Some(domainname.into());
         g
     }
 
     /// Enable or disable `--init` mode (coherent PID namespace virtualization).
     pub fn with_init(&self, init: bool) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.init_mode = Some(init);
+        g
+    }
+
+    /// Enable or disable virtual root identity (`--root` / `--no-root`).
+    pub fn with_root(&self, root: bool) -> Self {
+        let mut g = self.clone();
+        g.root_identity = Some(root);
         g
     }
 
@@ -728,7 +721,7 @@ impl Gauntlet {
 
     /// Configure the `--rootfs` layout macro with an explicit root [`Mount`] or [`MountSpec`].
     pub fn with_rootfs_mount(&self, root: impl Into<MountSpec>) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.rootfs = Some(root.into().materialize(&self.tmp));
         g
     }
@@ -784,14 +777,14 @@ impl Gauntlet {
 
     /// Inherit an open FD into the guest (for in-guest closures).
     pub fn with_inherit_fd(&self, fd: std::os::unix::io::RawFd) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.inherit_fds.push(fd);
         g
     }
 
     /// Set the default command timeout in seconds.
     pub fn with_timeout(&self, seconds: u64) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.timeout = Some(Duration::from_secs(seconds));
         g
     }
@@ -806,6 +799,9 @@ impl Gauntlet {
             .mkdir(self.mkdir);
         if let Some(init) = self.init_mode {
             mirage = mirage.init(init);
+        }
+        if let Some(root) = self.root_identity {
+            mirage = mirage.root(root);
         }
         if let Some(clear) = self.clear_env {
             mirage = mirage.clear_env(clear);
@@ -842,27 +838,27 @@ impl Gauntlet {
 
     /// Start guest commands with a clean environment (`--clear-env`).
     pub fn clear_env(&self, clear: bool) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.clear_env = Some(clear);
         g
     }
 
     pub fn bpf_off(&self) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.seccomp = false;
         g
     }
 
     /// Run commands through the embedded library backend (`Mirage::run`).
     pub fn via_library(&self) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.execution = Execution::Library;
         g
     }
 
     /// Run commands through the CLI binary backend (default).
     pub fn via_binary(&self) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.execution = Execution::Binary;
         g
     }
@@ -901,11 +897,11 @@ impl Gauntlet {
 
     pub fn with_keep_tmp_dir(&self) -> Self {
         self.tmp.keep();
-        self.clone_with(self.mounts.clone())
+        self.clone()
     }
 
     pub fn with_workdir(&self, dir: impl Into<OsString>) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
+        let mut g = self.clone();
         g.workdir = Some(dir.into());
         g
     }

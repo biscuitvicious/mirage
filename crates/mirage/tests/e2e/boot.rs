@@ -65,7 +65,6 @@ tty1::respawn:/sbin/getty 38400 tty1
 
     let child = Mirage::new()
         .rootfs(&alpine_path)
-        .uid(0)
         .hostname("alpine-boot")
         .seccomp(seccomp)
         .console_pty(&pty)?
@@ -92,7 +91,7 @@ tty1::respawn:/sbin/getty 38400 tty1
     );
 
     pty.write_all_input(
-        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && echo id_\"\"ok\n",
+        b"test -r /dev/tty && test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test \"$(uname -n)\" = alpine-boot && echo id_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "id_ok", Duration::from_secs(5)),
@@ -206,7 +205,6 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
 
     let child = Mirage::new()
         .rootfs_mount(root_overlay)
-        .uid(0)
         .hostname(&hostname)
         .env("container=lxc")
         .seccomp(true)
@@ -228,7 +226,7 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
     // Stock Incus/LXC images call sethostname(2) from /etc/hostname during boot
     // (e.g. LXCNAME/LXC_NAME), so verify uid 0 and a non-empty virtual hostname.
     pty.write_all_input(
-        b"test \"$(id -u)\" -eq 0 && test -n \"$(uname -n)\" && echo boot_id_\"\"ok\n",
+        b"test \"$(id -u)\" -eq 0 && test \"$(id -g)\" -eq 0 && test -n \"$(uname -n)\" && echo boot_id_\"\"ok\n",
     )?;
     assert!(
         read_pty_until(&pty, &mut out, "boot_id_ok", Duration::from_secs(10)),

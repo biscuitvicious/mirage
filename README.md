@@ -36,11 +36,11 @@ Mirage ships as both a CLI binary and an embeddable Rust library.
 ## Quick Start
 
 ```bash
-# Run a shell inside an Alpine rootfs (wires /proc, /sys:ro, /sys/fs/cgroup, /dev, ephemeral /tmp, clean env, and --init PID 1; pass --no-init to keep host PIDs)
+# Run a shell inside an Alpine rootfs (wires /proc, /sys:ro, /sys/fs/cgroup, /dev, ephemeral /tmp, clean env, --init PID 1, and --root uid/gid 0; pass --no-init / --no-root to opt out)
 mirage --rootfs ./alpine -- /bin/ash
 
 # Boot a Linux rootfs as PID 1 into an interactive login console (Alpine, Ubuntu, Fedora, Arch, Void)
-mirage --rootfs ./alpine --console --uid 0 -- /sbin/init
+mirage --rootfs ./alpine --console -- /sbin/init
 
 # Mount a host directory read-only into the guest
 mirage -m ./data:/data:ro -- ls /data
@@ -223,8 +223,9 @@ Options:
                             bind or overlay) at `/`, wire `/proc`, `/sys:ro`
                             (if present), `/sys/fs/cgroup`, `/dev`, and
                             ephemeral RW `/tmp`, default `workdir` to `/`, and
-                            imply `--clear-env` and `--init` (override with
-                            `--no-init`). User `-m` mounts apply after macro
+                            imply `--clear-env`, `--init` (override with
+                            `--no-init`), and `--root` (override with
+                            `--no-root`). User `-m` mounts apply after macro
                             mounts so overrides always win
   -p, --mkdir               Create host mount directories if they don't exist
   -i, --clear-env           Start with a clean environment (only default PATH
@@ -240,10 +241,17 @@ Options:
                             by `--rootfs` unless `--no-init` is passed)
       --no-init             Disable `--init` mode (keep host PIDs) even when
                             `--rootfs` is set
+      --root                Simulate virtual root identity (`uid=0, gid=0,
+                            groups=[0]`). Implied by `--rootfs` unless
+                            `--no-root` is passed
+      --no-root             Disable default virtual root identity (keep host
+                            UID/GID) even when `--rootfs` is set
   -v, --verbose             Verbose output
   -w, --work-dir <DIR>      Working directory inside the guest
-      --uid <UID>           Virtual UID (default: host UID)
-      --gid <GID>           Virtual GID (default: host GID)
+      --uid <UID>           Virtual UID (default: host UID, or 0 under
+                            `--root`/`--rootfs`)
+      --gid <GID>           Virtual GID (default: host GID, or 0 under
+                            `--root`/`--rootfs`)
       --hostname <NAME>     Virtual host name (default: localhost)
       --domainname <NAME>   Virtual NIS domain name (default: the host's)
   -h, --help                Print help

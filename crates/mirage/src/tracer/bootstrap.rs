@@ -374,7 +374,11 @@ pub struct Mirage {
     stderr: Stdio,
     seccomp: bool,
     init_mode: Option<bool>,
-    identity: IdentityConfig,
+    root_identity: Option<bool>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    hostname: OsString,
+    domainname: Option<OsString>,
     inherit_fds: Vec<RawFd>,
     stdin_fd: Option<RawFd>,
     stdout_fd: Option<RawFd>,
@@ -398,7 +402,11 @@ impl Mirage {
             stderr: Stdio::Inherit,
             seccomp: true,
             init_mode: None,
-            identity: IdentityConfig::from_host(),
+            root_identity: None,
+            uid: None,
+            gid: None,
+            hostname: OsString::from(crate::config::DEFAULT_HOSTNAME),
+            domainname: None,
             stdin_fd: None,
             stdout_fd: None,
             stderr_fd: None,
@@ -422,9 +430,10 @@ impl Mirage {
 
     /// Mount a host directory at `/` via the `--rootfs` layout macro:
     /// automatically wires `/proc`, `/sys:ro` (if present), `/dev`, and an
-    /// ephemeral RW `/tmp`, sets default `workdir` to `/`, and defaults both
-    /// `clear_env` and `init` (`--init` mode) to `true` (unless overridden by
-    /// [`Self::clear_env`] / [`Self::init`]).
+    /// ephemeral RW `/tmp`, sets default `workdir` to `/`, and defaults
+    /// `clear_env`, `init` (`--init` mode), and `root` (`uid=0, gid=0`) to
+    /// `true` (unless overridden by [`Self::clear_env`] / [`Self::init`] /
+    /// [`Self::root`] / [`Self::uid`] / [`Self::gid`]).
     /// User [`Self::mount`] entries are appended last so overrides always win.
     pub fn rootfs(mut self, host: impl Into<PathBuf>) -> Self {
         self.rootfs = Some(Mount::Bind {
@@ -573,22 +582,25 @@ impl Mirage {
         self
     }
 
-    /// Virtual UID for the guest (default: host UID).
-    pub fn uid(mut self, uid: u32) -> Self {
-        self.identity.uid = uid;
-        self.identity.euid = uid;
-        self.identity.ruid = uid;
-        self.identity.suid = uid;
+    /// Enable or disable virtual root identity (`--root`: `uid=0, gid=0, groups=[0]`).
+    /// Defaults to `false`, or `true` when [`Self::rootfs`]/[`Self::rootfs_mount`]
+    /// is configured. Explicit [`Self::uid`]/[`Self::gid`] override individual fields.
+    pub fn root(mut self, root: bool) -> Self {
+        self.root_identity = Some(root);
         self
     }
 
-    /// Virtual GID for the guest (default: host GID).
+    /// Virtual UID for the guest (default: host UID, or `0` under
+    /// [`Self::root`]/[`Self::rootfs`]).
+    pub fn uid(mut self, uid: u32) -> Self {
+        self.uid = Some(uid);
+        self
+    }
+
+    /// Virtual GID for the guest (default: host GID, or `0` under
+    /// [`Self::root`]/[`Self::rootfs`]).
     pub fn gid(mut self, gid: u32) -> Self {
-        self.identity.gid = gid;
-        self.identity.egid = gid;
-        self.identity.rgid = gid;
-        self.identity.sgid = gid;
-        self.identity.groups = vec![gid];
+        self.gid = Some(gid);
         self
     }
 
@@ -607,7 +619,7 @@ impl Mirage {
             !hostname.as_bytes().contains(&0),
             "virtual hostname must not contain interior NUL bytes"
         );
-        self.identity.hostname = hostname;
+        self.hostname = hostname;
         self
     }
 
@@ -626,7 +638,7 @@ impl Mirage {
             !domainname.as_bytes().contains(&0),
             "virtual domainname must not contain interior NUL bytes"
         );
-        self.identity.domainname = Some(domainname);
+        self.domainname = Some(domainname);
         self
     }
 
@@ -812,6 +824,27 @@ impl Mirage {
     fn into_options(self, cmd: OsString, args: Vec<OsString>) -> BootstrapOptions {
         let clear_env = self.clear_env.unwrap_or(self.rootfs.is_some());
         let init_mode = self.init_mode.unwrap_or(self.rootfs.is_some());
+        let use_root = self.root_identity.unwrap_or(self.rootfs.is_some());
+        let mut identity = if use_root {
+            IdentityConfig::root()
+        } else {
+            IdentityConfig::from_host()
+        };
+        if let Some(uid) = self.uid {
+            identity.uid = uid;
+            identity.euid = uid;
+            identity.ruid = uid;
+            identity.suid = uid;
+        }
+        if let Some(gid) = self.gid {
+            identity.gid = gid;
+            identity.egid = gid;
+            identity.rgid = gid;
+            identity.sgid = gid;
+            identity.groups = vec![gid];
+        }
+        identity.hostname = self.hostname;
+        identity.domainname = self.domainname;
         let (mut stdin_fd, mut stdout_fd, mut stderr_fd) =
             (self.stdin_fd, self.stdout_fd, self.stderr_fd);
         if let Some(slave) = &self.console_slave
@@ -846,7 +879,7 @@ impl Mirage {
             init_mode,
             console_session: self.console_slave.is_some(),
             console_claim_ctty: self.console_claim_ctty,
-            identity: self.identity,
+            identity,
             stdin_fd,
             stdout_fd,
             stderr_fd,

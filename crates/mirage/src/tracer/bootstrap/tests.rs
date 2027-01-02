@@ -1474,3 +1474,83 @@ fn test_mirage_rootfs_clear_env_matrix() {
             .init_mode
     );
 }
+
+#[test]
+fn test_mirage_root_identity_matrix() {
+    let host = IdentityConfig::from_host();
+    let root = IdentityConfig::root();
+
+    assert_eq!(
+        Mirage::new().into_options("c".into(), vec![]).identity,
+        host
+    );
+    assert_eq!(
+        Mirage::new()
+            .root(true)
+            .into_options("c".into(), vec![])
+            .identity,
+        root
+    );
+    assert_eq!(
+        Mirage::new()
+            .root(false)
+            .into_options("c".into(), vec![])
+            .identity,
+        host
+    );
+    assert_eq!(
+        Mirage::new()
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![])
+            .identity,
+        root
+    );
+    assert_eq!(
+        Mirage::new()
+            .rootfs("/alpine")
+            .root(false)
+            .into_options("c".into(), vec![])
+            .identity,
+        host
+    );
+    assert_eq!(
+        Mirage::new()
+            .root(false)
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![])
+            .identity,
+        host
+    );
+
+    for opts in [
+        Mirage::new()
+            .uid(123)
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![]),
+        Mirage::new()
+            .rootfs("/alpine")
+            .uid(123)
+            .into_options("c".into(), vec![]),
+    ] {
+        let id = opts.identity;
+        assert_eq!((id.uid, id.euid, id.ruid, id.suid), (123, 123, 123, 123));
+        assert_eq!((id.gid, id.egid, id.rgid, id.sgid), (0, 0, 0, 0));
+        assert_eq!(id.groups, vec![0]);
+    }
+
+    for opts in [
+        Mirage::new()
+            .gid(456)
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![]),
+        Mirage::new()
+            .root(true)
+            .gid(456)
+            .into_options("c".into(), vec![]),
+    ] {
+        let id = opts.identity;
+        assert_eq!((id.uid, id.euid, id.ruid, id.suid), (0, 0, 0, 0));
+        assert_eq!((id.gid, id.egid, id.rgid, id.sgid), (456, 456, 456, 456));
+        assert_eq!(id.groups, vec![456]);
+    }
+}
