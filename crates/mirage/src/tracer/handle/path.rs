@@ -985,6 +985,60 @@ fn auto_resolve_path_arg(
 
     let resolved = match resolved {
         Ok(r) => r,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem
+                && def.is_open()
+                && matches!(effective_intent, Intent::Write | Intent::Create)
+                && !open_info.is_tmpfile() =>
+        {
+            // Linux `may_open`/`inode_permission` allows opening existing special
+            // files (`S_IFCHR`/`S_IFBLK`/`S_IFIFO`/`S_IFSOCK`, e.g. `/dev/null`)
+            // for writing even on a read-only mount.
+            let read_res = if use_openat2_resolve {
+                let how = open_info.how.unwrap();
+                thread.vfs_view().resolve_with_flags(
+                    &original_path,
+                    &base_dir,
+                    Intent::Read,
+                    links,
+                    how.resolve,
+                )
+            } else {
+                thread
+                    .vfs_view()
+                    .resolve(&guest_path_input, Intent::Read, links, &resolve_base)
+            };
+            let special_ok = read_res
+                .as_ref()
+                .ok()
+                .filter(|r| !r.is_virtual())
+                .and_then(|r| {
+                    let hp = r.host_path()?;
+                    let meta = if links == Links::Stop {
+                        fs::symlink_metadata(hp).ok()?
+                    } else {
+                        fs::metadata(hp).ok()?
+                    };
+                    use std::os::unix::fs::MetadataExt;
+                    let vfs = thread.vfs_view();
+                    if is_special_file_mode(meta.mode())
+                        || (vfs.has_virtual_unix_sockets()
+                            && vfs.is_virtual_unix_socket(meta.dev(), meta.ino()))
+                    {
+                        Some(())
+                    } else {
+                        None
+                    }
+                });
+            if special_ok.is_some() {
+                read_res.unwrap()
+            } else {
+                debug!(?guest_path_input, error = ?e, "VFS resolve error, suppressing with errno");
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+        }
         Err(e) => {
             debug!(?guest_path_input, error = ?e, "VFS resolve error, suppressing with errno");
             let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -1111,17 +1165,23 @@ fn auto_resolve_path_arg(
                 Err(e) => Err(e.into_nix()),
                 Ok(meta) => {
                     use std::os::unix::fs::MetadataExt;
-                    let is_ro = thread
-                        .vfs_view()
-                        .is_read_only(&guest_path, &cwd)
-                        .unwrap_or(false);
+                    let vfs = thread.vfs_view();
+                    let is_ro = vfs.is_read_only(&guest_path, &cwd).unwrap_or(false);
+                    let file_mode = if vfs.has_virtual_unix_sockets()
+                        && vfs.is_virtual_unix_socket(meta.dev(), meta.ino())
+                    {
+                        (meta.mode() & 0o7777) | libc::S_IFSOCK
+                    } else {
+                        meta.mode()
+                    };
+                    drop(vfs);
                     let id = thread.env.identity.lock().clone();
                     evaluate_access_permissions(
                         mode,
                         flags,
                         meta.is_dir(),
                         is_ro,
-                        meta.mode(),
+                        file_mode,
                         meta.uid(),
                         meta.gid(),
                         &id,
@@ -1520,11 +1580,24 @@ fn auto_resolve_path_arg(
 /// Portable Linux `AT_EACCESS` (`0x200`, absent from Android Bionic `libc`).
 pub(super) const LINUX_AT_EACCESS: i32 = 0x200;
 
+/// Returns `true` for special inode types (`S_IFCHR`, `S_IFBLK`, `S_IFIFO`,
+/// `S_IFSOCK`) where Linux `may_open`/`inode_permission` permits write opens
+/// and `access(W_OK)` even on a read-only mount.
+#[allow(clippy::unnecessary_cast)]
+fn is_special_file_mode(file_mode: u32) -> bool {
+    let fmt = file_mode & libc::S_IFMT as u32;
+    fmt == libc::S_IFCHR as u32
+        || fmt == libc::S_IFBLK as u32
+        || fmt == libc::S_IFIFO as u32
+        || fmt == libc::S_IFSOCK as u32
+}
+
 /// Evaluates Linux `access(2)` / `faccessat(2)` / `faccessat2(2)` permission
 /// checks against `VirtualIdentity` (`ruid`/`rgid` by default, `euid`/`egid`
 /// when `AT_EACCESS` is set) and VFS mount writability (`EROFS` for `W_OK` on
-/// read-only mounts, Linux root `uid == 0` `CAP_DAC_OVERRIDE` rules including
-/// requiring at least one execute bit for `X_OK` on non-directories).
+/// read-only mounts except special inodes matching `is_special_file_mode`, and
+/// Linux root `uid == 0` `CAP_DAC_OVERRIDE` rules including requiring at least
+/// one execute bit for `X_OK` on non-directories).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_access_permissions(
     mode: i32,
@@ -1539,7 +1612,7 @@ pub(super) fn evaluate_access_permissions(
     if mode == libc::F_OK {
         return Ok(());
     }
-    if (mode & libc::W_OK) != 0 && is_ro {
+    if (mode & libc::W_OK) != 0 && is_ro && !is_special_file_mode(file_mode) {
         return Err(Errno::EROFS);
     }
 
@@ -2255,5 +2328,56 @@ mod tests {
             evaluate_access_permissions(libc::X_OK, 0, false, false, 0o004, 9999, 9999, &id),
             Err(Errno::EACCES)
         );
+        // Special files bypass EROFS for W_OK on read-only mounts (subject to DAC).
+        #[allow(clippy::unnecessary_cast)]
+        for special_fmt in [
+            libc::S_IFCHR as u32,
+            libc::S_IFBLK as u32,
+            libc::S_IFIFO as u32,
+            libc::S_IFSOCK as u32,
+        ] {
+            assert_eq!(
+                evaluate_access_permissions(
+                    libc::W_OK,
+                    0,
+                    false,
+                    true,
+                    special_fmt | 0o666,
+                    9999,
+                    9999,
+                    &id
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                evaluate_access_permissions(
+                    libc::W_OK,
+                    0,
+                    false,
+                    true,
+                    special_fmt | 0o444,
+                    9999,
+                    9999,
+                    &id
+                ),
+                Err(Errno::EACCES)
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        for ro_fmt in [libc::S_IFREG as u32, libc::S_IFDIR as u32] {
+            assert_eq!(
+                evaluate_access_permissions(
+                    libc::W_OK,
+                    0,
+                    ro_fmt == libc::S_IFDIR as u32,
+                    true,
+                    ro_fmt | 0o777,
+                    1000,
+                    1000,
+                    &id
+                ),
+                Err(Errno::EROFS)
+            );
+        }
     }
 }

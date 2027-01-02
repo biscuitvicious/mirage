@@ -71,6 +71,7 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             .chain(files.dir_sessions.keys())
             .chain(files.mount_api_fds.keys())
             .chain(files.refreshable_virtual_files.keys())
+            .chain(files.virtual_epoll_watches.keys())
             .copied()
             .filter(|&fd| fd >= first && fd <= last)
             .collect();
@@ -87,6 +88,7 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             .chain(files.dir_sessions.keys())
             .chain(files.mount_api_fds.keys())
             .chain(files.refreshable_virtual_files.keys())
+            .chain(files.virtual_epoll_watches.keys())
             .copied()
             .filter(|&fd| fd >= first && fd <= last)
             .collect();

@@ -2275,3 +2275,173 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
     );
     Ok(())
 }
+
+/// Virtualizes `epoll_ctl` on pollable virtual `/proc` FDs
+/// (`/proc/sys/kernel/{hostname,domainname}`, `/proc/**/mounts`,
+/// `/proc/**/mountinfo`) so daemons like Arch `systemd-journald` do not abort
+/// with `EPERM` when registering their hostname watch fd with epoll, while
+/// preserving `EPERM` for regular files and full epoll error semantics.
+#[apply(gauntlet_lib_test)]
+fn test_epoll_ctl_virtual_proc_fds(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let ep_dir = gauntlet.tmp.create_dir("ep_dir");
+    fs::write(ep_dir.join("reg.txt"), b"regular")?;
+    let gauntlet = gauntlet
+        .with_init(true)
+        .with_root(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/ep_dir").rw().host(&ep_dir));
+
+    gauntlet_probe!(&gauntlet, |p| {
+        let expect_rc0 = |p: &mut Probe, label: &str, rc: i32| {
+            if rc != 0 {
+                p.fail(format!(
+                    "{label}: expected 0, got {rc} (err={})",
+                    p.last_errno()
+                ));
+            }
+        };
+        let expect_errno = |p: &mut Probe, label: &str, rc: i32, expected: i32| {
+            let err = p.last_errno();
+            if rc != -1 || err != expected {
+                p.fail(format!(
+                    "{label}: expected (-1, {expected}), got ({rc}, {err})"
+                ));
+            }
+        };
+
+        let hfd = unsafe {
+            libc::open(
+                c"/proc/sys/kernel/hostname".as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        let hfd_rw = unsafe {
+            libc::open(
+                c"/proc/sys/kernel/hostname".as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC,
+            )
+        };
+        let mfd = unsafe {
+            libc::open(
+                c"/proc/self/mountinfo".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        let regfd = unsafe {
+            libc::open(
+                c"/ep_dir/reg.txt".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(hfd >= 0 && hfd_rw >= 0 && mfd >= 0 && regfd >= 0 && epfd >= 0);
+
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLERR as u32,
+            u64: 1,
+        };
+
+        // ADD succeeds for RO hostname, RW hostname, and mountinfo.
+        expect_rc0(&mut p, "ADD hostname RO", unsafe {
+            libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, hfd, &mut ev)
+        });
+        expect_errno(
+            &mut p,
+            "duplicate ADD hostname RO",
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, hfd, &mut ev) },
+            libc::EEXIST,
+        );
+        expect_rc0(&mut p, "MOD hostname RO", unsafe {
+            libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, hfd, &mut ev)
+        });
+        expect_rc0(&mut p, "ADD hostname RW", unsafe {
+            libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, hfd_rw, &mut ev)
+        });
+        expect_rc0(&mut p, "ADD mountinfo", unsafe {
+            libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, mfd, &mut ev)
+        });
+
+        // dup(epfd) shares the virtual watch set.
+        let epfd2 = unsafe { libc::dup(epfd) };
+        assert!(epfd2 >= 0);
+        expect_errno(
+            &mut p,
+            "ADD via dup(epfd) sees existing watch",
+            unsafe { libc::epoll_ctl(epfd2, libc::EPOLL_CTL_ADD, hfd, &mut ev) },
+            libc::EEXIST,
+        );
+        expect_rc0(&mut p, "DEL via dup(epfd)", unsafe {
+            libc::epoll_ctl(epfd2, libc::EPOLL_CTL_DEL, hfd, std::ptr::null_mut())
+        });
+        expect_errno(
+            &mut p,
+            "DEL absent on original epfd",
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, hfd, std::ptr::null_mut()) },
+            libc::ENOENT,
+        );
+        expect_errno(
+            &mut p,
+            "MOD absent on original epfd",
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, hfd, &mut ev) },
+            libc::ENOENT,
+        );
+        unsafe { libc::close(epfd2) };
+
+        // Non-epoll epfd and self-watch return EINVAL.
+        expect_errno(
+            &mut p,
+            "regular fd as epfd",
+            unsafe { libc::epoll_ctl(regfd, libc::EPOLL_CTL_ADD, hfd, &mut ev) },
+            libc::EINVAL,
+        );
+        expect_errno(
+            &mut p,
+            "hostname fd as epfd",
+            unsafe { libc::epoll_ctl(hfd, libc::EPOLL_CTL_ADD, hfd, &mut ev) },
+            libc::EINVAL,
+        );
+
+        // Regular files must still fail EPERM; NULL event on ADD fails EFAULT; bad op fails EINVAL.
+        expect_errno(
+            &mut p,
+            "regular file still EPERM",
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, regfd, &mut ev) },
+            libc::EPERM,
+        );
+        expect_errno(
+            &mut p,
+            "NULL event on ADD",
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, mfd, std::ptr::null_mut()) },
+            libc::EFAULT,
+        );
+        expect_errno(
+            &mut p,
+            "invalid op 99",
+            unsafe { libc::epoll_ctl(epfd, 99, mfd, &mut ev) },
+            libc::EINVAL,
+        );
+
+        // Closing a watched fd removes it so a reused fd number can be re-added.
+        unsafe { libc::close(hfd_rw) };
+        let hfd_reused = unsafe {
+            libc::open(
+                c"/proc/sys/kernel/hostname".as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(hfd_reused >= 0);
+        p.expect_eq("reused fd number", hfd_reused, hfd_rw);
+        expect_rc0(&mut p, "re-ADD reused hostname fd", unsafe {
+            libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, hfd_reused, &mut ev)
+        });
+
+        unsafe {
+            libc::close(hfd_reused);
+            libc::close(hfd);
+            libc::close(mfd);
+            libc::close(regfd);
+            libc::close(epfd);
+        }
+    })?;
+    Ok(())
+}

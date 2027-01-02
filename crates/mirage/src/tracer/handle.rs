@@ -351,6 +351,9 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         dup | dup2 | dup3 => {
             dup::track_exit(thread, &syscall);
         }
+        epoll_ctl => {
+            fd::epoll_ctl_exit(thread, &mut syscall)?;
+        }
         fcntl => {
             dup::fcntl_track_exit(thread, &syscall);
             if init_mode {

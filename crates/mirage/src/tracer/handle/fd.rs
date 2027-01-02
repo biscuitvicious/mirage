@@ -13,7 +13,7 @@ use tracing::debug;
 use unicat::ffi::{CStringResultExt, TryToCRope};
 use util::err::IntoNixErrno;
 
-use crate::tracee::registers::EntryStop;
+use crate::tracee::registers::{EntryStop, ExitStop};
 
 use crate::{
     registry::{
@@ -474,4 +474,179 @@ pub(super) fn enforce_fd_write_policy(
     }
 
     Ok(ControlFlow::Continue(()))
+}
+
+/// Returns `true` for virtual `/proc` paths that are pollable in real Linux
+/// (`epoll_ctl` accepts them) even though Mirage backs them with a `memfd` or
+/// temporary regular file.
+pub(super) fn is_pollable_virtual_proc_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if matches!(
+        bytes,
+        b"/proc/sys/kernel/hostname" | b"/proc/sys/kernel/domainname" | b"/proc/mounts"
+    ) {
+        return true;
+    }
+    let Some(rest) = bytes.strip_prefix(b"/proc/") else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = rest.split(|&b| b == b'/').collect();
+    let is_tid_seg = |seg: &[u8]| {
+        seg == b"self"
+            || seg == b"thread-self"
+            || (!seg.is_empty() && seg.iter().all(|b| b.is_ascii_digit()))
+    };
+    let is_mount_file = |seg: &[u8]| seg == b"mounts" || seg == b"mountinfo";
+    match parts.as_slice() {
+        [tid, file] => is_tid_seg(tid) && is_mount_file(file),
+        [tid, b"task", sub_tid, file] => {
+            is_tid_seg(tid)
+                && !sub_tid.is_empty()
+                && sub_tid.iter().all(|b| b.is_ascii_digit())
+                && is_mount_file(file)
+        }
+        _ => false,
+    }
+}
+
+/// Virtualizes `epoll_ctl(2)` on pollable virtual `/proc` FDs whose kernel
+/// backing is a regular file or `memfd` (so the kernel returned `EPERM`),
+/// preserving Linux epoll semantics (`EEXIST`/`ENOENT`/`EINVAL`) and leaving
+/// genuine regular-file `EPERM` errors untouched.
+pub(super) fn epoll_ctl_exit(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<()> {
+    if syscall.result != Err(Errno::EPERM) {
+        return Ok(());
+    }
+
+    let epfd = syscall.args[0];
+    let op = syscall.args[1] as i32;
+    let fd = syscall.args[2];
+
+    let mut files = thread.env.files.lock();
+    let Some(guest_path) = files.fd_paths.get(&fd) else {
+        return Ok(());
+    };
+    if !is_pollable_virtual_proc_path(guest_path) {
+        return Ok(());
+    }
+    let is_virtualized_backing = files.synthetic_fds.contains(&fd)
+        || files.refreshable_virtual_files.contains_key(&fd)
+        || matches!(
+            guest_path.as_os_str().as_bytes(),
+            b"/proc/sys/kernel/hostname" | b"/proc/sys/kernel/domainname"
+        );
+    if !is_virtualized_backing {
+        return Ok(());
+    }
+
+    let is_epoll_fd = if epfd == fd {
+        false
+    } else {
+        match fs::read_link(format!("/proc/{}/fd/{epfd}", thread.pid.as_raw())) {
+            Ok(target) => target
+                .as_os_str()
+                .as_bytes()
+                .windows(b"eventpoll".len())
+                .any(|w| w == b"eventpoll"),
+            Err(_) => !files.fd_paths.contains_key(&epfd),
+        }
+    };
+
+    let res = if !is_epoll_fd {
+        Err(Errno::EINVAL)
+    } else {
+        match op {
+            libc::EPOLL_CTL_ADD => {
+                let set = files.virtual_epoll_watches.entry(epfd).or_insert_with(|| {
+                    crate::tracer::shared::Shared::new(std::collections::HashSet::new())
+                });
+                if set.lock().insert(fd) {
+                    Ok(0)
+                } else {
+                    Err(Errno::EEXIST)
+                }
+            }
+            libc::EPOLL_CTL_MOD => {
+                if files
+                    .virtual_epoll_watches
+                    .get(&epfd)
+                    .is_some_and(|s| s.lock().contains(&fd))
+                {
+                    Ok(0)
+                } else {
+                    Err(Errno::ENOENT)
+                }
+            }
+            libc::EPOLL_CTL_DEL => {
+                if files
+                    .virtual_epoll_watches
+                    .get(&epfd)
+                    .is_some_and(|s| s.lock().remove(&fd))
+                {
+                    Ok(0)
+                } else {
+                    Err(Errno::ENOENT)
+                }
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    };
+    drop(files);
+
+    debug!(
+        epfd,
+        op,
+        fd,
+        ?res,
+        "Virtualized epoll_ctl on pollable /proc FD"
+    );
+    let regs = thread.tracee.registers.load::<ExitStop>()?;
+    regs.with(|r| r.result = res)?;
+    syscall.result = res;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_pollable_virtual_proc_path() {
+        for ok in [
+            "/proc/sys/kernel/hostname",
+            "/proc/sys/kernel/domainname",
+            "/proc/mounts",
+            "/proc/self/mounts",
+            "/proc/thread-self/mounts",
+            "/proc/123/mounts",
+            "/proc/self/mountinfo",
+            "/proc/thread-self/mountinfo",
+            "/proc/42/mountinfo",
+            "/proc/42/task/43/mounts",
+            "/proc/42/task/43/mountinfo",
+        ] {
+            assert!(
+                is_pollable_virtual_proc_path(Path::new(ok)),
+                "expected {ok} to be pollable"
+            );
+        }
+        for bad in [
+            "/",
+            "/etc/hostname",
+            "/proc/42/status",
+            "/proc/abc/mountinfo",
+            "/proc/42/task/abc/mounts",
+            "/proc/42/task//mounts",
+            "/proc//mounts",
+            "/proc/self/task/43/extra/mounts",
+        ] {
+            assert!(
+                !is_pollable_virtual_proc_path(Path::new(bad)),
+                "expected {bad} not to be pollable"
+            );
+        }
+    }
 }

@@ -395,6 +395,10 @@ pub struct FdTable {
     /// contents with the current mount table (required by systemd's
     /// `bind_remount_recursive_with_mountinfo`).
     pub refreshable_virtual_files: HashMap<u64, Shared<std::fs::File>>,
+    /// Per-epoll-FD shared open-file-description sets of virtually registered
+    /// pollable virtual `/proc` FDs (whose kernel backing is a regular file or
+    /// `memfd`, so real `epoll_ctl` returns `EPERM`).
+    pub virtual_epoll_watches: HashMap<u64, Shared<HashSet<u64>>>,
 }
 
 impl FdTable {
@@ -411,6 +415,7 @@ impl FdTable {
             fd_pgrp_owners: self.fd_pgrp_owners.clone(),
             mount_api_fds: self.mount_api_fds.clone(),
             refreshable_virtual_files: self.refreshable_virtual_files.clone(),
+            virtual_epoll_watches: self.virtual_epoll_watches.clone(),
         }
     }
 
@@ -426,6 +431,10 @@ impl FdTable {
         self.fd_pgrp_owners.remove(&fd);
         self.mount_api_fds.remove(&fd);
         self.refreshable_virtual_files.remove(&fd);
+        self.virtual_epoll_watches.remove(&fd);
+        for set in self.virtual_epoll_watches.values() {
+            set.lock().remove(&fd);
+        }
     }
 
     /// Sets or clears the virtual PGID owner on `fd`'s open-file-description
@@ -493,6 +502,15 @@ impl FdTable {
             self.mount_api_fds.remove(&new_fd);
         }
 
+        for set in self.virtual_epoll_watches.values() {
+            set.lock().remove(&new_fd);
+        }
+        if let Some(w) = self.virtual_epoll_watches.get(&old_fd).cloned() {
+            self.virtual_epoll_watches.insert(new_fd, w);
+        } else {
+            self.virtual_epoll_watches.remove(&new_fd);
+        }
+
         if let Some(vf) = self.refreshable_virtual_files.get(&old_fd).cloned() {
             self.refreshable_virtual_files.insert(new_fd, vf);
         } else {
@@ -555,6 +573,7 @@ impl FdTable {
                 .chain(self.fd_pgrp_owners.keys())
                 .chain(self.mount_api_fds.keys())
                 .chain(self.refreshable_virtual_files.keys())
+                .chain(self.virtual_epoll_watches.keys())
             {
                 if !live.contains(&fd) {
                     to_prune.insert(fd);
@@ -1257,6 +1276,61 @@ mod tests {
         assert!(table.synthetic_fds.is_empty());
         assert!(table.cloexec_fds.is_empty());
         assert!(table.dir_sessions.is_empty());
+    }
+
+    #[test]
+    fn test_fd_table_virtual_epoll_watches_lifecycle() {
+        let mut table = FdTable::default();
+        let watches = Shared::new(HashSet::from([10u64, 11u64]));
+        table.virtual_epoll_watches.insert(5, watches.clone());
+
+        // dup_fd shares the epoll watch set across epfd duplicates.
+        table.dup_fd(5, 6, false, false);
+        assert!(
+            table
+                .virtual_epoll_watches
+                .get(&6)
+                .unwrap()
+                .lock()
+                .contains(&10)
+        );
+
+        // fork_clone shares the same watch set handle across parent and child.
+        let child = table.fork_clone();
+        child
+            .virtual_epoll_watches
+            .get(&5)
+            .unwrap()
+            .lock()
+            .insert(12);
+        assert!(
+            table
+                .virtual_epoll_watches
+                .get(&6)
+                .unwrap()
+                .lock()
+                .contains(&12)
+        );
+
+        // Overwriting watched fd 10 via dup2 removes 10 from all watch sets.
+        table.dup_fd(20, 10, false, false);
+        assert!(!watches.lock().contains(&10));
+        assert!(watches.lock().contains(&11));
+
+        // Overwriting epfd 6 with non-epoll fd 20 drops epfd 6's handle only.
+        table.dup_fd(20, 6, false, false);
+        assert!(!table.virtual_epoll_watches.contains_key(&6));
+        assert!(table.virtual_epoll_watches.contains_key(&5));
+
+        // Closing watched fd 11 removes it from surviving epoll watch sets.
+        table.close_fd(11);
+        assert!(!watches.lock().contains(&11));
+
+        // prune_on_exec with nonexistent pid removes cloexec epoll fd.
+        table.set_cloexec(5, true);
+        let pruned = table.prune_on_exec(Pid::from_raw(i32::MAX));
+        assert!(pruned.contains(&5));
+        assert!(!table.virtual_epoll_watches.contains_key(&5));
     }
 
     #[test]

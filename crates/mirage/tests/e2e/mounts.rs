@@ -2440,3 +2440,168 @@ fn test_rootfs_default_resolv_conf_and_etc_hosts() -> Result<()> {
     assert_no_temp_leaks(&ephemeral_parent, "mirage-vbind-");
     Ok(())
 }
+
+/// On read-only mounts (including child `CLONE_NEWNS` sandboxes after
+/// `MS_REMOUNT | MS_RDONLY`), Linux `may_open`/`inode_permission` still allows
+/// opening special files (e.g. `/dev/null`) for writing and `access(W_OK)`,
+/// while keeping `chmod`/`fchmod` and regular-file writes failing with `EROFS`.
+#[apply(gauntlet_lib_test)]
+fn test_ro_mount_special_file_open_and_access(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let m_dir = gauntlet.tmp.create_dir("ro_special_dir");
+    fs::write(m_dir.join("reg.txt"), b"orig")?;
+    fs::write(m_dir.join("null_dev"), b"")?;
+
+    let gauntlet = gauntlet
+        .with_init(true)
+        .with_root(true)
+        .with_mount(MountSpec::bind("/m").rw().host(&m_dir))
+        .with_mount(MountSpec::bind("/m/null_dev").rw().host("/dev/null"));
+
+    gauntlet_probe!(&gauntlet, |p| {
+        let expect_errno = |p: &mut Probe, label: &str, rc: i32, expected: i32| {
+            let err = p.last_errno();
+            if rc != -1 || err != expected {
+                p.fail(format!(
+                    "{label}: expected (-1, {expected}), got ({rc}, {err})"
+                ));
+            }
+        };
+
+        // Isolate and remount both `/m` and `/m/null_dev` read-only.
+        let mut setup_ok = true;
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            p.fail(format!("unshare(CLONE_NEWNS) failed: {}", p.last_errno()));
+            setup_ok = false;
+        }
+        let remount_flags = (libc::MS_REMOUNT | libc::MS_RDONLY) as libc::c_ulong;
+        if setup_ok
+            && unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    c"/m".as_ptr(),
+                    std::ptr::null(),
+                    remount_flags,
+                    std::ptr::null(),
+                )
+            } != 0
+        {
+            p.fail(format!("remount /m RO failed: {}", p.last_errno()));
+            setup_ok = false;
+        }
+        if setup_ok
+            && unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    c"/m/null_dev".as_ptr(),
+                    std::ptr::null(),
+                    remount_flags,
+                    std::ptr::null(),
+                )
+            } != 0
+        {
+            p.fail(format!("remount /m/null_dev RO failed: {}", p.last_errno()));
+            setup_ok = false;
+        }
+
+        if setup_ok {
+            // Special file `/m/null_dev`: O_WRONLY, O_RDWR, O_WRONLY|O_CREAT|O_TRUNC, access(W_OK) succeed.
+            let fd_wo = unsafe { libc::open(c"/m/null_dev".as_ptr(), libc::O_WRONLY) };
+            if fd_wo < 0 {
+                p.fail(format!(
+                    "open(/m/null_dev, O_WRONLY) on RO failed: {}",
+                    p.last_errno()
+                ));
+            } else {
+                let wn = unsafe { libc::write(fd_wo, b"abc".as_ptr().cast(), 3) };
+                p.expect_eq("write(/m/null_dev)", wn, 3);
+                expect_errno(
+                    &mut p,
+                    "fchmod(/m/null_dev) still EROFS",
+                    unsafe { libc::fchmod(fd_wo, 0o666) },
+                    libc::EROFS,
+                );
+                unsafe { libc::close(fd_wo) };
+            }
+
+            let fd_rw = unsafe { libc::open(c"/m/null_dev".as_ptr(), libc::O_RDWR) };
+            if fd_rw < 0 {
+                p.fail(format!(
+                    "open(/m/null_dev, O_RDWR) on RO failed: {}",
+                    p.last_errno()
+                ));
+            } else {
+                unsafe { libc::close(fd_rw) };
+            }
+
+            let fd_ct = unsafe {
+                libc::open(
+                    c"/m/null_dev".as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    0o644,
+                )
+            };
+            if fd_ct < 0 {
+                p.fail(format!(
+                    "open(/m/null_dev, O_WRONLY|O_CREAT|O_TRUNC) on RO failed: {}",
+                    p.last_errno()
+                ));
+            } else {
+                unsafe { libc::close(fd_ct) };
+            }
+
+            expect_errno(
+                &mut p,
+                "open(/m/null_dev, O_WRONLY|O_CREAT|O_EXCL) -> EEXIST",
+                unsafe {
+                    libc::open(
+                        c"/m/null_dev".as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                        0o644,
+                    )
+                },
+                libc::EEXIST,
+            );
+
+            let acc = unsafe { libc::access(c"/m/null_dev".as_ptr(), libc::W_OK) };
+            if acc != 0 {
+                p.fail(format!(
+                    "access(/m/null_dev, W_OK) on RO failed: rc={acc} err={}",
+                    p.last_errno()
+                ));
+            }
+            expect_errno(
+                &mut p,
+                "chmod(/m/null_dev) still EROFS",
+                unsafe { libc::chmod(c"/m/null_dev".as_ptr(), 0o666) },
+                libc::EROFS,
+            );
+
+            // Regular files and new creations on the same RO mount still fail EROFS.
+            expect_errno(
+                &mut p,
+                "open(/m/reg.txt, O_WRONLY) -> EROFS",
+                unsafe { libc::open(c"/m/reg.txt".as_ptr(), libc::O_WRONLY) },
+                libc::EROFS,
+            );
+            expect_errno(
+                &mut p,
+                "access(/m/reg.txt, W_OK) -> EROFS",
+                unsafe { libc::access(c"/m/reg.txt".as_ptr(), libc::W_OK) },
+                libc::EROFS,
+            );
+            expect_errno(
+                &mut p,
+                "open(/m/new.txt, O_WRONLY|O_CREAT) -> EROFS",
+                unsafe {
+                    libc::open(
+                        c"/m/new.txt".as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT,
+                        0o644,
+                    )
+                },
+                libc::EROFS,
+            );
+        }
+    })?;
+    Ok(())
+}

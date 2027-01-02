@@ -180,6 +180,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::dup,               // fd duplication
     Sysnr::dup2,              // fd duplication
     Sysnr::dup3,              // fd duplication with flags
+    Sysnr::epoll_ctl,         // virtual /proc epoll watch emulation
     Sysnr::execve,            // program execution
     Sysnr::execveat,          // program execution with fd
     Sysnr::exit_group,        // process exit
@@ -312,6 +313,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::connect,           // AF_UNIX socket connect (path rewrite)
     Sysnr::dup,               // fd duplication
     Sysnr::dup3,              // fd duplication with flags
+    Sysnr::epoll_ctl,         // virtual /proc epoll watch emulation
     Sysnr::execve,            // program execution
     Sysnr::execveat,          // program execution with fd
     Sysnr::exit_group,        // process exit
@@ -1014,6 +1016,7 @@ mod tests {
             fsmount,
             move_mount,
             mount_setattr,
+            epoll_ctl,
         ] {
             assert_eq!(
                 simulate(nr.id() as u32),
