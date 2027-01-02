@@ -116,10 +116,12 @@ pub struct Args {
     /// Root filesystem layout macro: mount SPEC (directory bind or overlay) at
     /// `/`, wire `/proc`, `/sys:ro` (if present), `/dev`, and ephemeral RW
     /// `/tmp`, seed default `/etc/resolv.conf` and `/etc/hosts` (unless
-    /// explicitly mounted), default `workdir` to `/`, and imply `--clear-env`,
-    /// `--init` (override with `--no-init`), and `--root` (override with
-    /// `--no-root`). User `-m` mounts apply after the macro mounts so overrides
-    /// always win.
+    /// explicitly mounted), mask `systemd-resolved.service` and
+    /// `systemd-networkd.service` when unprivileged and `/etc/resolv.conf` was
+    /// auto-seeded (if `/etc/systemd/system` exists), default `workdir` to `/`,
+    /// and imply `--clear-env`, `--init` (override with `--no-init`), and
+    /// `--root` (override with `--no-root`). User `-m` mounts apply after the
+    /// macro mounts so overrides always win.
     #[arg(long, value_parser = RootfsValueParser, value_name = "SPEC")]
     rootfs: Option<Mount>,
 

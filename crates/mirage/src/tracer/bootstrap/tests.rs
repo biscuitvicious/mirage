@@ -1739,3 +1739,114 @@ fn test_build_seeded_etc_hosts_branches() {
         Some(b"127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.1.1\tmy-box\n".to_vec())
     );
 }
+
+#[test]
+fn test_mask_unprivileged_systemd_network_units_branches() {
+    let resolved_path = Path::new(AUTO_MASKED_SYSTEMD_NETWORK_UNITS[0]);
+    let networkd_path = Path::new(AUTO_MASKED_SYSTEMD_NETWORK_UNITS[1]);
+
+    let make_vfs = |root: &Path| {
+        let stats = Shared::new(ProgramStats::default());
+        VFS::from_mounts(
+            vec![Mount::Bind {
+                mount_point: PathBuf::from("/"),
+                host: root.to_path_buf(),
+                mode: None,
+            }],
+            stats,
+            root,
+            false,
+        )
+        .unwrap()
+    };
+
+    let tmp_systemd = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp_systemd.path().join("etc/systemd/system")).unwrap();
+    let tmp_plain = tempfile::tempdir().unwrap();
+
+    let exists = |vfs: &VFS, p: &Path| {
+        vfs.resolve(p, Intent::Read, Links::Stop, Path::new("/"))
+            .ok()
+            .and_then(|r| r.try_into_host_path().ok())
+            .is_some_and(|hp| hp.exists())
+    };
+
+    // 1. Privileged + seeded_resolv_conf=true -> neither masked.
+    let mut vfs = make_vfs(tmp_systemd.path());
+    mask_unprivileged_systemd_network_units(
+        &mut vfs,
+        &[false, false],
+        false,
+        true,
+        tmp_systemd.path(),
+    )
+    .unwrap();
+    assert!(!exists(&vfs, resolved_path));
+    assert!(!exists(&vfs, networkd_path));
+
+    // 2. Unprivileged + seeded_resolv_conf=false -> neither masked.
+    let mut vfs = make_vfs(tmp_systemd.path());
+    mask_unprivileged_systemd_network_units(
+        &mut vfs,
+        &[false, false],
+        true,
+        false,
+        tmp_systemd.path(),
+    )
+    .unwrap();
+    assert!(!exists(&vfs, resolved_path));
+    assert!(!exists(&vfs, networkd_path));
+
+    // 3. Unprivileged + seeded_resolv_conf=true, no /etc/systemd/system -> neither masked.
+    let mut vfs = make_vfs(tmp_plain.path());
+    mask_unprivileged_systemd_network_units(
+        &mut vfs,
+        &[false, false],
+        true,
+        true,
+        tmp_plain.path(),
+    )
+    .unwrap();
+    assert!(!exists(&vfs, resolved_path));
+    assert!(!exists(&vfs, networkd_path));
+
+    // 4. Unprivileged + seeded_resolv_conf=true, user_mounted=[true, false] -> only networkd masked.
+    let mut vfs = make_vfs(tmp_systemd.path());
+    mask_unprivileged_systemd_network_units(
+        &mut vfs,
+        &[true, false],
+        true,
+        true,
+        tmp_systemd.path(),
+    )
+    .unwrap();
+    assert!(!exists(&vfs, resolved_path));
+    assert!(exists(&vfs, networkd_path));
+    let net_host = vfs
+        .resolve(networkd_path, Intent::Read, Links::Stop, Path::new("/"))
+        .unwrap()
+        .try_into_host_path()
+        .unwrap();
+    assert_eq!(fs::metadata(net_host).unwrap().len(), 0);
+    assert!(vfs.is_read_only(networkd_path, Path::new("/")).unwrap());
+
+    // 5. Unprivileged + seeded_resolv_conf=true, user_mounted=[false, false] -> both masked (0-byte RO).
+    let mut vfs = make_vfs(tmp_systemd.path());
+    mask_unprivileged_systemd_network_units(
+        &mut vfs,
+        &[false, false],
+        true,
+        true,
+        tmp_systemd.path(),
+    )
+    .unwrap();
+    for p in [resolved_path, networkd_path] {
+        let hp = vfs
+            .resolve(p, Intent::Read, Links::Stop, Path::new("/"))
+            .unwrap()
+            .try_into_host_path()
+            .unwrap();
+        assert_eq!(fs::metadata(hp).unwrap().len(), 0);
+        assert!(vfs.is_read_only(p, Path::new("/")).unwrap());
+    }
+}

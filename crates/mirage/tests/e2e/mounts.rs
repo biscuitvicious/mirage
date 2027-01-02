@@ -2441,6 +2441,139 @@ fn test_rootfs_default_resolv_conf_and_etc_hosts() -> Result<()> {
     Ok(())
 }
 
+/// When running unprivileged (`geteuid() != 0`) AND automatically seeding
+/// `/etc/resolv.conf`, `--rootfs` masks `systemd-resolved.service` and
+/// `systemd-networkd.service` via empty read-only ephemeral unit files if
+/// `/etc/systemd/system` exists, without mutating the host rootfs or
+/// overriding explicit user mounts.
+#[test]
+fn test_rootfs_unprivileged_systemd_network_masking() -> Result<()> {
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let ephemeral_parent = base.tmp.create_dir("ephemeral_parent");
+    let is_unprivileged = unsafe { libc::geteuid() != 0 };
+
+    // Case A: Non-systemd rootfs (no `/etc/systemd/system`) is untouched.
+    base.with_rootfs(&alpine_path)
+        .run_sh("! test -e /etc/systemd/system")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
+
+    // Case B: Systemd rootfs with auto-seeded `/etc/resolv.conf`.
+    let systemd_upper = base.tmp.create_dir("systemd_upper");
+    fs::create_dir_all(systemd_upper.join("etc/systemd/system"))?;
+    let systemd_g = base.with_rootfs_mount(
+        MountSpec::overlay("/")
+            .lower_dir(&alpine_path)
+            .upper_dir(&systemd_upper),
+    );
+
+    if is_unprivileged {
+        systemd_g
+            .run_sh(
+                "set -e
+                 test -f /etc/systemd/system/systemd-resolved.service
+                 test ! -s /etc/systemd/system/systemd-resolved.service
+                 test -f /etc/systemd/system/systemd-networkd.service
+                 test ! -s /etc/systemd/system/systemd-networkd.service
+                 ls /etc/systemd/system | grep -qx systemd-resolved.service
+                 ls /etc/systemd/system | grep -qx systemd-networkd.service
+                 ! sh -c 'echo x >> /etc/systemd/system/systemd-resolved.service' 2>/dev/null
+                 ! sh -c 'echo x >> /etc/systemd/system/systemd-networkd.service' 2>/dev/null",
+            )
+            .tracer_env("TMPDIR", &ephemeral_parent)
+            .ok();
+        assert!(
+            !systemd_upper
+                .join("etc/systemd/system/systemd-resolved.service")
+                .exists(),
+            "masking must not mutate host rootfs"
+        );
+        assert!(
+            !systemd_upper
+                .join("etc/systemd/system/systemd-networkd.service")
+                .exists(),
+            "masking must not mutate host rootfs"
+        );
+    } else {
+        systemd_g
+            .run_sh(
+                "! test -e /etc/systemd/system/systemd-resolved.service && \
+                 ! test -e /etc/systemd/system/systemd-networkd.service",
+            )
+            .tracer_env("TMPDIR", &ephemeral_parent)
+            .ok();
+    }
+
+    // Case C: Explicit `/etc/resolv.conf` override (bind or :absent) disables masking.
+    let custom_dir = base.tmp.create_dir("custom_net_mask");
+    let custom_resolv = custom_dir.join("resolv.conf");
+    fs::write(&custom_resolv, "nameserver 192.0.2.53\n")?;
+
+    systemd_g
+        .with_mount(
+            MountSpec::bind("/etc/resolv.conf")
+                .ro()
+                .host(&custom_resolv),
+        )
+        .run_sh(
+            "! test -e /etc/systemd/system/systemd-resolved.service && \
+             ! test -e /etc/systemd/system/systemd-networkd.service",
+        )
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
+
+    systemd_g
+        .with_mount(MountSpec::absent("/etc/resolv.conf"))
+        .run_sh(
+            "! test -e /etc/systemd/system/systemd-resolved.service && \
+             ! test -e /etc/systemd/system/systemd-networkd.service",
+        )
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
+
+    // Case D: Per-unit user override wins while the other unit stays masked.
+    if is_unprivileged {
+        let custom_unit = custom_dir.join("systemd-resolved.service");
+        fs::write(&custom_unit, "[Unit]\nDescription=custom\n")?;
+
+        systemd_g
+            .with_mount(
+                MountSpec::bind("/etc/systemd/system/systemd-resolved.service")
+                    .ro()
+                    .host(&custom_unit),
+            )
+            .run_sh(
+                "set -e
+                 cat /etc/systemd/system/systemd-resolved.service
+                 test -f /etc/systemd/system/systemd-networkd.service
+                 test ! -s /etc/systemd/system/systemd-networkd.service",
+            )
+            .tracer_env("TMPDIR", &ephemeral_parent)
+            .ok()
+            .stdout(|o| o.contains("Description=custom"));
+
+        systemd_g
+            .with_mount(MountSpec::absent(
+                "/etc/systemd/system/systemd-resolved.service",
+            ))
+            .run_sh(
+                "set -e
+                 ! test -e /etc/systemd/system/systemd-resolved.service
+                 test -f /etc/systemd/system/systemd-networkd.service
+                 test ! -s /etc/systemd/system/systemd-networkd.service",
+            )
+            .tracer_env("TMPDIR", &ephemeral_parent)
+            .ok();
+    }
+
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-vbind-");
+    Ok(())
+}
+
 /// On read-only mounts (including child `CLONE_NEWNS` sandboxes after
 /// `MS_REMOUNT | MS_RDONLY`), Linux `may_open`/`inode_permission` still allows
 /// opening special files (e.g. `/dev/null`) for writing and `access(W_OK)`,

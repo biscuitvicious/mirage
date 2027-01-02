@@ -268,7 +268,10 @@ pub struct BootstrapOptions {
     /// `Mount::Overlay` anchored at `/`). Expands into root + `/proc`,
     /// `/sys:ro` (if present), `/dev`, ephemeral RW `/tmp` (unless overridden
     /// by a user mount at `/tmp`), default `/etc/resolv.conf` and `/etc/hosts`
-    /// seeding (unless explicitly mounted), followed by `mounts`.
+    /// seeding (unless explicitly mounted), and — when running unprivileged and
+    /// `/etc/resolv.conf` was auto-seeded — masks `systemd-resolved.service`
+    /// and `systemd-networkd.service` via empty read-only ephemeral unit files
+    /// if `/etc/systemd/system` exists, followed by `mounts`.
     pub rootfs: Option<Mount>,
     pub stats: Shared<ProgramStats>,
     pub host_cwd: PathBuf,
@@ -438,10 +441,13 @@ impl Mirage {
     /// Mount a host directory at `/` via the `--rootfs` layout macro:
     /// automatically wires `/proc`, `/sys:ro` (if present), `/dev`, and an
     /// ephemeral RW `/tmp`, seeds default `/etc/resolv.conf` and `/etc/hosts`
-    /// (unless explicitly mounted), sets default `workdir` to `/`, and defaults
-    /// `clear_env`, `init` (`--init` mode), and `root` (`uid=0, gid=0`) to
-    /// `true` (unless overridden by [`Self::clear_env`] / [`Self::init`] /
-    /// [`Self::root`] / [`Self::uid`] / [`Self::gid`]).
+    /// (unless explicitly mounted), masks `systemd-resolved.service` and
+    /// `systemd-networkd.service` via empty read-only ephemeral unit files when
+    /// running unprivileged and `/etc/resolv.conf` was auto-seeded (if
+    /// `/etc/systemd/system` exists), sets default `workdir` to `/`, and
+    /// defaults `clear_env`, `init` (`--init` mode), and `root`
+    /// (`uid=0, gid=0`) to `true` (unless overridden by [`Self::clear_env`] /
+    /// [`Self::init`] / [`Self::root`] / [`Self::uid`] / [`Self::gid`]).
     /// User [`Self::mount`] entries are appended last so overrides always win.
     pub fn rootfs(mut self, host: impl Into<PathBuf>) -> Self {
         self.rootfs = Some(Mount::Bind {
@@ -1311,17 +1317,24 @@ fn build_seeded_etc_hosts(existing: Option<&str>, hostname: &str) -> Option<Vec<
     Some(out.into_bytes())
 }
 
+const SYSTEMD_SYSTEM_DIR: &str = "/etc/systemd/system";
+const AUTO_MASKED_SYSTEMD_NETWORK_UNITS: &[&str] = &[
+    "/etc/systemd/system/systemd-resolved.service",
+    "/etc/systemd/system/systemd-networkd.service",
+];
+
 fn seed_rootfs_network_files(
     vfs: &mut VFS,
     user_mounted_resolv: bool,
     user_mounted_hosts: bool,
     hostname: &OsStr,
     host_cwd: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     if !vfs.is_dir_path(Path::new("/etc"), Path::new("/")) {
-        return Ok(());
+        return Ok(false);
     }
 
+    let mut seeded_resolv = false;
     if !user_mounted_resolv {
         match resolve_default_resolv_conf(
             Path::new("/etc/resolv.conf"),
@@ -1335,6 +1348,7 @@ fn seed_rootfs_network_files(
                     host_cwd,
                 )?;
                 vfs.push_prepared_mount(resolv_mount);
+                seeded_resolv = true;
             }
             Some(ResolvConfSource::Ephemeral(bytes)) => {
                 let resolv_mount = VFS::make_ephemeral_file_bind_mount(
@@ -1344,6 +1358,7 @@ fn seed_rootfs_network_files(
                     host_cwd,
                 )?;
                 vfs.push_prepared_mount(resolv_mount);
+                seeded_resolv = true;
             }
             None => {}
         }
@@ -1373,6 +1388,40 @@ fn seed_rootfs_network_files(
         }
     }
 
+    Ok(seeded_resolv)
+}
+
+/// Masks `systemd-resolved.service` and `systemd-networkd.service` via empty
+/// read-only ephemeral unit files (which systemd treats as `masked`) when
+/// running unprivileged and `/etc/resolv.conf` was auto-seeded.
+fn mask_unprivileged_systemd_network_units(
+    vfs: &mut VFS,
+    user_mounted_units: &[bool],
+    is_unprivileged: bool,
+    seeded_resolv_conf: bool,
+    host_cwd: &Path,
+) -> Result<()> {
+    if !is_unprivileged || !seeded_resolv_conf {
+        return Ok(());
+    }
+    if !vfs.is_dir_path(Path::new(SYSTEMD_SYSTEM_DIR), Path::new("/")) {
+        return Ok(());
+    }
+    for (unit_path, &user_mounted) in AUTO_MASKED_SYSTEMD_NETWORK_UNITS
+        .iter()
+        .zip(user_mounted_units)
+    {
+        if user_mounted {
+            continue;
+        }
+        let mask_mount = VFS::make_ephemeral_file_bind_mount(
+            PathBuf::from(unit_path),
+            b"",
+            vfs::AccessMode::ReadOnly,
+            host_cwd,
+        )?;
+        vfs.push_prepared_mount(mask_mount);
+    }
     Ok(())
 }
 
@@ -1839,6 +1888,10 @@ impl Bootstrap {
         let user_mounted_etc_hostname = has_user_mount(&mounts, Path::new("/etc/hostname"));
         let user_mounted_etc_resolv = has_user_mount(&mounts, Path::new("/etc/resolv.conf"));
         let user_mounted_etc_hosts = has_user_mount(&mounts, Path::new("/etc/hosts"));
+        let user_mounted_network_units: [bool; AUTO_MASKED_SYSTEMD_NETWORK_UNITS.len()] =
+            std::array::from_fn(|i| {
+                has_user_mount(&mounts, Path::new(AUTO_MASKED_SYSTEMD_NETWORK_UNITS[i]))
+            });
 
         // Construct the VFS from the caller's mount list (expanding `--rootfs`
         // macro mounts first when configured). Relative host paths are resolved
@@ -1848,11 +1901,19 @@ impl Bootstrap {
             build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
 
         if has_rootfs {
-            seed_rootfs_network_files(
+            let seeded_resolv = seed_rootfs_network_files(
                 &mut vfs,
                 user_mounted_etc_resolv,
                 user_mounted_etc_hosts,
                 &identity.hostname,
+                &host_cwd,
+            )?;
+            let is_unprivileged = unsafe { libc::geteuid() != 0 };
+            mask_unprivileged_systemd_network_units(
+                &mut vfs,
+                &user_mounted_network_units,
+                is_unprivileged,
+                seeded_resolv,
                 &host_cwd,
             )?;
         }
