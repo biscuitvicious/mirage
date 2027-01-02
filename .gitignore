@@ -5,5 +5,5 @@ tests/tmp/
 session-*.json
 
 scripts/.android-connect
-crates/gauntlet/assets/*.tar.gz
-crates/gauntlet/assets/*.tmp.*
+assets/*
+!assets/README.md

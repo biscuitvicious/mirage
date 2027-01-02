@@ -19,11 +19,17 @@
 # to tests/tmp/ on the local machine for debugging.
 #
 # Environment variables:
-#   MIRAGE_REMOTE_HOST      SSH host running adb (default: localhost)
-#   MIRAGE_DEVICE_SERIAL    adb device serial to restrict to a single device
-#                           (default: auto-detect all devices matching arch)
-#   MIRAGE_REMOTE_SYNC_DIR  staging dir root on the adb host (default: /tmp/mirage-deploy)
-#   KEEP_GAUNTLET_TMP       set to preserve all temp dirs (not just failed tests)
+#   MIRAGE_REMOTE_HOST        SSH host running adb (default: localhost)
+#   MIRAGE_DEVICE_SERIAL      adb device serial to restrict to a single device
+#                             (default: auto-detect all devices matching arch)
+#   MIRAGE_REMOTE_SYNC_DIR    per-run staging dir root on the adb host
+#                             (default: /tmp/mirage-deploy)
+#   MIRAGE_REMOTE_ASSET_CACHE persistent asset cache on the adb host
+#                             (default: /tmp/mirage-asset-cache)
+#   MIRAGE_ANDROID_DISTROS    optional comma/space-separated external distros to
+#                             fetch, cache on REMOTE_HOST, and push to device
+#                             (e.g. "ubuntu-noble,voidlinux" or "all")
+#   KEEP_GAUNTLET_TMP         set to preserve all temp dirs (not just failed tests)
 
 set -euo pipefail
 
@@ -51,6 +57,10 @@ TARGET_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
 REMOTE_HOST="${MIRAGE_REMOTE_HOST:-}"
 DEVICE_SERIAL="${MIRAGE_DEVICE_SERIAL:-}"
 STAGING_ROOT="${MIRAGE_REMOTE_SYNC_DIR:-/tmp/mirage-deploy}"
+REMOTE_ASSET_CACHE="${MIRAGE_REMOTE_ASSET_CACHE:-/tmp/mirage-asset-cache}"
+ANDROID_DISTROS_RAW="${MIRAGE_ANDROID_DISTROS:-}"
+ASSETS_DIR="${MIRAGE_ASSETS_DIR:-$WORKSPACE_ROOT/assets}"
+ROOTFS_DIR="${MIRAGE_ROOTFS_DIR:-$ASSETS_DIR/rootfs}"
 
 # --- Host execution helpers: run a shell command / transfer files on the
 # --- adb host (locally, or via SSH when MIRAGE_REMOTE_HOST is set). ---
@@ -149,16 +159,34 @@ build_missing_binaries
 # Source artifact paths are set by build_missing_binaries above.
 # ALPINE_ARCH is still needed below for the rootfs path.
 ALPINE_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
-ALPINE_SRC="crates/gauntlet/assets/alpine-minirootfs-3.25.1-${ALPINE_ARCH}.tar.gz"
-"$WORKSPACE_ROOT/scripts/fetch-alpine.sh" "$ALPINE_ARCH"
+ALPINE_FILENAME="alpine-minirootfs-3.25.1-${ALPINE_ARCH}.tar.gz"
+ALPINE_SRC="$ROOTFS_DIR/$ALPINE_FILENAME"
+MIRAGE_ASSETS_DIR="$ASSETS_DIR" "$WORKSPACE_ROOT/scripts/fetch-alpine.sh" "$ALPINE_ARCH"
 if [ ! -f "$ALPINE_SRC" ]; then
     echo "ERROR: alpine rootfs not found at $ALPINE_SRC"
     exit 1
 fi
 
+# Optionally fetch external distro archives requested via MIRAGE_ANDROID_DISTROS.
+DISTRO_LIST=()
+if [ -n "$ANDROID_DISTROS_RAW" ]; then
+    if [ "$ANDROID_DISTROS_RAW" = "all" ]; then
+        DISTRO_LIST=(ubuntu-noble fedora-43 archlinux voidlinux)
+    else
+        read -ra DISTRO_LIST <<<"${ANDROID_DISTROS_RAW//,/ }"
+    fi
+    for d in "${DISTRO_LIST[@]}"; do
+        [ "$d" = "alpine" ] && continue
+        MIRAGE_ASSETS_DIR="$ASSETS_DIR" MIRAGE_ROOTFS_DIR="$ROOTFS_DIR" \
+            "$WORKSPACE_ROOT/scripts/fetch-rootfs.sh" "$d" "$ALPINE_ARCH"
+    done
+fi
+
 # Device staging is world-writable. /tmp is read-only on older Android
 # (API 30 / Android 11); /data/local/tmp is writable on every version.
 DEVICE_BASE="/data/local/tmp/mirage-test"
+DEVICE_ASSETS="$DEVICE_BASE/assets"
+DEVICE_ROOTFS="$DEVICE_ASSETS/rootfs"
 DEVICE_TMP="$DEVICE_BASE/tmp"
 DEVICE_TESTS="$DEVICE_BASE/tests"
 
@@ -183,6 +211,123 @@ sync_if_newer() {
     fi
 }
 
+# Repacks a Linux rootfs .tar.xz into an Android toybox-safe .tar.gz:
+#   - materializes hardlinks as regular file copies (SELinux denies link(2) in /data/local/tmp)
+#   - ensures directories have owner rwx (0o700) so toybox tar can extract into 0o555 roots (Fedora/Arch)
+#   - drops device nodes/FIFOs (unprivileged shell cannot mknod them; Mirage seeds /dev)
+#   - strips extra PAX headers (atime/ctime/xattrs) to avoid toybox `bad header` errors
+repack_tar_xz_for_android() {
+    local src_xz="$1"
+    local dst_gz="$2"
+    python3 - "$src_xz" "$dst_gz" <<'PY'
+import io, os, shutil, sys, tarfile, tempfile
+
+src_xz, dst_gz = sys.argv[1], sys.argv[2]
+
+def norm_name(name: str) -> str:
+    name = name.lstrip("/")
+    while name.startswith("./"):
+        name = name[2:]
+    return name or "."
+
+with tempfile.TemporaryDirectory(prefix="mirage-repack-") as spill:
+    seen_files = {}  # normalized name -> (spill_path, size, mode)
+    with tarfile.open(src_xz, "r:xz") as src, tarfile.open(dst_gz, "w:gz", compresslevel=1, format=tarfile.PAX_FORMAT) as dst:
+        for member in src:
+            if member.isdev() or member.isfifo():
+                continue
+            out = tarfile.TarInfo(name=member.name)
+            out.mode = member.mode
+            out.uid = 0
+            out.gid = 0
+            out.uname = "root"
+            out.gname = "root"
+            out.mtime = member.mtime
+            out.pax_headers = {}
+
+            if member.isdir():
+                out.type = tarfile.DIRTYPE
+                out.mode = member.mode | 0o700
+                dst.addfile(out)
+            elif member.issym():
+                out.type = tarfile.SYMTYPE
+                out.linkname = member.linkname
+                dst.addfile(out)
+            elif member.islnk():
+                target_key = norm_name(member.linkname)
+                if target_key not in seen_files:
+                    continue
+                t_path, t_size, t_mode = seen_files[target_key]
+                out.type = tarfile.REGTYPE
+                out.size = t_size
+                out.mode = t_mode
+                with open(t_path, "rb") as tf:
+                    dst.addfile(out, tf)
+                seen_files[norm_name(member.name)] = (t_path, t_size, t_mode)
+            elif member.isreg():
+                out.type = tarfile.REGTYPE
+                out.size = member.size
+                fobj = src.extractfile(member)
+                if fobj is None:
+                    continue
+                spill_path = os.path.join(spill, f"{len(seen_files)}")
+                with open(spill_path, "wb") as sp:
+                    shutil.copyfileobj(fobj, sp)
+                with open(spill_path, "rb") as sp:
+                    dst.addfile(out, sp)
+                seen_files[norm_name(member.name)] = (spill_path, member.size, member.mode)
+PY
+}
+
+# Sync a rootfs archive through the persistent REMOTE_HOST cache and onto the
+# device, keyed by SHA-256 (plus repack version) so repeated runs never
+# re-upload unchanged archives.
+sync_cached_asset() {
+    local local_path="$1"
+    local cache_name="$2"
+    local device_path="$3"
+    local label="$4"
+    local convert_xz_to_gz="${5:-0}"
+
+    local local_sha cache_key upload_path tmp_gz=""
+    local_sha=$(sha256sum "$local_path" | awk '{print $1}')
+    if [ "$convert_xz_to_gz" = "1" ]; then
+        cache_key="android-v1:$local_sha"
+    else
+        cache_key="$local_sha"
+    fi
+    upload_path="$local_path"
+
+    run_host "mkdir -p $REMOTE_ASSET_CACHE"
+    local host_sha
+    host_sha=$(run_host "cat $REMOTE_ASSET_CACHE/$cache_name.sha256 2>/dev/null || true" | tr -d '\r\n')
+    if [ "$host_sha" != "$cache_key" ] || ! run_host "test -f $REMOTE_ASSET_CACHE/$cache_name"; then
+        if [ "$convert_xz_to_gz" = "1" ]; then
+            tmp_gz="$ROOTFS_DIR/.${cache_name}.tmp.$$"
+            echo "    $label: repacking .tar.xz -> Android-safe .tar.gz..."
+            repack_tar_xz_for_android "$local_path" "$tmp_gz"
+            upload_path="$tmp_gz"
+        fi
+        push_to_host "$upload_path" "$REMOTE_ASSET_CACHE/$cache_name.tmp"
+        run_host "mv -f $REMOTE_ASSET_CACHE/$cache_name.tmp $REMOTE_ASSET_CACHE/$cache_name && printf '%s\n' '$cache_key' > $REMOTE_ASSET_CACHE/$cache_name.sha256"
+        [ -n "$tmp_gz" ] && rm -f "$tmp_gz"
+        echo "    $label -> $REMOTE_ASSET_CACHE/$cache_name"
+    else
+        echo "    $label: REMOTE_HOST cache hit"
+    fi
+
+    local dev_sha
+    dev_sha=$(run_host "$ADB shell 'cat $device_path.sha256 2>/dev/null || true'" 2>/dev/null | tr -d '\r\n' || true)
+    if [ "$dev_sha" != "$cache_key" ] || ! run_host "$ADB shell 'test -f $device_path'" 2>/dev/null; then
+        run_host "$ADB shell mkdir -p $(dirname "$device_path")"
+        run_host "$ADB push $REMOTE_ASSET_CACHE/$cache_name $device_path" >/dev/null
+        run_host "$ADB shell 'printf \"%s\\n\" \"$cache_key\" > $device_path.sha256'"
+        echo "    $label -> device ($device_path)"
+    else
+        echo "    $label: device cache hit"
+    fi
+}
+
 # --- Run the full push → test → sync-back sequence against ONE device. ---
 # Expects ADB and STAGING (device-scoped) set by the caller.
 run_one_device() {
@@ -202,7 +347,6 @@ run_one_device() {
 
     sync_if_newer "$MIRAGE_SRC" "$DEVICE_BASE/mirage" "mirage"
     sync_if_newer "$SCOUT_SRC" "$DEVICE_BASE/scout" "scout"
-    sync_if_newer "$ALPINE_SRC" "$DEVICE_BASE/alpine-rootfs.tar.gz" "alpine rootfs"
 
     # Test binary always changes, always sync
     push_to_host "$TEST_BINARY" "$STAGING/test-binary"
@@ -210,13 +354,27 @@ run_one_device() {
 
     # --- Push artifacts to device via adb ---
     echo "==> Pushing artifacts to $DEVICE_SERIAL..."
-    run_host "$ADB shell mkdir -p $DEVICE_TMP $DEVICE_TESTS"
+    run_host "$ADB shell mkdir -p $DEVICE_TMP $DEVICE_TESTS $DEVICE_ROOTFS"
 
-    # Push artifacts from staging to device
-    for artifact in mirage scout alpine-rootfs.tar.gz; do
+    # Push binaries from staging to device
+    for artifact in mirage scout; do
         if run_host "test -f $STAGING/$artifact"; then
             run_host "$ADB push $STAGING/$artifact $DEVICE_BASE/$artifact" >/dev/null
             echo "    $artifact -> device"
+        fi
+    done
+
+    # Persistent-cache sync for Alpine and any requested external distros.
+    sync_cached_asset "$ALPINE_SRC" "$ALPINE_FILENAME" "$DEVICE_ROOTFS/$ALPINE_FILENAME" "alpine rootfs" 0
+    for d in "${DISTRO_LIST[@]}"; do
+        [ "$d" = "alpine" ] && continue
+        local d_name="${d//\//-}"
+        local d_xz="$ROOTFS_DIR/${d_name}-${ALPINE_ARCH}.tar.xz"
+        local d_gz_name="${d_name}-${ALPINE_ARCH}.tar.gz"
+        if [ -f "$d_xz" ]; then
+            sync_cached_asset "$d_xz" "$d_gz_name" "$DEVICE_ROOTFS/$d_gz_name" "$d rootfs" 1
+        else
+            echo "WARNING: requested distro archive not found: $d_xz" >&2
         fi
     done
 
@@ -239,10 +397,12 @@ run_one_device() {
     GAUNTLET_TIMEOUT_ENV="${GAUNTLET_TIMEOUT_SECONDS:+export GAUNTLET_TIMEOUT_SECONDS=$GAUNTLET_TIMEOUT_SECONDS}"
 
     DEVICE_SCRIPT="export MIRAGE_BASE_DIR=$DEVICE_BASE
+export MIRAGE_ASSETS_DIR=$DEVICE_ASSETS
 export MIRAGE_TMP_DIR=$DEVICE_TMP
+export TMPDIR=$DEVICE_TMP
 export MIRAGE_BIN_PATH=$DEVICE_BASE/mirage
 export MIRAGE_SCOUT_PATH=$DEVICE_BASE/scout
-export MIRAGE_ALPINE_TAR_PATH=$DEVICE_BASE/alpine-rootfs.tar.gz
+export MIRAGE_ALPINE_TAR_PATH=$DEVICE_ROOTFS/$ALPINE_FILENAME
 $KEEP_ENV $RUST_LOG_ENV $RUST_BACKTRACE_ENV $SECCOMP_ENV $LOG_FILE_ENV $GAUNTLET_TIMEOUT_ENV
 cd /
 $DEVICE_TESTS/test-binary $TEST_ARGS

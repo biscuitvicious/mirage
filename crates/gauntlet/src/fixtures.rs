@@ -49,16 +49,19 @@ macro_rules! define_gauntlet_env {
                     })
                     .into();
                 let alpine_tar: ::std::path::PathBuf = ::std::env::var("MIRAGE_ALPINE_TAR_PATH")
+                    .map(::std::path::PathBuf::from)
                     .unwrap_or_else(|_| {
                         let arch = ::std::env::consts::ARCH;
-                        format!(
-                            "{}/crates/gauntlet/assets/alpine-minirootfs-{}-{}.tar.gz",
-                            base_dir.display(),
+                        let assets_dir: ::std::path::PathBuf =
+                            ::std::env::var_os("MIRAGE_ASSETS_DIR")
+                                .map(::std::path::PathBuf::from)
+                                .unwrap_or_else(|| base_dir.join("assets"));
+                        assets_dir.join("rootfs").join(format!(
+                            "alpine-minirootfs-{}-{}.tar.gz",
                             ::gauntlet::alpine::ALPINE_VERSION,
                             arch
-                        )
-                    })
-                    .into();
+                        ))
+                    });
 
                 let alpine_tmp = tmp_dir.clone();
 

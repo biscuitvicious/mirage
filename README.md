@@ -377,10 +377,11 @@ Linker configuration is in `.cargo/config.toml`.
 
 ## Testing
 
-Alpine minirootfs tarballs used by the Gauntlet E2E suite are fetched on demand and verified against pinned SHA-256 digests. To pre-fetch explicitly:
+Alpine minirootfs tarballs and optional external distro rootfs images are fetched on demand into the gitignored workspace-root `assets/rootfs/` directory (verified against pinned SHA-256 digests or Incus `SHA256SUMS`). To pre-fetch explicitly:
 
 ```bash
-./scripts/fetch-alpine.sh x86_64    # or aarch64
+./scripts/fetch-alpine.sh x86_64            # or aarch64 | all
+./scripts/fetch-rootfs.sh voidlinux x86_64  # ubuntu-noble | fedora-43 | archlinux | voidlinux | all
 ```
 
 Common test commands:

@@ -337,16 +337,13 @@ tty1::respawn:/sbin/getty 38400 tty1
 #[case::archlinux("archlinux", "systemd", false)]
 #[case::archlinux_masked_lxc("archlinux", "systemd", true)]
 #[case::voidlinux("voidlinux", "runit", false)]
-#[ignore = "requires MIRAGE_ROOTFS_DIR pointing to pre-extracted distro rootfs images (run with --ignored)"]
+#[ignore = "downloads/caches distro rootfs images under assets/rootfs/ on first run (or reuses $MIRAGE_ROOTFS_DIR if set); run with --ignored"]
 fn test_external_distro_rootfs_boot_login_and_poweroff(
     #[case] distro: &str,
     #[case] expected_pid1_substr: &str,
     #[case] mask_lxc_generator: bool,
 ) -> Result<()> {
-    let rootfs_root = PathBuf::from(std::env::var_os("MIRAGE_ROOTFS_DIR").expect(
-        "set MIRAGE_ROOTFS_DIR to a directory containing pre-extracted distro rootfs images",
-    ));
-    let rootfs_base = rootfs_root.join(distro);
+    let rootfs_base = gauntlet::RootfsTar::for_distro(distro)?.ensure_extracted()?;
     assert!(
         rootfs_base.is_dir(),
         "missing rootfs directory for {distro}: {}",
@@ -356,10 +353,34 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
     let root_overlay = Mount::Overlay {
         mount_point: PathBuf::from("/"),
         layers: vec![
-            OverlayLayer::Lower { path: rootfs_base },
+            OverlayLayer::Lower {
+                path: rootfs_base.clone(),
+            },
             OverlayLayer::Scratch,
         ],
     };
+
+    // Fresh upstream Incus images (e.g. Void Linux) may ship a locked/hashed
+    // root password in /etc/shadow; layer an ephemeral unlocked copy so the
+    // cached RO rootfs base is never mutated.
+    let shadow_tmp = tempfile::tempdir()?;
+    let shadow_override = shadow_tmp.path().join("shadow");
+    let raw_shadow = fs::read_to_string(rootfs_base.join("etc/shadow"))?;
+    let unlocked_shadow = raw_shadow
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("root:")
+                && let Some((_pw, tail)) = rest.split_once(':')
+            {
+                format!("root::{tail}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&shadow_override, unlocked_shadow)?;
 
     let hostname = format!("{distro}-boot");
     let pty = ConsolePty::open()?;
@@ -367,6 +388,11 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
 
     let mut builder = Mirage::new()
         .rootfs_mount(root_overlay)
+        .mount(Mount::Bind {
+            mount_point: PathBuf::from("/etc/shadow"),
+            host: shadow_override,
+            mode: Some(mirage::tracer::vfs::AccessMode::ReadWrite),
+        })
         .hostname(&hostname)
         .seccomp(true)
         .console_pty(&pty)?;

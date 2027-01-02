@@ -16,7 +16,7 @@ SHA256_X86_64="b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53"
 SHA256_AARCH64="ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ASSETS_DIR="$ROOT_DIR/crates/gauntlet/assets"
+ASSETS_DIR="${MIRAGE_ASSETS_DIR:-$ROOT_DIR/assets}/rootfs"
 
 verify_sha256() {
     local file="$1"
@@ -51,7 +51,7 @@ fetch_one() {
 
     mkdir -p "$ASSETS_DIR"
     local tmp="$dest.tmp.$$"
-    trap 'rm -f "$tmp"' RETURN
+    trap 'rm -f "${tmp:-}"' RETURN
 
     echo "==> Fetching $filename..."
     if command -v curl >/dev/null 2>&1; then
@@ -69,6 +69,7 @@ fetch_one() {
     fi
 
     mv -f "$tmp" "$dest"
+    trap - RETURN
     echo "==> Verified $dest"
 }
 

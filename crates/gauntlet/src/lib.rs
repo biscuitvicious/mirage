@@ -44,6 +44,7 @@ pub use output::{
     Report,
 };
 pub use probe::{GuardPage, Probe, RwGuardPages};
+pub use rootfs::{RootfsSource, RootfsSpec, RootfsTar, default_assets_dir, default_rootfs_dir};
 pub use scout::Scout;
 pub use time_format;
 pub use tree::{EntryMeta, FsTree};
@@ -60,6 +61,7 @@ pub mod fixtures;
 pub mod mount;
 pub mod output;
 pub mod probe;
+pub mod rootfs;
 pub mod scout;
 pub mod settings;
 pub mod tree;

@@ -13,14 +13,17 @@
 # Set MIRAGE_DEVICE_SERIAL to force both architectures onto one device.
 #
 # Usage:
-#   android-test-all.sh [cargo-test-args...]
+#   android-test-all.sh [--distros <list|all>] [cargo-test-args...]
 #
 # Example:
 #   scripts/android-test-all.sh --test e2e test_close_range
+#   scripts/android-test-all.sh --distros voidlinux --test e2e -- --ignored
 #
 # Environment variables:
 #   MIRAGE_REMOTE_HOST        SSH host running adb (default: localhost)
 #   MIRAGE_DEVICE_SERIAL      adb device serial for both architectures
+#   MIRAGE_ANDROID_DISTROS    optional external distros to cache and push
+#   MIRAGE_REMOTE_ASSET_CACHE persistent asset cache on REMOTE_HOST
 #   ANDROID_NDK_HOME          NDK root (default: $HOME/android-ndk-r27c)
 #   CARGO_TARGET_*_LINUX_ANDROID_LINKER
 #                             per-arch linkers (default: NDK <api>-clang)
@@ -28,6 +31,11 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if [ "${1:-}" = "--distros" ] && [ "$#" -ge 2 ]; then
+    export MIRAGE_ANDROID_DISTROS="$2"
+    shift 2
+fi
 
 # --- Auto-connect to known wireless ADB hosts before device detection ---
 #
@@ -163,16 +171,33 @@ if [ "${#RUN[@]}" -eq 0 ]; then
     exit 0
 fi
 
-CARGO_ARGS=("$@")
-if [ "${#CARGO_ARGS[@]}" -eq 0 ]; then
-    CARGO_ARGS=(--workspace --tests)
+CARGO_PRE_ARGS=()
+CARGO_POST_ARGS=()
+seen_sep=false
+for arg in "$@"; do
+    if [ "$seen_sep" = false ] && [ "$arg" = "--" ]; then
+        seen_sep=true
+        continue
+    fi
+    if [ "$seen_sep" = false ]; then
+        CARGO_PRE_ARGS+=("$arg")
+    else
+        CARGO_POST_ARGS+=("$arg")
+    fi
+done
+if [ "${#CARGO_PRE_ARGS[@]}" -eq 0 ]; then
+    CARGO_PRE_ARGS=(--workspace --tests)
 fi
 
 echo "==> Running e2e suite against: ${RUN[*]} (parallel)"
 pids=()
 for arch in "${RUN[@]}"; do
     echo "==> Starting $arch"
-    cargo test "${CARGO_ARGS[@]}" --target "$arch" &
+    if [ "${#CARGO_POST_ARGS[@]}" -gt 0 ]; then
+        cargo test "${CARGO_PRE_ARGS[@]}" --target "$arch" -- "${CARGO_POST_ARGS[@]}" &
+    else
+        cargo test "${CARGO_PRE_ARGS[@]}" --target "$arch" &
+    fi
     pids+=($!)
 done
 

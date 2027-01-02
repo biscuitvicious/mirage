@@ -90,6 +90,16 @@ impl TarArchive {
         &self.tar_path
     }
 
+    fn decompress_flag(&self) -> &'static str {
+        match self.tar_path.extension().and_then(|e| e.to_str()) {
+            Some("gz") => "-z",
+            Some("bz2") => "-j",
+            Some("xz") => "-J",
+            Some("zst") => "--zstd",
+            _ => "",
+        }
+    }
+
     pub fn extract(&self, target_dir: impl AsRef<Path>) -> Result<()> {
         let target_dir = target_dir.as_ref();
 
@@ -98,12 +108,7 @@ impl TarArchive {
         // so `clean_old_temp_dirs()` never reaps a freshly extracted rootfs.
         cmd.arg("-x").arg("-m");
 
-        let decompress = match self.tar_path.extension() {
-            Some(ext) if ext == "gz" => "-z",
-            Some(ext) if ext == "bz2" => "-j",
-            _ => "",
-        };
-
+        let decompress = self.decompress_flag();
         if !decompress.is_empty() {
             cmd.arg(decompress);
         }
@@ -196,6 +201,39 @@ mod tests {
         let c = TarArchive::new("/tmp/b.tar");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn tar_archive_decompress_flags_and_gz_extract() {
+        assert_eq!(TarArchive::new("a.tar.gz").decompress_flag(), "-z");
+        assert_eq!(TarArchive::new("a.tar.bz2").decompress_flag(), "-j");
+        assert_eq!(TarArchive::new("a.tar.xz").decompress_flag(), "-J");
+        assert_eq!(TarArchive::new("a.tar.zst").decompress_flag(), "--zstd");
+        assert_eq!(TarArchive::new("a.tar").decompress_flag(), "");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), b"mirage").unwrap();
+
+        let archive = tmp.path().join("test.tar.gz");
+        let status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .args(["-C"])
+            .arg(&src_dir)
+            .arg("hello.txt")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        TarArchive::new(&archive).extract(&out_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("hello.txt")).unwrap(),
+            "mirage"
+        );
     }
 
     #[test]
