@@ -10,6 +10,7 @@ ORIGINAL_ARGS=("$@")
 # Default modes
 fmt_mode=apply
 clippy_mode=apply
+doc_mode=check
 fix_mode=false
 no_build=false
 unit_only=false
@@ -32,6 +33,7 @@ Options:
                        non-host cross-targets, and Android device e2e (if NDK present)
   --no-fmt             Skip cargo fmt
   --no-clippy          Skip clippy (runs cargo check instead)
+  --no-doc             Skip rustdoc check (RUSTDOCFLAGS="-D warnings" cargo doc)
   --fix                With --no-clippy, run cargo fix instead of cargo check
   --fix-clippy         Accepted for compatibility (check-first auto-fix is default)
   --no-build           Skip build and test phases (alias: --no-test)
@@ -69,6 +71,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-clippy)
             clippy_mode="no"
+            shift
+            ;;
+        --no-doc)
+            doc_mode="no"
             shift
             ;;
         --no-build | --no-test)
@@ -602,6 +608,15 @@ if [ "$TARGET_EXPLICIT" != true ] || [ -z "$TARGET" ]; then
     run_lint_phase false ""
     t_end=$(date +%s%N)
     echo "-----{ LINT: ALL CLEAR ($(time_diff_sec "$t_start" "$t_end")s) }-----"
+
+    if [ "$doc_mode" != "no" ]; then
+        echo
+        echo "-----{ DOC: CHECK (RUSTDOC -D WARNINGS) }-----"
+        t_start=$(date +%s%N)
+        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        t_end=$(date +%s%N)
+        echo "-----{ DOC: ALL CLEAR ($(time_diff_sec "$t_start" "$t_end")s) }-----"
+    fi
 
     # Fast-path cross-target lint (skipped under --pre-commit, which already
     # lints all non-host CI_TARGETS in the cross-target verify phase below).
