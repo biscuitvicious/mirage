@@ -119,8 +119,10 @@ fn has_dot_components(path: &Path) -> bool {
 /// them directly.
 #[derive(Clone)]
 pub struct ResolveContext {
-    /// Caller identity (`pid`, `tgid`) used by caller-sensitive mounts such as `ProcFilesystem`.
+    /// Caller identity (`pid`, `tgid`, `uts_ns_id`) used by caller-sensitive mounts such as `ProcFilesystem`.
     pub(super) caller: VfsCaller,
+    /// Whether the final component symlink should be followed (`Follow`) or left intact (`Stop`).
+    pub(super) links: Links,
     /// Number of symlinks expanded so far during this resolution (capped to detect loops).
     pub(super) symlink_count: usize,
     /// Filesystem state fingerprint collected along the traversal to validate cache hits.
@@ -142,6 +144,7 @@ impl ResolveContext {
     pub(super) fn new(caller: VfsCaller) -> Self {
         Self {
             caller,
+            links: Links::Follow,
             symlink_count: 0,
             fingerprint: ResolutionFingerprint::default(),
             virtual_upper: HashMap::new(),
@@ -365,6 +368,7 @@ impl VfsView<&VFS> {
             Ok(result)
         } else {
             let mut ctx = ResolveContext::new(self.caller);
+            ctx.links = symlinks;
             let result = self
                 .vfs
                 .resolve_impl(guest_path, &base, op, symlinks, &mut ctx);
@@ -400,6 +404,7 @@ impl VfsView<&VFS> {
         resolve_flags: u64,
     ) -> io::Result<ResolutionResult> {
         let mut ctx = ResolveContext::new(self.caller);
+        ctx.links = symlinks;
         self.vfs
             .resolve_with_flags_impl(raw_path, base_dir, op, symlinks, resolve_flags, &mut ctx)
     }

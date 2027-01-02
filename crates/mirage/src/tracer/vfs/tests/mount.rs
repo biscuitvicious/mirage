@@ -2351,3 +2351,103 @@ fn test_overlay_scratch_layer_parse_display_and_ephemeral_lifecycle() {
         "ephemeral scratch upper dir should be deleted once last clone drops: {scratch_root:?}"
     );
 }
+
+#[test]
+fn test_vfs_clone_for_new_namespace_and_propagation_mountinfo() {
+    use crate::tracer::vfs::mount::MountPropagation;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let mut parent = VFS::default();
+    parent
+        .push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/"),
+                host: root,
+                mode: Some(AccessMode::ReadWrite),
+            },
+            tmp.path(),
+            false,
+        )
+        .unwrap();
+    parent
+        .push_mount(
+            Mount::Proc {
+                mount_point: PathBuf::from("/proc"),
+            },
+            tmp.path(),
+            false,
+        )
+        .unwrap();
+
+    let mut child = parent.clone_for_new_namespace();
+    assert_ne!(parent.mnt_ns_id(), child.mnt_ns_id());
+
+    child
+        .push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/child_only"),
+                host: sub,
+                mode: Some(AccessMode::ReadWrite),
+            },
+            tmp.path(),
+            false,
+        )
+        .unwrap();
+    assert!(child.is_path_mount_point(Path::new("/child_only")));
+    assert!(!parent.is_path_mount_point(Path::new("/child_only")));
+
+    child.set_mount_propagation(Path::new("/"), MountPropagation::Slave, true);
+    let mi_slave = String::from_utf8(
+        child
+            .resolve_virtual_open_content(
+                Path::new("/proc/self/mountinfo"),
+                &crate::tracer::vfs::filesystem::VirtualOpenContext::default(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(mi_slave.contains("master:1"), "got:\n{mi_slave}");
+
+    child.set_mount_propagation(Path::new("/"), MountPropagation::Shared, false);
+    let mi_shared = String::from_utf8(
+        child
+            .resolve_virtual_open_content(
+                Path::new("/proc/self/mountinfo"),
+                &crate::tracer::vfs::filesystem::VirtualOpenContext::default(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(mi_shared.contains("shared:1"), "got:\n{mi_shared}");
+
+    child.set_mount_propagation(Path::new("/"), MountPropagation::Unbindable, false);
+    let mi_unb = String::from_utf8(
+        child
+            .resolve_virtual_open_content(
+                Path::new("/proc/self/mountinfo"),
+                &crate::tracer::vfs::filesystem::VirtualOpenContext::default(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(mi_unb.contains("unbindable"), "got:\n{mi_unb}");
+
+    // Parent propagation remains Private (no optional tag).
+    let parent_mi = String::from_utf8(
+        parent
+            .resolve_virtual_open_content(
+                Path::new("/proc/self/mountinfo"),
+                &crate::tracer::vfs::filesystem::VirtualOpenContext::default(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!parent_mi.contains("master:1"), "got:\n{parent_mi}");
+    assert!(!parent_mi.contains("shared:1"), "got:\n{parent_mi}");
+    assert!(!parent_mi.contains("unbindable"), "got:\n{parent_mi}");
+}

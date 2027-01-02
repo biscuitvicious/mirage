@@ -24,7 +24,7 @@ use super::{
     normalize_path,
 };
 
-/// Caller identity (`pid`, `tgid`) threaded into caller-sensitive VFS
+/// Caller identity (`pid`, `tgid`, `uts_ns_id`) threaded into caller-sensitive VFS
 /// operations so [`VFS`] never holds mutable per-caller runtime state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VfsCaller {
@@ -32,18 +32,36 @@ pub struct VfsCaller {
     pub pid: i32,
     /// Thread group ID (TGID / guest PID) of the calling process.
     pub tgid: i32,
+    /// Virtual UTS namespace ID (`0` outside traced threads).
+    pub uts_ns_id: u64,
 }
 
 impl VfsCaller {
     pub const fn new(pid: i32, tgid: i32) -> Self {
-        Self { pid, tgid }
+        Self {
+            pid,
+            tgid,
+            uts_ns_id: 0,
+        }
+    }
+
+    pub const fn with_uts_ns(pid: i32, tgid: i32, uts_ns_id: u64) -> Self {
+        Self {
+            pid,
+            tgid,
+            uts_ns_id,
+        }
     }
 
     /// Fallback caller using the current host process ID (used by standalone
     /// `VFS` convenience methods and unit tests).
     pub fn current() -> Self {
         let me = std::process::id() as i32;
-        Self { pid: me, tgid: me }
+        Self {
+            pid: me,
+            tgid: me,
+            uts_ns_id: 0,
+        }
     }
 }
 

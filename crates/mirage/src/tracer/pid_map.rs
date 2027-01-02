@@ -170,6 +170,10 @@ pub struct PidEntry {
     pub creds: PidCreds,
     /// Virtual audit login UID reported by `/proc/<pid>/loginuid` (`u32::MAX` when unset).
     pub loginuid: u32,
+    /// Virtual mount namespace ID reported by `/proc/<pid>/ns/mnt`.
+    pub mnt_ns_id: u64,
+    /// Virtual UTS namespace ID reported by `/proc/<pid>/ns/uts`.
+    pub uts_ns_id: u64,
     /// Virtual `task->comm` name (truncated to 15 bytes, NUL-terminated; all
     /// zeros means fall back to host `/proc/<host_tid>/comm`).
     pub comm: [u8; TASK_COMM_LEN],
@@ -254,6 +258,8 @@ impl PidMap {
             virtual_egid: egid,
             creds: PidCreds::from_euid_egid(euid, egid),
             loginuid: u32::MAX,
+            mnt_ns_id: 0,
+            uts_ns_id: 0,
             comm: [0u8; TASK_COMM_LEN],
             has_execed: false,
             state: ThreadState::Alive,
@@ -462,6 +468,8 @@ impl PidMap {
                 virtual_egid: parent.virtual_egid,
                 creds: parent.creds,
                 loginuid: parent.loginuid,
+                mnt_ns_id: parent.mnt_ns_id,
+                uts_ns_id: parent.uts_ns_id,
                 comm: parent.comm,
                 has_execed: parent.has_execed,
                 state: ThreadState::Alive,
@@ -485,6 +493,8 @@ impl PidMap {
                 virtual_egid: parent.virtual_egid,
                 creds: parent.creds,
                 loginuid: parent.loginuid,
+                mnt_ns_id: parent.mnt_ns_id,
+                uts_ns_id: parent.uts_ns_id,
                 comm: parent.comm,
                 has_execed: false,
                 state: ThreadState::Alive,
@@ -494,6 +504,28 @@ impl PidMap {
         self.by_host.insert(child_host_tid, entry);
         self.by_guest.insert(guest_tid, child_host_tid);
         entry
+    }
+
+    /// Sets both virtual mount and UTS namespace IDs for `host_tid`.
+    pub fn set_ns_ids(&mut self, host_tid: i32, mnt_ns_id: u64, uts_ns_id: u64) {
+        if let Some(entry) = self.by_host.get_mut(&host_tid) {
+            entry.mnt_ns_id = mnt_ns_id;
+            entry.uts_ns_id = uts_ns_id;
+        }
+    }
+
+    /// Updates the virtual mount namespace ID for `host_tid`.
+    pub fn set_mnt_ns_id(&mut self, host_tid: i32, mnt_ns_id: u64) {
+        if let Some(entry) = self.by_host.get_mut(&host_tid) {
+            entry.mnt_ns_id = mnt_ns_id;
+        }
+    }
+
+    /// Updates the virtual UTS namespace ID for `host_tid`.
+    pub fn set_uts_ns_id(&mut self, host_tid: i32, uts_ns_id: u64) {
+        if let Some(entry) = self.by_host.get_mut(&host_tid) {
+            entry.uts_ns_id = uts_ns_id;
+        }
     }
 
     /// Resolves a direct child `target_guest_pid` of `caller_host_tid` to its

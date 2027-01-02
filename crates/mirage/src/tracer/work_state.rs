@@ -199,6 +199,10 @@ pub struct PendingWorkState {
     /// pruned on same-`(nr, state)` mismatches, and cleared on `execve`.
     pub aarch64_restart_arg0s: Vec<Aarch64RestartArg0>,
 
+    /// Virtual namespace flags (`CLONE_NEWNS` | `CLONE_NEWUTS`) stripped from
+    /// a mixed `unshare(2)` call to apply on successful exit.
+    pub unshare_virtual_ns_flags: u64,
+
     /// Exit status captured when exit_group() is called.
     pub exit_group_status: Option<i32>,
 }

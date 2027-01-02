@@ -25,7 +25,8 @@ use crate::tracer::{
 };
 
 use super::super::{
-    DirEntry, HostBacking, Intent, ResolutionResult, VFS, VirtualEntry, VirtualKind, VirtualStat,
+    DirEntry, HostBacking, Intent, Links, ResolutionResult, VFS, VirtualEntry, VirtualKind,
+    VirtualStat,
     mount::{AccessMode, Mount},
     resolve::ResolveContext,
 };
@@ -59,6 +60,29 @@ impl ProcFilesystem {
     /// operates in `--init` mode.
     pub(in crate::tracer::vfs) fn set_pid_map(&mut self, pid_map: Shared<PidMap>) {
         self.pid_map = Some(pid_map);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcNsKind {
+    Mnt,
+    Uts,
+}
+
+impl ProcNsKind {
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"mnt" => Some(Self::Mnt),
+            b"uts" => Some(Self::Uts),
+            _ => None,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Mnt => "mnt",
+            Self::Uts => "uts",
+        }
     }
 }
 
@@ -106,6 +130,15 @@ enum ProcNode<'a> {
     },
     TaskDir {
         pid: &'a [u8],
+    },
+    NsDir {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
+    NsLink {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+        kind: ProcNsKind,
     },
     UtsHostname,
     UtsDomainname,
@@ -208,6 +241,50 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
             }
         }
         [pid, b"task"] if is_ascii_digits(pid) => ProcNode::TaskDir { pid },
+        [b"self", b"ns"] | [b"thread-self", b"ns"] => ProcNode::NsDir {
+            pid: b"self",
+            tid: None,
+        },
+        [pid, b"ns"] if is_ascii_digits(pid) => ProcNode::NsDir { pid, tid: None },
+        [pid, b"task", tid, b"ns"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::NsDir {
+                pid,
+                tid: Some(tid),
+            }
+        }
+        [b"self", b"ns", name] | [b"thread-self", b"ns", name] => {
+            if let Some(kind) = ProcNsKind::from_bytes(name) {
+                ProcNode::NsLink {
+                    pid: b"self",
+                    tid: None,
+                    kind,
+                }
+            } else {
+                ProcNode::HostPassthrough
+            }
+        }
+        [pid, b"ns", name] if is_ascii_digits(pid) => {
+            if let Some(kind) = ProcNsKind::from_bytes(name) {
+                ProcNode::NsLink {
+                    pid,
+                    tid: None,
+                    kind,
+                }
+            } else {
+                ProcNode::HostPassthrough
+            }
+        }
+        [pid, b"task", tid, b"ns", name] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            if let Some(kind) = ProcNsKind::from_bytes(name) {
+                ProcNode::NsLink {
+                    pid,
+                    tid: Some(tid),
+                    kind,
+                }
+            } else {
+                ProcNode::HostPassthrough
+            }
+        }
         [pid, b"fd", fd] if is_ascii_digits(pid) && is_ascii_digits(fd) => {
             ProcNode::WritableHostPassthrough
         }
@@ -281,7 +358,10 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
             size: Some(0),
             ino: None,
         }),
-        ProcNode::WritableHostPassthrough | ProcNode::HostPassthrough => None,
+        ProcNode::WritableHostPassthrough
+        | ProcNode::HostPassthrough
+        | ProcNode::NsDir { .. }
+        | ProcNode::NsLink { .. } => None,
     }
 }
 
@@ -446,6 +526,28 @@ fn rewrite_proc_loadavg(raw: &str, last_guest_pid: i32) -> String {
     )
 }
 
+fn ns_virtual_entry(kind: ProcNsKind, ns_id: u64, links: Links) -> VirtualEntry {
+    match links {
+        Links::Stop => {
+            let mut e = VirtualEntry::symlink(format!("{}:[{ns_id}]", kind.prefix()));
+            e.ino = Some(ns_id);
+            e
+        }
+        Links::Follow => {
+            let mut e = VirtualEntry::file(0, false);
+            e.ino = Some(ns_id);
+            e
+        }
+    }
+}
+
+fn ns_id_for_entry(kind: ProcNsKind, entry: &PidEntry) -> u64 {
+    match kind {
+        ProcNsKind::Mnt => entry.mnt_ns_id,
+        ProcNsKind::Uts => entry.uts_ns_id,
+    }
+}
+
 fn resolve_init_numeric_proc(
     fs: &ProcFilesystem,
     pid_map: &Shared<PidMap>,
@@ -490,6 +592,41 @@ fn resolve_init_numeric_proc(
                 ino: None,
             },
         ),
+        [b"ns"] => match op {
+            Intent::Read => Ok(virtual_result(
+                guest_path,
+                VirtualEntry {
+                    kind: VirtualKind::Dir,
+                    mode: 0o040511,
+                    writable: false,
+                    size: Some(0),
+                    ino: None,
+                },
+            )),
+            Intent::Mkdir => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+            Intent::DeleteFile | Intent::DeleteDir => {
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        },
+        [b"ns", name] if ProcNsKind::from_bytes(name).is_some() => {
+            let kind = ProcNsKind::from_bytes(name).unwrap();
+            let ns_id = ns_id_for_entry(kind, &proc_entry);
+            let ns_id = if ns_id != 0 {
+                ns_id
+            } else if kind == ProcNsKind::Mnt {
+                vfs.mnt_ns_id()
+            } else {
+                ctx.caller.uts_ns_id
+            };
+            match op {
+                Intent::Read => Ok(virtual_result(
+                    guest_path,
+                    ns_virtual_entry(kind, ns_id, ctx.links),
+                )),
+                _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+            }
+        }
         [b"task"] => match op {
             Intent::Read => Ok(virtual_result(
                 guest_path,
@@ -516,6 +653,41 @@ fn resolve_init_numeric_proc(
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             };
             match rest {
+                [b"ns"] => match op {
+                    Intent::Read => Ok(virtual_result(
+                        guest_path,
+                        VirtualEntry {
+                            kind: VirtualKind::Dir,
+                            mode: 0o040511,
+                            writable: false,
+                            size: Some(0),
+                            ino: None,
+                        },
+                    )),
+                    Intent::Mkdir => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                    Intent::DeleteFile | Intent::DeleteDir => {
+                        Err(io::Error::from_raw_os_error(libc::EBUSY))
+                    }
+                    _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                },
+                [b"ns", name] if ProcNsKind::from_bytes(name).is_some() => {
+                    let kind = ProcNsKind::from_bytes(name).unwrap();
+                    let ns_id = ns_id_for_entry(kind, &task_entry);
+                    let ns_id = if ns_id != 0 {
+                        ns_id
+                    } else if kind == ProcNsKind::Mnt {
+                        vfs.mnt_ns_id()
+                    } else {
+                        ctx.caller.uts_ns_id
+                    };
+                    match op {
+                        Intent::Read => Ok(virtual_result(
+                            guest_path,
+                            ns_virtual_entry(kind, ns_id, ctx.links),
+                        )),
+                        _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                    }
+                }
                 [b"mounts"]
                 | [b"mountinfo"]
                 | [b"status"]
@@ -838,9 +1010,15 @@ fn format_proc_mountinfo(vfs: &VFS) -> Vec<u8> {
         let src = escape_proc_field(row.source.as_bytes());
         let tgt = escape_proc_field(row.target.as_os_str().as_bytes());
         let super_opts = if row.is_rw { "rw" } else { "ro" };
+        let prop_field = match vfs.mount_propagation(&row.target) {
+            super::super::mount::MountPropagation::Private => "",
+            super::super::mount::MountPropagation::Shared => " shared:1",
+            super::super::mount::MountPropagation::Slave => " master:1",
+            super::super::mount::MountPropagation::Unbindable => " unbindable",
+        };
         let _ = writeln!(
             out,
-            "{mount_id} {parent_id} 0:{mount_id} / {tgt} {} - {} {src} {super_opts}",
+            "{mount_id} {parent_id} 0:{mount_id} / {tgt} {}{prop_field} - {} {src} {super_opts}",
             row.opts, row.fstype
         );
     }
@@ -1020,6 +1198,51 @@ impl Filesystem for ProcFilesystem {
                     _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
                 }
             }
+            ProcNode::NsDir { pid, .. } => {
+                if !pid_exists_in_host_proc(&self.host_proc, pid) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                match op {
+                    Intent::Read => Ok(virtual_result(
+                        guest_path,
+                        VirtualEntry {
+                            kind: VirtualKind::Dir,
+                            mode: 0o040511,
+                            writable: false,
+                            size: Some(0),
+                            ino: None,
+                        },
+                    )),
+                    _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                }
+            }
+            ProcNode::NsLink { pid, kind, .. } => {
+                let is_self_or_me = pid == b"self"
+                    || parse_strict_positive_pid(pid)
+                        .is_some_and(|p| p == ctx.caller.pid || p == ctx.caller.tgid);
+                if self.pid_map.is_none() && !is_self_or_me {
+                    return resolve_simple(
+                        vfs,
+                        &self.host_proc,
+                        self.mount_point(),
+                        guest_path,
+                        op,
+                        false,
+                        ctx,
+                    );
+                }
+                let ns_id = match kind {
+                    ProcNsKind::Mnt => vfs.mnt_ns_id(),
+                    ProcNsKind::Uts => ctx.caller.uts_ns_id,
+                };
+                match op {
+                    Intent::Read => Ok(virtual_result(
+                        guest_path,
+                        ns_virtual_entry(kind, ns_id, ctx.links),
+                    )),
+                    _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                }
+            }
             ProcNode::UtsHostname | ProcNode::UtsDomainname => match op {
                 Intent::Read => Ok(virtual_result(
                     guest_path,
@@ -1078,7 +1301,7 @@ impl Filesystem for ProcFilesystem {
                     return false;
                 };
                 return match &parts[1..] {
-                    [] | [b"task"] => true,
+                    [] | [b"task"] | [b"ns"] => true,
                     [b"task", tid_bytes, rest @ ..] => {
                         let Some(guest_tid) = parse_strict_positive_pid(tid_bytes) else {
                             return false;
@@ -1088,6 +1311,9 @@ impl Filesystem for ProcFilesystem {
                         else {
                             return false;
                         };
+                        if matches!(rest, [b"ns"]) {
+                            return true;
+                        }
                         let mut host = self
                             .host_proc
                             .join(task_entry.host_tgid.to_string())
@@ -1114,11 +1340,16 @@ impl Filesystem for ProcFilesystem {
     fn virtual_stat(&self, sub_path: &Path, entry: &VirtualEntry) -> Option<VirtualStat> {
         let node = classify_proc_subpath(sub_path);
         let guest_path = self.mount_point().join(sub_path);
-        let ino = VFS::virtual_dir_inode(&guest_path);
+        let ino = entry
+            .ino
+            .unwrap_or_else(|| VFS::virtual_dir_inode(&guest_path));
         let (mode, nlink, size) = match node {
-            ProcNode::RootDir | ProcNode::TaskDir { .. } => (0o040555, 2, 0),
+            ProcNode::RootDir | ProcNode::TaskDir { .. } | ProcNode::NsDir { .. } => {
+                (0o040555, 2, 0)
+            }
             ProcNode::MountsLink => (0o120777, 1, "self/mounts".len() as u64),
             ProcNode::SelfLink | ProcNode::ThreadSelfLink => (0o120777, 1, 0),
+            ProcNode::NsLink { .. } => (entry.mode, 1, 0),
             ProcNode::LoadAvg
             | ProcNode::MountsFile { .. }
             | ProcNode::MountInfoFile { .. }

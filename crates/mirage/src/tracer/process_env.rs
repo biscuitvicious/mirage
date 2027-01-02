@@ -45,8 +45,17 @@ pub struct PendingUtsWrite {
 /// `Shared<UtsState>`, so `sethostname`/`setdomainname` and writes to
 /// `/proc/sys/kernel/{hostname,domainname}` from any process are immediately
 /// visible to `uname(2)` and `/proc/sys/kernel/*` reads across the tree.
+static NEXT_UTS_NS_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0xF000_0001);
+
+pub(crate) fn next_uts_ns_id() -> u64 {
+    NEXT_UTS_NS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct UtsState {
+    /// Virtual UTS namespace identifier exposed by `/proc/<pid>/ns/uts`.
+    pub ns_id: u64,
     /// Current virtual hostname (reported by `uname` and `/proc/sys/kernel/hostname`).
     pub hostname: OsString,
     /// Optional virtual NIS domainname (reported by `uname` and `/proc/sys/kernel/domainname`).
@@ -59,8 +68,19 @@ pub struct UtsState {
 impl UtsState {
     pub fn new(hostname: OsString, domainname: Option<OsString>) -> Self {
         Self {
+            ns_id: next_uts_ns_id(),
             hostname,
             domainname,
+            pending_writes: Vec::new(),
+        }
+    }
+
+    /// Creates an isolated UTS namespace snapshot with a distinct `ns_id`.
+    pub fn clone_for_new_namespace(&self) -> Self {
+        Self {
+            ns_id: next_uts_ns_id(),
+            hostname: self.hostname.clone(),
+            domainname: self.domainname.clone(),
             pending_writes: Vec::new(),
         }
     }
@@ -560,10 +580,12 @@ impl ProcessEnvironment {
     /// `clone3(2)` flags, decoupling `CLONE_VM`/`CLONE_VFORK`, `CLONE_FS`,
     /// `CLONE_FILES`, and `CLONE_THREAD`.
     pub fn clone_for_child(&self, flags: u64) -> Self {
+        const CLONE_NEWUTS: u64 = 0x0400_0000;
         let is_thread = (flags & libc::CLONE_THREAD as u64) != 0;
         let share_vm = (flags & (libc::CLONE_VM | libc::CLONE_VFORK) as u64) != 0;
         let share_fs = (flags & libc::CLONE_FS as u64) != 0;
         let share_files = (flags & libc::CLONE_FILES as u64) != 0;
+        let new_uts = (flags & CLONE_NEWUTS) != 0;
 
         let mm = if share_vm {
             self.mm.clone()
@@ -591,13 +613,19 @@ impl ProcessEnvironment {
             Shared::new(self.rlimits.lock().clone())
         };
 
+        let uts = if new_uts {
+            Shared::new(self.uts.lock().clone_for_new_namespace())
+        } else {
+            self.uts.clone()
+        };
+
         Self {
             fs,
             files,
             mm,
             identity,
             rlimits,
-            uts: self.uts.clone(),
+            uts,
             pid_map: self.pid_map.clone(),
         }
     }
@@ -619,6 +647,18 @@ impl ProcessEnvironment {
     pub fn unshare_fs(&mut self) {
         let cloned = self.fs.lock().clone();
         self.fs = Shared::new(cloned);
+    }
+
+    /// Unshares this thread's UTS namespace (`unshare(CLONE_NEWUTS)`) into a
+    /// fresh `UtsState` with a distinct `ns_id`.
+    pub fn unshare_uts(&mut self) {
+        let cloned = self.uts.lock().clone_for_new_namespace();
+        self.uts = Shared::new(cloned);
+    }
+
+    /// Returns this thread's current virtual UTS namespace ID.
+    pub fn uts_ns_id(&self) -> u64 {
+        self.uts.lock().ns_id
     }
 
     /// Replaces this thread's address-space state on `PTRACE_EVENT_EXEC`.
@@ -1156,5 +1196,31 @@ mod tests {
         let mut untouched = PathBuf::from("/x/y/deep");
         rewrite_path_for_rename(&mut untouched, &old, &new, false);
         assert_eq!(untouched, PathBuf::from("/x/y/deep"));
+    }
+
+    #[test]
+    fn test_uts_namespace_unshare_and_clone() {
+        const CLONE_NEWUTS: u64 = 0x0400_0000;
+        let id = IdentityConfig::root();
+        let mut parent = ProcessEnvironment::new(&id);
+        let parent_ns = parent.uts_ns_id();
+        parent.uts.lock().hostname = OsString::from("orig-host");
+
+        let shared_child = parent.clone_for_child(0);
+        assert_eq!(shared_child.uts_ns_id(), parent_ns);
+
+        let uts_child = parent.clone_for_child(CLONE_NEWUTS);
+        assert_ne!(uts_child.uts_ns_id(), parent_ns);
+        uts_child.uts.lock().hostname = OsString::from("child-host");
+        assert_eq!(parent.uts.lock().hostname, OsString::from("orig-host"));
+
+        parent.unshare_uts();
+        assert_ne!(parent.uts_ns_id(), parent_ns);
+        assert_ne!(parent.uts_ns_id(), uts_child.uts_ns_id());
+        parent.uts.lock().hostname = OsString::from("unshared-host");
+        assert_eq!(
+            shared_child.uts.lock().hostname,
+            OsString::from("orig-host")
+        );
     }
 }

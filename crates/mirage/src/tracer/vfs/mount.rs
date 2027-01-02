@@ -860,6 +860,19 @@ impl fmt::Display for Mount {
     }
 }
 
+/// Per-mount propagation metadata exposed in `/proc/<pid>/mountinfo`.
+///
+/// Mirrors Linux `MS_PRIVATE` / `MS_SHARED` / `MS_SLAVE` / `MS_UNBINDABLE`
+/// without cross-namespace peer-group propagation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum MountPropagation {
+    #[default]
+    Private,
+    Shared,
+    Slave,
+    Unbindable,
+}
+
 /// Encapsulates the ordered mount stack and ancestor cache.
 ///
 /// Mounts are stored in insertion order (oldest first). The most recently
@@ -869,6 +882,7 @@ impl fmt::Display for Mount {
 pub struct MountStack {
     pub(crate) filesystems: Vec<Box<dyn Filesystem>>,
     pub(crate) ancestors: HashSet<PathBuf>,
+    pub(crate) propagations: std::collections::HashMap<PathBuf, MountPropagation>,
 }
 
 impl MountStack {
@@ -876,6 +890,7 @@ impl MountStack {
         Self {
             filesystems: Vec::new(),
             ancestors: HashSet::new(),
+            propagations: std::collections::HashMap::new(),
         }
     }
 
@@ -909,8 +924,44 @@ impl MountStack {
             .iter()
             .rposition(|fs| fs.mount_point() == guest_mount_point)?;
         let removed = self.filesystems.remove(pos);
+        if !self
+            .filesystems
+            .iter()
+            .any(|fs| fs.mount_point() == guest_mount_point)
+        {
+            self.propagations.remove(guest_mount_point);
+        }
         self.rebuild_ancestors();
         Some(removed)
+    }
+
+    /// Returns the recorded propagation mode for `mount_point`.
+    pub fn propagation_for(&self, mount_point: &Path) -> MountPropagation {
+        self.propagations
+            .get(mount_point)
+            .copied()
+            .unwrap_or(MountPropagation::Private)
+    }
+
+    /// Updates propagation metadata for `target` (and all active submounts
+    /// when `recursive` is `true`).
+    pub fn set_propagation(&mut self, target: &Path, prop: MountPropagation, recursive: bool) {
+        let mut to_update = vec![target.to_path_buf()];
+        if recursive {
+            for fs in self.active_filesystems() {
+                let mp = fs.mount_point();
+                if mp != target && mp.starts_with(target) {
+                    to_update.push(mp.to_path_buf());
+                }
+            }
+        }
+        for mp in to_update {
+            if prop == MountPropagation::Private {
+                self.propagations.remove(&mp);
+            } else {
+                self.propagations.insert(mp, prop);
+            }
+        }
     }
 
     /// Returns `true` if any active (unshadowed, present) mount sits strictly
@@ -969,6 +1020,11 @@ impl MountStack {
             }
         }
         self.filesystems = kept;
+        self.propagations.retain(|mp, _| {
+            self.filesystems
+                .iter()
+                .any(|fs| fs.mount_point() == mp.as_path())
+        });
         self.rebuild_ancestors();
         Some(removed)
     }
@@ -1437,6 +1493,22 @@ impl VFS {
             }
         }
         false
+    }
+
+    /// Returns the recorded propagation mode for `mount_point`.
+    pub fn mount_propagation(&self, mount_point: &Path) -> MountPropagation {
+        self.mount_stack.propagation_for(mount_point)
+    }
+
+    /// Updates propagation metadata for `target` (and all active submounts
+    /// when `recursive` is `true`).
+    pub fn set_mount_propagation(
+        &mut self,
+        target: &Path,
+        prop: MountPropagation,
+        recursive: bool,
+    ) {
+        self.mount_stack.set_propagation(target, prop, recursive);
     }
 
     /// Pushes an already-prepared `Box<dyn Filesystem>` onto the mount stack

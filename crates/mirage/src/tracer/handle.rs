@@ -153,7 +153,8 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
             }
             return pgid::ioctl_entry(thread, syscall);
         }
-        clone => identity::capture_clone_flags(thread, syscall),
+        clone if identity::capture_clone_flags(thread, syscall)?.is_break() => return Ok(()),
+        clone => {}
         clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
         clone3 => {}
         fork => identity::capture_fork_flags(thread, 0),

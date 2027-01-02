@@ -1237,11 +1237,12 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
             sys::open_by_handle_at(libc::AT_FDCWD, sys::NULL, 0i32)
         });
 
-        // C. unshare(CLONE_NEWUSER/CLONE_NEWNS) -> EPERM; unshare(CLONE_FILES|CLONE_FS)
-        // succeeds.
+        // C. Blocked namespaces (e.g. CLONE_NEWUSER/CLONE_NEWNET) -> EPERM;
+        // virtual CLONE_NEWNS/CLONE_NEWUTS are covered in e2e/mount.rs;
+        // unshare(CLONE_FILES|CLONE_FS) succeeds.
         for (name, flag) in [
             ("CLONE_NEWUSER", libc::CLONE_NEWUSER),
-            ("CLONE_NEWNS", libc::CLONE_NEWNS),
+            ("CLONE_NEWNET", libc::CLONE_NEWNET),
         ] {
             p.expect_errno(&format!("unshare({name})"), Errno::EPERM, || unsafe {
                 libc::unshare(flag) as libc::c_long

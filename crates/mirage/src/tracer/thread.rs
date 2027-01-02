@@ -91,9 +91,10 @@ impl TracedThread {
         self.env.identity.lock().clone()
     }
 
-    /// Caller identity (`pid`, `tgid`) of this traced thread for [`VfsView`](crate::tracer::vfs::VfsView).
+    /// Caller identity (`pid`, `tgid`, `uts_ns_id`) of this traced thread for [`VfsView`](crate::tracer::vfs::VfsView).
     pub fn vfs_caller(&self) -> crate::tracer::vfs::VfsCaller {
-        crate::tracer::vfs::VfsCaller::new(self.pid.as_raw(), self.tgid)
+        let uts_ns_id = self.env.uts_ns_id();
+        crate::tracer::vfs::VfsCaller::with_uts_ns(self.pid.as_raw(), self.tgid, uts_ns_id)
     }
 
     /// Acquires the shared VFS lock wrapped in a [`VfsView`](crate::tracer::vfs::VfsView) bound to this

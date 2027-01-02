@@ -41,13 +41,29 @@ const UTSNAME_NODENAME_OFFSET: usize = UTS_FIELD_LEN;
 
 const UTSNAME_DOMAINNAME_OFFSET: usize = 5 * UTS_FIELD_LEN;
 
-pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+pub fn capture_clone_flags(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<ControlFlow<()>> {
     let flags = syscall.args[0];
     let parent_tidptr = syscall.args[2];
     #[cfg(target_arch = "x86_64")]
     let child_tidptr = syscall.args[3];
     #[cfg(target_arch = "aarch64")]
     let child_tidptr = syscall.args[4];
+
+    let strip_virt_ns = match validate_clone_ns_flags(thread, flags) {
+        Ok(strip) => strip,
+        Err(errno) => {
+            clear_clone_flags(thread);
+            super::suppress(thread, syscall, Err(errno))?;
+            return Ok(ControlFlow::Break(()));
+        }
+    };
+    if strip_virt_ns {
+        let stripped = flags & !UNSHARE_VIRTUAL_NS_FLAGS;
+        super::rewrite_entry_args(thread, syscall, |args| args[0] = stripped)?;
+    }
 
     thread.work.pending.clone_flags = Some(flags);
     thread.work.pending.clone_parent_tidptr = (parent_tidptr != 0).then_some(parent_tidptr);
@@ -56,6 +72,7 @@ pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) 
         flags,
         parent_tidptr, child_tidptr, "Captured clone flags at entry"
     );
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Captures `clone_args.flags`, `child_tid`, and `parent_tid` (first 32 bytes
@@ -94,7 +111,20 @@ pub fn capture_clone3_flags(
     let child_tidptr = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
     let parent_tidptr = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
 
-    if (flags & CLONE_INTO_CGROUP) != 0 && (CLONE_ARGS_SIZE_VER2..=4096).contains(&size) {
+    let strip_virt_ns = match validate_clone_ns_flags(thread, flags) {
+        Ok(strip) => strip,
+        Err(errno) => {
+            clear_clone_flags(thread);
+            super::suppress(thread, syscall, Err(errno))?;
+            return Ok(ControlFlow::Break(()));
+        }
+    };
+
+    let needs_cg_patch =
+        (flags & CLONE_INTO_CGROUP) != 0 && (CLONE_ARGS_SIZE_VER2..=4096).contains(&size);
+    let needs_ns_patch = strip_virt_ns && (CLONE_ARGS_SIZE_VER0..=4096).contains(&size);
+
+    if needs_cg_patch || needs_ns_patch {
         let read_len = size as usize;
         let Some(full) = super::try_guest_entry(thread, syscall, |mem| {
             let raw = mem.read_bytes(cl_args_ptr, read_len)?;
@@ -106,26 +136,41 @@ pub fn capture_clone3_flags(
         else {
             return Ok(ControlFlow::Break(()));
         };
-        let cgroup_fd = u64::from_ne_bytes(full[80..88].try_into().unwrap());
-        let cg_guest = thread.env.files.lock().fd_paths.get(&cgroup_fd).cloned();
-        let cg_info = cg_guest
-            .as_deref()
-            .and_then(|p| thread.vfs_view().cgroup2_info_for(p));
-        if let Some((_mp, host_root, rel)) = cg_info {
-            let mut patched = full;
-            patched[0..8].copy_from_slice(&(flags & !CLONE_INTO_CGROUP).to_ne_bytes());
-            patched[80..88].copy_from_slice(&0u64.to_ne_bytes());
+        let mut patched = full;
+        let mut patched_flags = flags;
+        let mut changed = false;
+
+        if strip_virt_ns {
+            patched_flags &= !UNSHARE_VIRTUAL_NS_FLAGS;
+            changed = true;
+        }
+
+        if needs_cg_patch {
+            let cgroup_fd = u64::from_ne_bytes(patched[80..88].try_into().unwrap());
+            let cg_guest = thread.env.files.lock().fd_paths.get(&cgroup_fd).cloned();
+            let cg_info = cg_guest
+                .as_deref()
+                .and_then(|p| thread.vfs_view().cgroup2_info_for(p));
+            if let Some((_mp, host_root, rel)) = cg_info {
+                patched_flags &= !CLONE_INTO_CGROUP;
+                patched[80..88].copy_from_slice(&0u64.to_ne_bytes());
+                changed = true;
+                let cg_rel = crate::tracer::vfs::canonical_cgroup_rel_path(&rel);
+                thread.work.pending.clone_cgroup_target = Some((host_root, cg_rel));
+                trace!(
+                    cgroup_fd,
+                    cg_path = ?cg_guest,
+                    "Virtualizing clone3(CLONE_INTO_CGROUP)"
+                );
+            }
+        }
+
+        if changed {
+            patched[0..8].copy_from_slice(&patched_flags.to_ne_bytes());
             let alloc = super::scratch::allocate_scratch_memory(thread, syscall, patched.len())?;
             thread.tracee.memory.write_bytes(*alloc, &patched)?;
             let patched_ptr = *alloc;
             super::rewrite_entry_args(thread, syscall, |args| args[0] = patched_ptr)?;
-            let cg_rel = crate::tracer::vfs::canonical_cgroup_rel_path(&rel);
-            thread.work.pending.clone_cgroup_target = Some((host_root, cg_rel));
-            trace!(
-                cgroup_fd,
-                cg_path = ?cg_guest,
-                "Virtualizing clone3(CLONE_INTO_CGROUP)"
-            );
         }
     }
 
@@ -1405,35 +1450,116 @@ pub fn prctl_caps_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall)
     suppress_entry(thread, syscall, res)
 }
 
-// --- unshare(2) namespace blocking + CLONE_FILES / CLONE_FS detaching ---
+// --- unshare(2) / clone(2) virtual mount & UTS namespaces + blocking ---
 
 // Linux kernel ABI `CLONE_NEW*` namespace flags (defined explicitly so Android
 // Bionic builds do not depend on missing libc bindings like `CLONE_NEWCGROUP`).
-const UNSHARE_BLOCKED_NS_FLAGS: u64 = 0x0002_0000 // CLONE_NEWNS
-    | 0x1000_0000 // CLONE_NEWUSER
-    | 0x0400_0000 // CLONE_NEWUTS
+pub(super) const CLONE_NEWNS: u64 = 0x0002_0000;
+pub(super) const CLONE_NEWUTS: u64 = 0x0400_0000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const UNSHARE_VIRTUAL_NS_FLAGS: u64 = CLONE_NEWNS | CLONE_NEWUTS;
+const UNSHARE_BLOCKED_NS_FLAGS: u64 = CLONE_NEWUSER
     | 0x0800_0000 // CLONE_NEWIPC
-    | 0x2000_0000 // CLONE_NEWPID
+    | CLONE_NEWPID
     | 0x4000_0000 // CLONE_NEWNET
     | 0x0200_0000 // CLONE_NEWCGROUP
     | 0x0000_0080; // CLONE_NEWTIME
 
-/// Intercepts `unshare(flags)`: rejects namespace creation (`CLONE_NEWNS`,
-/// `CLONE_NEWUSER`, etc.) with `EPERM`, while letting `CLONE_FILES`/`CLONE_FS`
-/// proceed to the kernel so `unshare_exit` can detach the corresponding
-/// `Shared` tables on success.
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+
+fn has_cap_sys_admin(thread: &TracedThread) -> bool {
+    (thread.virtual_identity().caps.effective & (1u64 << CAP_SYS_ADMIN_BIT)) != 0
+}
+
+/// Validates `CLONE_NEW*` flags for `clone(2)` / `clone3(2)` and reports
+/// whether virtual namespace flags (`CLONE_NEWNS | CLONE_NEWUTS`) must be
+/// stripped before the syscall hits the host kernel.
+fn validate_clone_ns_flags(thread: &TracedThread, flags: u64) -> Result<bool, Errno> {
+    let clone_fs = libc::CLONE_FS as u64;
+    let clone_thread = libc::CLONE_THREAD as u64;
+    // Linux `copy_process()` rejects invalid flag combinations before CAP_SYS_ADMIN.
+    if (flags & (CLONE_NEWNS | clone_fs)) == (CLONE_NEWNS | clone_fs) {
+        return Err(Errno::EINVAL);
+    }
+    if (flags & clone_thread) != 0 && (flags & (CLONE_NEWNS | CLONE_NEWUTS)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if (flags & UNSHARE_BLOCKED_NS_FLAGS) != 0 {
+        if (flags & clone_thread) != 0 && (flags & (CLONE_NEWUSER | CLONE_NEWPID)) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        return Err(Errno::EPERM);
+    }
+    if (flags & UNSHARE_VIRTUAL_NS_FLAGS) != 0 {
+        if !has_cap_sys_admin(thread) {
+            return Err(Errno::EPERM);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn apply_virtual_unshare(thread: &mut TracedThread, virt_flags: u64) {
+    if (virt_flags & CLONE_NEWNS) != 0 {
+        let new_vfs = thread.vfs.lock().clone_for_new_namespace();
+        let new_id = new_vfs.mnt_ns_id();
+        thread.vfs = crate::tracer::shared::Shared::new(new_vfs);
+        thread.env.unshare_fs();
+        if let Some(pm) = &thread.env.pid_map {
+            pm.lock().set_mnt_ns_id(thread.pid.as_raw(), new_id);
+        }
+        debug!(new_mnt_ns_id = new_id, "Unshared virtual mount namespace");
+    }
+    if (virt_flags & CLONE_NEWUTS) != 0 {
+        thread.env.unshare_uts();
+        let new_id = thread.env.uts_ns_id();
+        if let Some(pm) = &thread.env.pid_map {
+            pm.lock().set_uts_ns_id(thread.pid.as_raw(), new_id);
+        }
+        debug!(new_uts_ns_id = new_id, "Unshared virtual UTS namespace");
+    }
+}
+
+/// Intercepts `unshare(flags)`: rejects unsupported namespaces with `EPERM`,
+/// virtualizes `CLONE_NEWNS` and `CLONE_NEWUTS` (gated on virtual
+/// `CAP_SYS_ADMIN`), and lets remaining host flags (`CLONE_FILES`/`CLONE_FS`)
+/// proceed so `unshare_exit` can detach tables on success.
 pub fn unshare_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    thread.work.pending.unshare_virtual_ns_flags = 0;
     let flags = syscall.args[0];
     if (flags & UNSHARE_BLOCKED_NS_FLAGS) != 0 {
         debug!(flags, "Rejecting unshare namespace creation with EPERM");
         return suppress_entry(thread, syscall, Err(Errno::EPERM));
     }
+    let virt = flags & UNSHARE_VIRTUAL_NS_FLAGS;
+    if virt == 0 {
+        return Ok(());
+    }
+    if !has_cap_sys_admin(thread) {
+        debug!(flags, "Rejecting unshare without CAP_SYS_ADMIN");
+        return suppress_entry(thread, syscall, Err(Errno::EPERM));
+    }
+    let host_flags = flags & !UNSHARE_VIRTUAL_NS_FLAGS;
+    if host_flags == 0 {
+        apply_virtual_unshare(thread, virt);
+        return suppress_entry(thread, syscall, Ok(0));
+    }
+    // `unshare(CLONE_NEWNS)` implicitly unshares `CLONE_FS` on Linux.
+    let kernel_flags = if (virt & CLONE_NEWNS) != 0 {
+        host_flags | libc::CLONE_FS as u64
+    } else {
+        host_flags
+    };
+    super::rewrite_entry_args(thread, syscall, |args| args[0] = kernel_flags)?;
+    thread.work.pending.unshare_virtual_ns_flags = virt;
     Ok(())
 }
 
-/// Applies `CLONE_FILES` and `CLONE_FS` table unsharing on a successful
-/// `unshare(2)` exit.
+/// Applies `CLONE_FILES`, `CLONE_FS`, and deferred virtual `CLONE_NEWNS`/
+/// `CLONE_NEWUTS` unsharing on a successful `unshare(2)` exit.
 pub fn unshare_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+    let virt = std::mem::take(&mut thread.work.pending.unshare_virtual_ns_flags);
     if syscall.result != Ok(0) {
         return;
     }
@@ -1445,6 +1571,9 @@ pub fn unshare_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     if (flags & libc::CLONE_FS as u64) != 0 {
         thread.env.unshare_fs();
         debug!("Unshared FsState after unshare(CLONE_FS)");
+    }
+    if virt != 0 {
+        apply_virtual_unshare(thread, virt);
     }
 }
 

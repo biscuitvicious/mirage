@@ -3096,6 +3096,11 @@ impl BootstrapForkParent {
                     pid_map
                         .lock()
                         .set_root_image(guest_comm.as_deref(), guest_cmdline);
+                    pid_map.lock().set_ns_ids(
+                        child_pid.as_raw(),
+                        vfs.lock().mnt_ns_id(),
+                        root_thread.env.uts_ns_id(),
+                    );
                     root_thread.env.pid_map = Some(pid_map.clone());
                     vfs.lock().attach_pid_map(pid_map);
                 }

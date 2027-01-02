@@ -361,15 +361,24 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         if !validate_propagation_flags(flags) {
             return super::suppress(thread, syscall, Err(Errno::EINVAL));
         }
-        let is_mp = {
-            let vfs = thread.vfs.lock();
-            vfs.is_path_mount_point(&target_guest)
-                || (target_guest == Path::new("/") && !vfs.is_virtualized(Path::new("/")))
-        };
+        let mut vfs = thread.vfs.lock();
+        let is_mp = vfs.is_path_mount_point(&target_guest)
+            || (target_guest == Path::new("/") && !vfs.is_virtualized(Path::new("/")));
         if !is_mp {
             return super::suppress(thread, syscall, Err(Errno::EINVAL));
         }
-        trace!(target = ?target_guest, flags, "Accepted mount propagation flag as no-op");
+        let prop = if (flags & MS_SHARED) != 0 {
+            crate::tracer::vfs::mount::MountPropagation::Shared
+        } else if (flags & MS_SLAVE) != 0 {
+            crate::tracer::vfs::mount::MountPropagation::Slave
+        } else if (flags & MS_UNBINDABLE) != 0 {
+            crate::tracer::vfs::mount::MountPropagation::Unbindable
+        } else {
+            crate::tracer::vfs::mount::MountPropagation::Private
+        };
+        vfs.mount_stack
+            .set_propagation(&target_guest, prop, (flags & MS_REC) != 0);
+        trace!(target = ?target_guest, flags, ?prop, "Updated virtual mount propagation");
         return super::suppress(thread, syscall, Ok(0));
     }
 

@@ -372,9 +372,18 @@ pub struct VirtualFileMeta {
     pub special_mode_bits: Option<u32>,
 }
 
+static NEXT_MNT_NS_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0xF000_0001);
+
+pub(crate) fn next_mnt_ns_id() -> u64 {
+    NEXT_MNT_NS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Shared virtual filesystem state for a guest process tree.
 #[derive(Clone, Debug)]
 pub struct VFS {
+    /// Virtual mount namespace identifier exposed by `/proc/<pid>/ns/mnt`.
+    mnt_ns_id: u64,
     /// Ordered mount stack (last matching mount wins).
     pub mount_stack: MountStack,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential
@@ -505,6 +514,7 @@ impl Default for VFS {
 impl VFS {
     pub fn new(stats: Shared<ProgramStats>) -> Self {
         Self {
+            mnt_ns_id: next_mnt_ns_id(),
             mount_stack: MountStack::new(),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000),
@@ -514,6 +524,20 @@ impl VFS {
             resolution_cache: ResolutionCache::new(),
             stats,
         }
+    }
+
+    /// Returns this mount namespace's virtual identifier (`/proc/<pid>/ns/mnt`).
+    pub fn mnt_ns_id(&self) -> u64 {
+        self.mnt_ns_id
+    }
+
+    /// Deep-clones this `VFS` into an independent virtual mount namespace with
+    /// a fresh namespace ID and cleared resolution cache.
+    pub fn clone_for_new_namespace(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.mnt_ns_id = next_mnt_ns_id();
+        cloned.clear_cache();
+        cloned
     }
 
     /// Creates a lightweight scoped [`VfsView`] bound to `caller` so

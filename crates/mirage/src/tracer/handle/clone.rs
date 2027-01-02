@@ -45,9 +45,14 @@ pub fn clone_fork_event_stop(
                 }
                 uts.uts_snapshot()
             };
+            let child_vfs = if (flags & super::identity::CLONE_NEWNS) != 0 {
+                crate::tracer::shared::Shared::new(thread.vfs.lock().clone_for_new_namespace())
+            } else {
+                thread.vfs.clone()
+            };
             let mut child_thread = TracedThread::new(
                 TraceeThread::new(child_pid),
-                thread.vfs.clone(),
+                child_vfs.clone(),
                 thread.stats.clone(),
                 &crate::config::IdentityConfig {
                     uid: child_identity.uid,
@@ -72,6 +77,11 @@ pub fn clone_fork_event_stop(
             if let Some(pid_map) = &thread.env.pid_map {
                 let mut pm = pid_map.lock();
                 let entry = pm.register_clone(thread.pid.as_raw(), child_pid.as_raw(), is_thread);
+                pm.set_ns_ids(
+                    child_pid.as_raw(),
+                    child_vfs.lock().mnt_ns_id(),
+                    child_thread.env.uts_ns_id(),
+                );
                 if !is_thread {
                     pm.fork_pending_loginuid_fds(thread.tgid, child_tgid);
                 }

@@ -1747,3 +1747,384 @@ fn test_fchmodat2_opath_and_proc_fdinfo_pid_translation(#[case] gauntlet: Gauntl
 
     Ok(())
 }
+
+/// Verifies virtual `CLONE_NEWNS` & `CLONE_NEWUTS` namespaces across `unshare(2)`,
+/// `clone(2)`/`clone3(2)`, `/proc/<pid>/ns/{mnt,uts}`, propagation metadata in
+/// `/proc/*/mountinfo`, `CAP_SYS_ADMIN` gating, `EINVAL` combos, and atomic
+/// `EPERM` rejection for blocked namespace flags.
+#[apply(gauntlet_lib_test)]
+fn test_virtual_mount_and_uts_namespaces_unshare_and_clone(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("ns_base");
+    std::fs::create_dir_all(base.join("ns_dir"))?;
+
+    // Non-root caller cannot unshare CLONE_NEWNS or CLONE_NEWUTS.
+    let unpriv = gauntlet
+        .with_uid(1000)
+        .with_gid(1000)
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+    gauntlet_probe!(&unpriv, |p| {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        const CLONE_NEWUTS: u64 = 0x0400_0000;
+        let do_unshare = |flags: u64| -> std::result::Result<(), Errno> {
+            let rc = unsafe { libc::unshare(flags as libc::c_int) };
+            if rc == 0 { Ok(()) } else { Err(Errno::last()) }
+        };
+        p.expect_eq(
+            "unpriv unshare(CLONE_NEWNS) -> EPERM",
+            do_unshare(CLONE_NEWNS),
+            Err(Errno::EPERM),
+        );
+        p.expect_eq(
+            "unpriv unshare(CLONE_NEWUTS) -> EPERM",
+            do_unshare(CLONE_NEWUTS),
+            Err(Errno::EPERM),
+        );
+    })?;
+
+    // Privileged (--uid 0, --init) caller exercises virtual mount + UTS namespaces.
+    let g = gauntlet
+        .with_uid(0)
+        .with_gid(0)
+        .with_init(true)
+        .with_hostname("parent-uts")
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_mnt").host(&base));
+
+    gauntlet_probe!(&g, |p| {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        const CLONE_NEWUTS: u64 = 0x0400_0000;
+        const CLONE_NEWUSER: u64 = 0x1000_0000;
+        const CLONE_NEWIPC: u64 = 0x0800_0000;
+        const CLONE_NEWPID: u64 = 0x2000_0000;
+        const CLONE_NEWNET: u64 = 0x4000_0000;
+        const CLONE_FS: u64 = 0x0000_0200;
+        const CLONE_FILES: u64 = 0x0000_0400;
+        const MS_REC: libc::c_ulong = 16384;
+        const MS_PRIVATE: libc::c_ulong = 1 << 18;
+        const MS_SLAVE: libc::c_ulong = 1 << 19;
+        const MS_SHARED: libc::c_ulong = 1 << 20;
+
+        let do_unshare = |flags: u64| -> std::result::Result<(), Errno> {
+            let rc = unsafe { libc::unshare(flags as libc::c_int) };
+            if rc == 0 { Ok(()) } else { Err(Errno::last()) }
+        };
+
+        let read_ns_link = |path: &str| -> String {
+            std::fs::read_link(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|e| format!("ERR:{e}"))
+        };
+        let stat_ns_ino = |path: &str| -> Option<u64> {
+            let c = CString::new(path).unwrap();
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::stat(c.as_ptr(), &mut st) } == 0).then_some(st.st_ino)
+        };
+        let parse_ns_id = |link: &str, prefix: &str| -> Option<u64> {
+            link.strip_prefix(&format!("{prefix}:["))?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        };
+
+        let parent_mnt_ns = read_ns_link("/proc/self/ns/mnt");
+        let parent_uts_ns = read_ns_link("/proc/self/ns/uts");
+        let parent_mnt_id = parse_ns_id(&parent_mnt_ns, "mnt");
+        let parent_uts_id = parse_ns_id(&parent_uts_ns, "uts");
+        p.check(
+            "parent /proc/self/ns/mnt format",
+            parent_mnt_id.is_some(),
+            format!("got {parent_mnt_ns:?}"),
+        );
+        p.check(
+            "parent /proc/self/ns/uts format",
+            parent_uts_id.is_some(),
+            format!("got {parent_uts_ns:?}"),
+        );
+        p.expect_eq(
+            "parent /proc/self/ns/mnt stat inode matches link id",
+            stat_ns_ino("/proc/self/ns/mnt"),
+            parent_mnt_id,
+        );
+        p.expect_eq(
+            "parent /proc/1/ns/mnt matches /proc/self/ns/mnt",
+            read_ns_link("/proc/1/ns/mnt"),
+            parent_mnt_ns.clone(),
+        );
+
+        // Blocked namespaces return EPERM and mixed CLONE_NEWNS | CLONE_NEWNET
+        // fails atomically without changing the caller's mount namespace.
+        for (label, flag) in [
+            ("CLONE_NEWNET", CLONE_NEWNET),
+            ("CLONE_NEWUSER", CLONE_NEWUSER),
+            ("CLONE_NEWIPC", CLONE_NEWIPC),
+            ("CLONE_NEWPID", CLONE_NEWPID),
+            ("CLONE_NEWNS|CLONE_NEWNET", CLONE_NEWNS | CLONE_NEWNET),
+        ] {
+            p.expect_eq(
+                &format!("unshare({label}) -> EPERM"),
+                do_unshare(flag),
+                Err(Errno::EPERM),
+            );
+        }
+        p.expect_eq(
+            "atomic EPERM preserved parent mnt ns",
+            read_ns_link("/proc/self/ns/mnt"),
+            parent_mnt_ns.clone(),
+        );
+
+        // clone3(CLONE_NEWNS | CLONE_FS) -> EINVAL.
+        let mut cl_args = [0u8; 88];
+        cl_args[0..8].copy_from_slice(&(CLONE_NEWNS | CLONE_FS).to_ne_bytes());
+        let rc_einval = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                cl_args.as_ptr(),
+                cl_args.len() as libc::size_t,
+            )
+        };
+        p.expect_eq(
+            "clone3(CLONE_NEWNS|CLONE_FS) -> EINVAL",
+            if rc_einval < 0 {
+                Err(Errno::last())
+            } else {
+                Ok(rc_einval)
+            },
+            Err(Errno::EINVAL),
+        );
+
+        // Part A: fork child calling unshare(CLONE_NEWNS | CLONE_FILES) isolates
+        // mounts and updates /proc/<pid>/mountinfo propagation tags.
+        let mut ready_pipe = [0i32; 2];
+        let mut done_pipe = [0i32; 2];
+        p.expect_eq(
+            "pipe ready",
+            unsafe { libc::pipe(ready_pipe.as_mut_ptr()) },
+            0,
+        );
+        p.expect_eq(
+            "pipe done",
+            unsafe { libc::pipe(done_pipe.as_mut_ptr()) },
+            0,
+        );
+
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                libc::close(ready_pipe[0]);
+                libc::close(done_pipe[1]);
+            }
+            let ok = (|| -> bool {
+                if do_unshare(CLONE_NEWNS | CLONE_FILES).is_err() {
+                    return false;
+                }
+                let cmnt = read_ns_link("/proc/self/ns/mnt");
+                if cmnt == parent_mnt_ns || parse_ns_id(&cmnt, "mnt").is_none() {
+                    return false;
+                }
+                let src = CString::new("tmpfs").unwrap();
+                let tgt = CString::new("/test_mnt/ns_dir").unwrap();
+                let fst = CString::new("tmpfs").unwrap();
+                if unsafe {
+                    libc::mount(
+                        src.as_ptr(),
+                        tgt.as_ptr(),
+                        fst.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return false;
+                }
+                if std::fs::write("/test_mnt/ns_dir/child_only", b"iso").is_err() {
+                    return false;
+                }
+                let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                if !mi.contains("/test_mnt/ns_dir") {
+                    return false;
+                }
+                let root_c = CString::new("/").unwrap();
+                if unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        root_c.as_ptr(),
+                        std::ptr::null(),
+                        MS_REC | MS_SLAVE,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return false;
+                }
+                let mi_slave = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                if !mi_slave.contains("master:1") {
+                    return false;
+                }
+                if unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        root_c.as_ptr(),
+                        std::ptr::null(),
+                        MS_REC | MS_SHARED,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return false;
+                }
+                let mi_shared = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                if !mi_shared.contains("shared:1") {
+                    return false;
+                }
+                if unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        root_c.as_ptr(),
+                        std::ptr::null(),
+                        MS_REC | MS_PRIVATE,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return false;
+                }
+                let mi_priv = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                !mi_priv.contains("shared:1") && !mi_priv.contains("master:1")
+            })();
+            let byte = [if ok { 1u8 } else { 0u8 }];
+            unsafe {
+                libc::write(ready_pipe[1], byte.as_ptr().cast(), 1);
+                let mut wait_b = [0u8; 1];
+                let _ = libc::read(done_pipe[0], wait_b.as_mut_ptr().cast(), 1);
+                libc::close(ready_pipe[1]);
+                libc::close(done_pipe[0]);
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+        }
+        p.check("fork mnt ns child", child > 0, format!("pid={child}"));
+        unsafe {
+            libc::close(ready_pipe[1]);
+            libc::close(done_pipe[0]);
+        }
+        let mut ok_b = [0u8; 1];
+        p.expect_eq(
+            "read mnt ns child ready",
+            unsafe { libc::read(ready_pipe[0], ok_b.as_mut_ptr().cast(), 1) },
+            1,
+        );
+        p.expect_eq("mnt ns child setup ok", ok_b[0], 1);
+        p.check(
+            "child /proc/<child>/ns/mnt differs from parent",
+            read_ns_link(&format!("/proc/{child}/ns/mnt")) != parent_mnt_ns,
+            format!("child={}", read_ns_link(&format!("/proc/{child}/ns/mnt"))),
+        );
+        p.check(
+            "child tmpfs mount NOT visible in parent fs",
+            !std::path::Path::new("/test_mnt/ns_dir/child_only").exists(),
+            "parent saw /test_mnt/ns_dir/child_only".to_string(),
+        );
+        let parent_mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        p.check(
+            "child tmpfs mount NOT visible in parent mountinfo",
+            !parent_mi.contains("/test_mnt/ns_dir"),
+            parent_mi,
+        );
+        unsafe {
+            let b = [1u8; 1];
+            libc::write(done_pipe[1], b.as_ptr().cast(), 1);
+            libc::close(ready_pipe[0]);
+            libc::close(done_pipe[1]);
+            let mut st: libc::c_int = 0;
+            p.expect_eq(
+                "waitpid mnt ns child",
+                libc::waitpid(child, &mut st, 0),
+                child,
+            );
+        }
+
+        // Part B: fork child calling unshare(CLONE_NEWUTS) isolates hostname.
+        let child_uts = unsafe { libc::fork() };
+        if child_uts == 0 {
+            let ok = (|| -> bool {
+                if do_unshare(CLONE_NEWUTS).is_err() {
+                    return false;
+                }
+                if read_ns_link("/proc/self/ns/uts") == parent_uts_ns {
+                    return false;
+                }
+                let name = b"child-uts";
+                if unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) } != 0 {
+                    return false;
+                }
+                let hn = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+                hn.trim() == "child-uts"
+            })();
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        p.check(
+            "fork uts ns child",
+            child_uts > 0,
+            format!("pid={child_uts}"),
+        );
+        let mut st_uts: libc::c_int = 0;
+        p.expect_eq(
+            "waitpid uts ns child",
+            unsafe { libc::waitpid(child_uts, &mut st_uts, 0) },
+            child_uts,
+        );
+        p.expect_eq(
+            "uts ns child exited 0",
+            libc::WIFEXITED(st_uts) && libc::WEXITSTATUS(st_uts) == 0,
+            true,
+        );
+        let parent_hn = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        p.expect_eq(
+            "parent hostname unchanged after child CLONE_NEWUTS",
+            parent_hn.trim(),
+            "parent-uts",
+        );
+
+        // Part C: clone3(CLONE_NEWNS | CLONE_NEWUTS) directly creates child in
+        // both new namespaces.
+        let mut c3_args = [0u8; 88];
+        let c3_flags = CLONE_NEWNS | CLONE_NEWUTS;
+        c3_args[0..8].copy_from_slice(&c3_flags.to_ne_bytes());
+        c3_args[32..40].copy_from_slice(&(libc::SIGCHLD as u64).to_ne_bytes());
+        let c3_pid = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                c3_args.as_ptr(),
+                c3_args.len() as libc::size_t,
+            )
+        };
+        if c3_pid == 0 {
+            let ok = read_ns_link("/proc/self/ns/mnt") != parent_mnt_ns
+                && read_ns_link("/proc/self/ns/uts") != parent_uts_ns;
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        p.check(
+            "clone3(NEWNS|NEWUTS) succeeded",
+            c3_pid > 0,
+            format!("rc={c3_pid}"),
+        );
+        if c3_pid > 0 {
+            let mut st3: libc::c_int = 0;
+            p.expect_eq(
+                "waitpid clone3 child",
+                unsafe { libc::waitpid(c3_pid as i32, &mut st3, 0) },
+                c3_pid as i32,
+            );
+            p.expect_eq(
+                "clone3 child saw distinct mnt & uts ns",
+                libc::WIFEXITED(st3) && libc::WEXITSTATUS(st3) == 0,
+                true,
+            );
+        }
+    })?;
+
+    Ok(())
+}
