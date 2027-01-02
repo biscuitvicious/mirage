@@ -106,12 +106,13 @@ fn resolve_proc_fd_link(
             );
         } else if let Some(interp_path) = read_elf_interp(host_path)? {
             let cwd = thread.env.cwd();
-            let interp_res = thread.vfs_view().resolve(
-                Path::new(&interp_path),
-                Intent::Read,
-                Links::Follow,
-                &cwd,
-            );
+            let root = thread.env.root();
+            let interp_joined =
+                super::path::join_guest_path_with_root(Path::new(&interp_path), &cwd, &root);
+            let interp_res =
+                thread
+                    .vfs_view()
+                    .resolve(&interp_joined, Intent::Read, Links::Follow, &cwd);
             match interp_res {
                 Ok(r) if r.is_mount_transformed => {
                     info!(
@@ -163,17 +164,27 @@ fn resolve_proc_fd_link(
     Ok(ProcFdResolution::Reified(reified))
 }
 
-fn resolve_symlink_target(host_path: &Path, current_cmd_guest: &Path) -> std::io::Result<PathBuf> {
+fn resolve_symlink_target(
+    host_path: &Path,
+    current_cmd_guest: &Path,
+    root: &Path,
+) -> std::io::Result<PathBuf> {
     let target = fs::read_link(host_path)?;
     let new_cmd_guest = if target.is_absolute() {
-        normalize_path(&target)
+        let joined = super::path::join_guest_path_with_root(&target, root, root);
+        normalize_path(&joined)
     } else {
         let mut new_prefix = current_cmd_guest
             .parent()
             .unwrap_or(Path::new("/"))
             .to_path_buf();
         new_prefix.push(target);
-        normalize_path(&new_prefix)
+        let norm = normalize_path(&new_prefix);
+        if root != Path::new("/") && !norm.starts_with(root) {
+            root.to_path_buf()
+        } else {
+            norm
+        }
     };
     Ok(new_cmd_guest)
 }
@@ -201,8 +212,9 @@ fn parse_shebang_and_build_argv(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_elf_interpreter(
-    vfs: &VFS,
+    vfs: &crate::tracer::vfs::VfsView<std::sync::MutexGuard<'_, VFS>>,
     cwd: &Path,
+    root: &Path,
     host_path: &Path,
     interp_path: OsString,
     final_bin_guest_path: PathBuf,
@@ -211,7 +223,8 @@ fn resolve_elf_interpreter(
 ) -> Result<ResolvedTarget> {
     info!(?interp_path, "Found PT_INTERP in ELF binary");
 
-    let resolved_interp = vfs.resolve(Path::new(&interp_path), Intent::Read, Links::Follow, cwd);
+    let interp_joined = super::path::join_guest_path_with_root(Path::new(&interp_path), cwd, root);
+    let resolved_interp = vfs.resolve(&interp_joined, Intent::Read, Links::Follow, cwd);
 
     match resolved_interp {
         Ok(interp_res) => {
@@ -359,7 +372,9 @@ fn resolve_exec_target_rec(
             }
         }
 
-        let new_cmd_guest = match resolve_symlink_target(&resolved_host, &current_cmd_guest) {
+        let root = thread.env.root();
+        let new_cmd_guest = match resolve_symlink_target(&resolved_host, &current_cmd_guest, &root)
+        {
             Ok(p) => p,
             Err(e) => return Ok(ResolvedTarget::Suppressed(e.into_nix())),
         };
@@ -384,9 +399,11 @@ fn resolve_exec_target_rec(
             );
             return Ok(ResolvedTarget::Suppressed(errno));
         }
+        let interp_resolved =
+            super::path::join_guest_path_with_root(&interp, &cwd, &thread.env.root());
         return resolve_exec_target_rec(
             thread,
-            interp.clone(),
+            interp_resolved,
             interp,
             new_argv,
             iterations + 1,
@@ -396,9 +413,11 @@ fn resolve_exec_target_rec(
 
     if let Some(interp_path) = read_elf_interp(&resolved_host)? {
         let cwd = thread.env.cwd();
+        let root = thread.env.root();
         let target = resolve_elf_interpreter(
             &thread.vfs_view(),
             &cwd,
+            &root,
             &resolved_host,
             interp_path,
             current_cmd_guest,
@@ -782,8 +801,15 @@ mod tests {
         let symlink_path = temp_dir.path().join("link");
         std::os::unix::fs::symlink("/absolute/guest/target", &symlink_path)?;
 
-        let resolved = resolve_symlink_target(&symlink_path, &PathBuf::from("/guest/link"))?;
+        let resolved =
+            resolve_symlink_target(&symlink_path, &PathBuf::from("/guest/link"), Path::new("/"))?;
         assert_eq!(resolved, PathBuf::from("/absolute/guest/target"));
+        let chrooted = resolve_symlink_target(
+            &symlink_path,
+            &PathBuf::from("/jail/guest/link"),
+            Path::new("/jail"),
+        )?;
+        assert_eq!(chrooted, PathBuf::from("/jail/absolute/guest/target"));
 
         Ok(())
     }
@@ -797,8 +823,14 @@ mod tests {
         let symlink_path = temp_dir.path().join("link");
         std::os::unix::fs::symlink("target", &symlink_path)?;
 
-        let resolved = resolve_symlink_target(&symlink_path, &PathBuf::from("/guest/link"))?;
+        let resolved =
+            resolve_symlink_target(&symlink_path, &PathBuf::from("/guest/link"), Path::new("/"))?;
         assert_eq!(resolved, PathBuf::from("/guest/target"));
+        let esc = temp_dir.path().join("esc");
+        std::os::unix::fs::symlink("../../outside", &esc)?;
+        let clamped =
+            resolve_symlink_target(&esc, &PathBuf::from("/jail/link"), Path::new("/jail"))?;
+        assert_eq!(clamped, PathBuf::from("/jail"));
 
         Ok(())
     }

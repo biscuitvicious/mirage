@@ -138,6 +138,8 @@ pub struct ResolveContext {
     /// When `true`, skip inserting the resolved result into `ResolutionCache`
     /// (used by dynamic virtual filesystems such as `ProcFilesystem`).
     pub(super) no_cache: bool,
+    /// Effective virtual root directory (`"/"` outside `chroot(2)`).
+    pub(super) root: PathBuf,
 }
 
 impl ResolveContext {
@@ -151,6 +153,7 @@ impl ResolveContext {
             mutations: Vec::new(),
             post_mutations: Vec::new(),
             no_cache: false,
+            root: PathBuf::from("/"),
         }
     }
 }
@@ -362,34 +365,40 @@ impl VfsView<&VFS> {
         // valid while the mount state is unchanged. `insert` re-checks it —
         // a result computed across a mode flip / mount mutation is dropped.
         let epoch = self.vfs.resolution_cache.epoch();
-        let result = if let Some(result) = self.vfs.resolution_cache.lookup(&key, epoch) {
-            trace!(path = %guest_path.display(), "Cache HIT");
-            self.vfs.stats.lock().vfs.record_cache_hit();
-            Ok(result)
-        } else {
-            let mut ctx = ResolveContext::new(self.caller);
-            ctx.links = symlinks;
-            let result = self
-                .vfs
-                .resolve_impl(guest_path, &base, op, symlinks, &mut ctx);
-
-            if let Ok(mut res) = result {
-                self.vfs.stats.lock().vfs.record_cache_miss();
-                // Move accumulated mutations from context to the final result
-                res.mutations = ctx.mutations.clone();
-                res.post_mutations = ctx.post_mutations.clone();
-
-                if !ctx.no_cache {
-                    self.vfs
-                        .resolution_cache
-                        .insert(key, res.clone(), ctx.fingerprint, epoch);
-                }
-                trace!(path = %guest_path.display(), "Cache MISS");
-                Ok(res)
+        let chroot_active = self.root.is_some();
+        let result =
+            if !chroot_active && let Some(result) = self.vfs.resolution_cache.lookup(&key, epoch) {
+                trace!(path = %guest_path.display(), "Cache HIT");
+                self.vfs.stats.lock().vfs.record_cache_hit();
+                Ok(result)
             } else {
-                result
-            }
-        };
+                let mut ctx = ResolveContext::new(self.caller);
+                ctx.links = symlinks;
+                if let Some(root) = &self.root {
+                    ctx.root = root.clone();
+                    ctx.no_cache = true;
+                }
+                let result = self
+                    .vfs
+                    .resolve_impl(guest_path, &base, op, symlinks, &mut ctx);
+
+                if let Ok(mut res) = result {
+                    self.vfs.stats.lock().vfs.record_cache_miss();
+                    // Move accumulated mutations from context to the final result
+                    res.mutations = ctx.mutations.clone();
+                    res.post_mutations = ctx.post_mutations.clone();
+
+                    if !ctx.no_cache {
+                        self.vfs
+                            .resolution_cache
+                            .insert(key, res.clone(), ctx.fingerprint, epoch);
+                    }
+                    trace!(path = %guest_path.display(), "Cache MISS");
+                    Ok(res)
+                } else {
+                    result
+                }
+            };
 
         self.vfs.stats.lock().vfs.resolve.record(result, start)
     }
@@ -405,6 +414,7 @@ impl VfsView<&VFS> {
     ) -> io::Result<ResolutionResult> {
         let mut ctx = ResolveContext::new(self.caller);
         ctx.links = symlinks;
+        ctx.root = self.root.clone().unwrap_or_else(|| PathBuf::from("/"));
         self.vfs
             .resolve_with_flags_impl(raw_path, base_dir, op, symlinks, resolve_flags, &mut ctx)
     }
@@ -450,7 +460,7 @@ impl VFS {
         let mut cur = if in_root {
             root_base.clone()
         } else if raw_path.is_absolute() {
-            PathBuf::from("/")
+            ctx.root.clone()
         } else {
             root_base.clone()
         };
@@ -490,7 +500,7 @@ impl VFS {
                         cur.pop();
                     }
                 } else {
-                    if cur != Path::new("/") {
+                    if cur != ctx.root && cur != Path::new("/") {
                         cur.pop();
                     }
                     if beneath && !cur.starts_with(&root_base) {
@@ -592,7 +602,7 @@ impl VFS {
                         cur = if in_root {
                             root_base.clone()
                         } else {
-                            PathBuf::from("/")
+                            ctx.root.clone()
                         };
                         if no_xdev && self.mount_identity(&cur) != start_mount {
                             return Err(io::Error::from_raw_os_error(libc::EXDEV));
@@ -712,7 +722,7 @@ impl VFS {
                         cur = if in_root {
                             root_base.clone()
                         } else {
-                            PathBuf::from("/")
+                            ctx.root.clone()
                         };
                         if no_xdev && self.mount_identity(&cur) != start_mount {
                             return Err(io::Error::from_raw_os_error(libc::EXDEV));
@@ -809,7 +819,7 @@ impl VFS {
             }
 
             if comp == ".." {
-                if cur != Path::new("/") {
+                if cur != ctx.root && cur != Path::new("/") {
                     cur.pop();
                 }
                 if is_last {
@@ -898,7 +908,7 @@ impl VFS {
                         }
                     }
                     if target_path.is_absolute() {
-                        cur = PathBuf::from("/");
+                        cur = ctx.root.clone();
                     } else {
                         cur.pop();
                     }
@@ -1007,7 +1017,7 @@ impl VFS {
                 // onto the front of `queue` so following `..` components apply AFTER
                 // symlink expansion (matching Linux `link_path_walk`).
                 if target.is_absolute() {
-                    cur = PathBuf::from("/");
+                    cur = ctx.root.clone();
                 } else {
                     cur.pop();
                 }

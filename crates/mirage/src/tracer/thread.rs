@@ -98,9 +98,9 @@ impl TracedThread {
     }
 
     /// Acquires the shared VFS lock wrapped in a [`VfsView`](crate::tracer::vfs::VfsView) bound to this
-    /// thread's `(pid, tgid)`.
+    /// thread's `(pid, tgid)` and virtual `chroot` root.
     pub fn vfs_view(&self) -> crate::tracer::vfs::VfsView<std::sync::MutexGuard<'_, VFS>> {
-        crate::tracer::vfs::VfsView::new(self.vfs.lock(), self.vfs_caller())
+        crate::tracer::vfs::VfsView::with_root(self.vfs.lock(), self.vfs_caller(), self.env.root())
     }
 
     /// Resumes the tracee, delivering the first of any pending signals (FIFO

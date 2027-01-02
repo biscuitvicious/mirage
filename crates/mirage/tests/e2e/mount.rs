@@ -3012,3 +3012,284 @@ fn test_proc_mountinfo_rewind_and_virtual_file_bind_mount(
 
     Ok(())
 }
+
+/// Verifies virtual `chroot(2)` isolation, `CAP_SYS_CHROOT` gating, error
+/// precedence (`ENOENT`/`ENOTDIR`/`EFAULT`/`EPERM`), `getcwd` / `openat2` /
+/// symlink clamping, `fork()` inheritance, and systemd's
+/// `unshare(CLONE_NEWNS)` + `MS_BIND|MS_REC` + `chdir` + `MS_MOVE` +
+/// `chroot(".")` + `chdir("/")` idiom.
+#[apply(gauntlet_lib_test)]
+fn test_virtual_chroot_isolation_and_systemd_ms_move(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = gauntlet.tmp.create_dir("chroot_base");
+    let jail = base.join("jail");
+    let sub = jail.join("sub");
+    std::fs::create_dir_all(&sub)?;
+    std::fs::write(base.join("outside.txt"), b"outside")?;
+    std::fs::write(base.join("regular_file"), b"not-a-dir")?;
+    std::fs::write(jail.join("hello.txt"), b"inside-jail")?;
+    std::fs::write(sub.join("deep.txt"), b"inside-sub")?;
+    std::os::unix::fs::symlink("/hello.txt", jail.join("abs_link"))?;
+
+    let g_root = gauntlet
+        .with_uid(0)
+        .with_gid(0)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_mount(MountSpec::bind("/test_chroot").host(&base));
+
+    gauntlet_probe!(&g_root, |p| {
+        let raw_chroot = |path: &str| -> std::result::Result<(), Errno> {
+            let c = CString::new(path).unwrap();
+            let rc = unsafe { libc::chroot(c.as_ptr()) };
+            if rc == 0 { Ok(()) } else { Err(Errno::last()) }
+        };
+        let raw_getcwd = || -> std::result::Result<String, Errno> {
+            let mut buf = [0u8; 4096];
+            let res = unsafe { libc::getcwd(buf.as_mut_ptr().cast(), buf.len()) };
+            if res.is_null() {
+                Err(Errno::last())
+            } else {
+                let c = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr().cast()) };
+                Ok(c.to_string_lossy().into_owned())
+            }
+        };
+
+        // Error paths.
+        p.expect_eq("chroot(\"\") -> ENOENT", raw_chroot(""), Err(Errno::ENOENT));
+        p.expect_eq(
+            "chroot(nonexistent) -> ENOENT",
+            raw_chroot("/test_chroot/does_not_exist"),
+            Err(Errno::ENOENT),
+        );
+        p.expect_eq(
+            "chroot(regular_file) -> ENOTDIR",
+            raw_chroot("/test_chroot/regular_file"),
+            Err(Errno::ENOTDIR),
+        );
+        let null_rc = unsafe { libc::chroot(std::ptr::null()) };
+        p.expect_eq(
+            "chroot(NULL) -> EFAULT",
+            if null_rc == 0 {
+                Ok(())
+            } else {
+                Err(Errno::last())
+            },
+            Err(Errno::EFAULT),
+        );
+
+        // Chroot in a forked child so the parent probe keeps its root intact.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let fail = |msg: &str| -> ! {
+                let b = msg.as_bytes();
+                unsafe { libc::write(2, b.as_ptr().cast(), b.len()) };
+                unsafe { libc::_exit(1) };
+            };
+            let c_base = CString::new("/test_chroot").unwrap();
+            if unsafe { libc::chdir(c_base.as_ptr()) } != 0 {
+                fail("chdir /test_chroot failed\n");
+            }
+            if raw_chroot("/test_chroot/jail").is_err() {
+                fail("chroot /test_chroot/jail failed\n");
+            }
+            // Before chdir("/"), cwd is outside new root -> getcwd() ENOENT,
+            // while relative open from old cwd still succeeds (Linux semantics).
+            if raw_getcwd() != Err(Errno::ENOENT) {
+                fail("expected ENOENT from getcwd while outside new root\n");
+            }
+            if std::fs::read_to_string("outside.txt").ok().as_deref() != Some("outside") {
+                fail("expected relative open of outside.txt to succeed before chdir\n");
+            }
+            // chdir("/") moves into new root.
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+                fail("chdir / failed\n");
+            }
+            if raw_getcwd().ok().as_deref() != Some("/") {
+                fail("expected getcwd == /\n");
+            }
+            if std::fs::read_to_string("/hello.txt").ok().as_deref() != Some("inside-jail") {
+                fail("expected /hello.txt == inside-jail\n");
+            }
+            if std::fs::read_to_string("/../hello.txt").ok().as_deref() != Some("inside-jail") {
+                fail("expected /../hello.txt clamped to inside-jail\n");
+            }
+            if std::fs::read_to_string("/abs_link").ok().as_deref() != Some("inside-jail") {
+                fail("expected /abs_link == inside-jail\n");
+            }
+            // openat2(AT_FDCWD, "/hello.txt", ...) resolves inside chroot.
+            let how = mirage::registry::ffi::open_how {
+                flags: libc::O_RDONLY as u64,
+                mode: 0,
+                resolve: 0,
+            };
+            match unsafe {
+                sys::openat2(
+                    libc::AT_FDCWD,
+                    "/hello.txt",
+                    &how,
+                    std::mem::size_of::<mirage::registry::ffi::open_how>(),
+                )
+            } {
+                Ok(fd) => {
+                    let fd = fd as i32;
+                    let mut buf = [0u8; 32];
+                    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    unsafe { libc::close(fd) };
+                    if n < 0 || &buf[..n as usize] != b"inside-jail" {
+                        fail("openat2 /hello.txt wrong content\n");
+                    }
+                }
+                Err(Errno::ENOSYS) => {}
+                Err(_) => fail("openat2 /hello.txt failed\n"),
+            }
+            if unsafe { libc::chdir(c"/sub".as_ptr()) } != 0 {
+                fail("chdir /sub failed\n");
+            }
+            if raw_getcwd().ok().as_deref() != Some("/sub") {
+                fail("expected getcwd == /sub\n");
+            }
+            if let Ok(cwd_link) = std::fs::read_link("/proc/self/cwd")
+                && cwd_link != std::path::Path::new("/sub")
+            {
+                fail("expected /proc/self/cwd == /sub\n");
+            }
+            if let Ok(root_link) = std::fs::read_link("/proc/self/root")
+                && root_link != std::path::Path::new("/")
+            {
+                fail("expected /proc/self/root == /\n");
+            }
+            // Nested chroot narrows further.
+            if raw_chroot("/sub").is_err() {
+                fail("nested chroot /sub failed\n");
+            }
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+                fail("nested chdir / failed\n");
+            }
+            if raw_getcwd().ok().as_deref() != Some("/") {
+                fail("nested getcwd != /\n");
+            }
+            if std::fs::read_to_string("/deep.txt").ok().as_deref() != Some("inside-sub") {
+                fail("nested /deep.txt mismatch\n");
+            }
+            // Fork inherits chroot; grandchild chroot cannot affect child.
+            let gpid = unsafe { libc::fork() };
+            if gpid == 0 {
+                if std::fs::read_to_string("/deep.txt").ok().as_deref() != Some("inside-sub") {
+                    fail("grandchild did not inherit chroot\n");
+                }
+                unsafe { libc::_exit(0) };
+            }
+            let mut gst = 0;
+            if unsafe { libc::waitpid(gpid, &mut gst, 0) } != gpid
+                || !libc::WIFEXITED(gst)
+                || libc::WEXITSTATUS(gst) != 0
+            {
+                fail("grandchild failed\n");
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let mut st = 0;
+        p.expect_eq(
+            "waitpid chroot child",
+            unsafe { libc::waitpid(pid, &mut st, 0) },
+            pid,
+        );
+        p.check(
+            "chroot child exited 0",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            format!("st={st}"),
+        );
+        // Parent root is untouched.
+        p.expect_eq(
+            "parent still reads /test_chroot/outside.txt",
+            std::fs::read_to_string("/test_chroot/outside.txt").ok(),
+            Some("outside".to_string()),
+        );
+
+        // Systemd mount-namespace pivot idiom:
+        // unshare(CLONE_NEWNS) -> MS_BIND|MS_REC -> chdir(newroot) ->
+        // mount(".", "/", MS_MOVE) -> chroot(".") -> chdir("/").
+        let spid = unsafe { libc::fork() };
+        if spid == 0 {
+            let fail = |msg: &str| -> ! {
+                let b = msg.as_bytes();
+                unsafe { libc::write(2, b.as_ptr().cast(), b.len()) };
+                unsafe { libc::_exit(1) };
+            };
+            if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+                fail("unshare(CLONE_NEWNS) failed\n");
+            }
+            if raw_mount(
+                Some("/test_chroot/jail"),
+                "/test_chroot/jail",
+                None,
+                libc::MS_BIND | libc::MS_REC,
+                None,
+            )
+            .is_err()
+            {
+                fail("MS_BIND|MS_REC /test_chroot/jail failed\n");
+            }
+            let c_jail = CString::new("/test_chroot/jail").unwrap();
+            if unsafe { libc::chdir(c_jail.as_ptr()) } != 0 {
+                fail("chdir /test_chroot/jail failed\n");
+            }
+            if raw_mount(Some("."), "/", None, libc::MS_MOVE, None).is_err() {
+                fail("mount(., /, MS_MOVE) failed\n");
+            }
+            if raw_chroot(".").is_err() {
+                fail("chroot(.) failed\n");
+            }
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+                fail("chdir / after chroot(.) failed\n");
+            }
+            if raw_getcwd().ok().as_deref() != Some("/") {
+                fail("getcwd after MS_MOVE+chroot(.) != /\n");
+            }
+            if std::fs::read_to_string("/hello.txt").ok().as_deref() != Some("inside-jail") {
+                fail("read /hello.txt after MS_MOVE+chroot(.) failed\n");
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let mut sst = 0;
+        p.expect_eq(
+            "waitpid systemd ms_move child",
+            unsafe { libc::waitpid(spid, &mut sst, 0) },
+            spid,
+        );
+        p.check(
+            "systemd ms_move child exited 0",
+            libc::WIFEXITED(sst) && libc::WEXITSTATUS(sst) == 0,
+            format!("sst={sst}"),
+        );
+        p.expect_eq(
+            "parent still reads /test_chroot/outside.txt after child MS_MOVE",
+            std::fs::read_to_string("/test_chroot/outside.txt").ok(),
+            Some("outside".to_string()),
+        );
+    })?;
+
+    // Unprivileged user (no CAP_SYS_CHROOT): ENOENT checked before EPERM.
+    let g_unpriv = gauntlet
+        .with_uid(1000)
+        .with_gid(1000)
+        .with_mount(MountSpec::bind("/test_chroot").host(&base));
+    gauntlet_probe!(&g_unpriv, |p| {
+        let raw_chroot = |path: &str| -> std::result::Result<(), Errno> {
+            let c = CString::new(path).unwrap();
+            let rc = unsafe { libc::chroot(c.as_ptr()) };
+            if rc == 0 { Ok(()) } else { Err(Errno::last()) }
+        };
+        p.expect_eq(
+            "unpriv chroot(nonexistent) -> ENOENT",
+            raw_chroot("/test_chroot/nope"),
+            Err(Errno::ENOENT),
+        );
+        p.expect_eq(
+            "unpriv chroot(/) -> EPERM",
+            raw_chroot("/"),
+            Err(Errno::EPERM),
+        );
+    })?;
+
+    Ok(())
+}

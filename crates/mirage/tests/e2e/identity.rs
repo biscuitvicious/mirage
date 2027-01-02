@@ -1226,8 +1226,8 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
         });
 
         // B. Mount/namespace/handle-open syscalls blocked with EPERM.
-        p.expect_errno("chroot", Errno::EPERM, || unsafe {
-            libc::chroot(c"/".as_ptr()) as libc::c_long
+        p.expect_sys_err("pivot_root", Errno::EPERM, unsafe {
+            sys::pivot_root(c"/", c"/")
         });
         p.expect_sys_err("setns", Errno::EPERM, unsafe { sys::setns(-1i32, 0i32) });
         p.expect_sys_err("open_tree", Errno::ENOSYS, unsafe {

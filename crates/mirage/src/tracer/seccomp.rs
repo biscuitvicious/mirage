@@ -12,7 +12,7 @@
 // - BPF-side early rejections fail closed for non-native ABIs (non-native AUDIT_ARCH and x86_64 x32
 //   -> ENOSYS), VFS-bypassing async/LSM interfaces (io_uring_setup, landlock_* -> ENOSYS), modern
 //   fd-mount syscalls not virtualized by Mirage (open_tree/open_tree_attr/fspick/statmount/listmount
-//   -> ENOSYS), and host namespace/handle escapes (chroot/pivot_root/setns/open_by_handle_at -> EPERM).
+//   -> ENOSYS), and host namespace/handle escapes (pivot_root/setns/open_by_handle_at -> EPERM).
 
 use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter};
 
@@ -148,12 +148,8 @@ pub const SECCOMP_ENOSYS_SYSCALLS: &[Sysnr] = &[
 /// Syscalls rejected with `EPERM` (in BPF when seccomp is enabled, and in
 /// `handle.rs` when seccomp is disabled) to prevent host namespace or
 /// file-handle escapes outside the virtual filesystem.
-pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] = &[
-    Sysnr::chroot,
-    Sysnr::pivot_root,
-    Sysnr::setns,
-    Sysnr::open_by_handle_at,
-];
+pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] =
+    &[Sysnr::pivot_root, Sysnr::setns, Sysnr::open_by_handle_at];
 
 /// Syscalls traced via SECCOMP_RET_TRACE — the set the hypervisor needs to
 /// intercept.
@@ -174,6 +170,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::chdir,             // working directory change
     Sysnr::chmod,             // file mode change
     Sysnr::chown,             // file ownership change
+    Sysnr::chroot,            // virtual root directory change
     Sysnr::clone,             // process/thread creation
     Sysnr::clone3,            // modern process/thread creation (glibc >= 2.34 pthread_create)
     Sysnr::close,             // fd closure (synthetic fd cleanup)
@@ -307,6 +304,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::capget,            // Linux capabilities query (virtualization)
     Sysnr::capset,            // Linux capabilities modification (virtualization)
     Sysnr::chdir,             // working directory change
+    Sysnr::chroot,            // virtual root directory change
     Sysnr::clone,             // process/thread creation
     Sysnr::clone3,            // modern process/thread creation (glibc >= 2.34 pthread_create)
     Sysnr::close,             // fd closure (synthetic fd cleanup)
@@ -988,7 +986,7 @@ mod tests {
                 "expected {nr} to return ENOSYS"
             );
         }
-        for nr in [chroot, pivot_root, setns, open_by_handle_at] {
+        for nr in [pivot_root, setns, open_by_handle_at] {
             assert_eq!(
                 simulate(nr.id() as u32),
                 SECCOMP_RET_ERRNO | EPERM,
@@ -999,6 +997,7 @@ mod tests {
         // 4. Newly traced syscalls.
         for nr in [
             unshare,
+            chroot,
             capget,
             capset,
             getxattrat,

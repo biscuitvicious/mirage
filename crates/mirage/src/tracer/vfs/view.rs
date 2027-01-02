@@ -71,17 +71,28 @@ impl VfsCaller {
 /// Implements `Deref<Target = VFS>` and `DerefMut` so non-caller-sensitive
 /// methods (`commit`, `commit_post`, `clear_cache`, `same_mount`, etc.) remain
 /// directly accessible.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct VfsView<G> {
     /// Underlying borrowed reference or guard granting access to the shared [`VFS`].
     pub(super) vfs: G,
     /// Caller identity bound to every caller-sensitive operation on this view.
     pub(super) caller: VfsCaller,
+    /// Optional chroot virtual root (`None` means `"/"` fast path).
+    pub(super) root: Option<PathBuf>,
 }
 
 impl<G> VfsView<G> {
     pub const fn new(vfs: G, caller: VfsCaller) -> Self {
-        Self { vfs, caller }
+        Self {
+            vfs,
+            caller,
+            root: None,
+        }
+    }
+
+    pub fn with_root(vfs: G, caller: VfsCaller, root: PathBuf) -> Self {
+        let root = (root != Path::new("/")).then_some(root);
+        Self { vfs, caller, root }
     }
 
     pub const fn caller(&self) -> VfsCaller {
@@ -104,9 +115,13 @@ impl<G: DerefMut<Target = VFS>> DerefMut for VfsView<G> {
 }
 
 impl<G: Deref<Target = VFS>> VfsView<G> {
-    /// Borrows this view as a zero-cost `VfsView<&VFS>`.
+    /// Borrows this view as a `VfsView<&VFS>`.
     pub fn as_ref(&self) -> VfsView<&VFS> {
-        VfsView::new(&self.vfs, self.caller)
+        VfsView {
+            vfs: &self.vfs,
+            caller: self.caller,
+            root: self.root.clone(),
+        }
     }
 
     pub fn resolve(

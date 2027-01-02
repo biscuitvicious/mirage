@@ -313,10 +313,8 @@ fn test_external_distro_rootfs_boot_login_and_poweroff(
     );
 
     pty.write_all_input(b"root\n")?;
-    // Allow >25s for pam_systemd.so's D-Bus activation timeout on systems
-    // where dbus.service is active while systemd-logind fails (e.g. Ubuntu Noble).
     assert!(
-        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(45)),
+        read_pty_until(&pty, &mut out, "# ", Duration::from_secs(15)),
         "expected root shell prompt for {distro} (mask_lxc_generator={mask_lxc_generator}), got:\n{out}"
     );
 

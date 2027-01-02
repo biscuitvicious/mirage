@@ -28,6 +28,32 @@ use crate::tracer::{
 
 use super::{fd, proc_fd};
 
+/// Resolves `path` against `base` (for relative paths) or virtual `root` (for
+/// absolute paths), preserving any trailing slash so directory requirements
+/// remain intact.
+pub(crate) fn join_guest_path_with_root(path: &Path, base: &Path, root: &Path) -> PathBuf {
+    if path.is_absolute() {
+        if root == Path::new("/") {
+            return path.to_path_buf();
+        }
+        let bytes = path.as_os_str().as_bytes();
+        let stripped = bytes
+            .iter()
+            .position(|&b| b != b'/')
+            .map(|i| &bytes[i..])
+            .unwrap_or(b"");
+        if stripped.is_empty() {
+            let mut os = root.as_os_str().to_os_string();
+            if !os.as_bytes().ends_with(b"/") {
+                os.push("/");
+            }
+            return PathBuf::from(os);
+        }
+        return root.join(OsStr::from_bytes(stripped));
+    }
+    base.join(path)
+}
+
 pub fn resolve_guest_path(
     thread: &TracedThread,
     path: impl AsRef<Path>,
@@ -49,11 +75,7 @@ pub fn resolve_guest_path(
     };
 
     let trailing_slash = vfs::resolve::has_trailing_slash(path);
-    let abs_raw = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
+    let abs_raw = join_guest_path_with_root(path, &base, &thread.env.root());
 
     let (self_pid, self_tgid) = proc_fd::proc_self_ids(thread, &abs_raw);
     if let Some(proc_fd::SelfProcLink::Fd { fd, rest }) =
@@ -1895,7 +1917,21 @@ fn proc_magic_link_guest_path(
 
     let (self_pid, self_tgid) = proc_fd::proc_self_ids(thread, &guest_path);
     match proc_fd::parse_self_proc_link(&guest_path, self_pid, self_tgid)? {
-        proc_fd::SelfProcLink::Cwd => Some(thread.env.cwd()),
+        proc_fd::SelfProcLink::Cwd => {
+            let cwd = thread.env.cwd();
+            let root = thread.env.root();
+            if root == Path::new("/") {
+                Some(cwd)
+            } else if let Ok(rel) = cwd.strip_prefix(&root) {
+                Some(if rel.as_os_str().is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    Path::new("/").join(rel)
+                })
+            } else {
+                Some(cwd)
+            }
+        }
         proc_fd::SelfProcLink::Root => Some(PathBuf::from("/")),
         proc_fd::SelfProcLink::Exe => thread.env.mm.lock().exe_guest_path.clone(),
         proc_fd::SelfProcLink::Fd { fd, rest } if rest.is_empty() => {
@@ -2036,6 +2072,44 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_join_guest_path_with_root() {
+        let base = Path::new("/jail/sub");
+        let root = Path::new("/jail");
+        assert_eq!(
+            join_guest_path_with_root(Path::new("/"), base, Path::new("/")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("/etc/hosts"), base, Path::new("/")),
+            PathBuf::from("/etc/hosts")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("/"), base, root),
+            PathBuf::from("/jail/")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("///"), base, root),
+            PathBuf::from("/jail/")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("/etc/hosts"), base, root),
+            PathBuf::from("/jail/etc/hosts")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("/../etc"), base, root),
+            PathBuf::from("/jail/../etc")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("/sub/"), base, root),
+            PathBuf::from("/jail/sub/")
+        );
+        assert_eq!(
+            join_guest_path_with_root(Path::new("rel/file"), base, root),
+            PathBuf::from("/jail/sub/rel/file")
+        );
     }
 
     #[test]

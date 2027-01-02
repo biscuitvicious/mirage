@@ -229,25 +229,30 @@ impl UtsState {
 pub struct FsState {
     /// Current working directory from the guest's perspective.
     pub cwd: PathBuf,
+    /// Effective virtual root directory (`"/"` outside `chroot(2)`).
+    pub root: PathBuf,
 }
 
 impl FsState {
     pub fn new() -> Self {
         Self {
             cwd: PathBuf::from("/"),
+            root: PathBuf::from("/"),
         }
     }
 
     pub fn fork_clone(&self) -> Self {
         Self {
             cwd: self.cwd.clone(),
+            root: self.root.clone(),
         }
     }
 
-    /// Updates `cwd` after a successful rename (`old -> new`) or
-    /// `RENAME_EXCHANGE` (`old <-> new`), including descendant paths.
+    /// Updates `cwd` and `root` after a successful rename (`old -> new`),
+    /// `MS_MOVE`, or `RENAME_EXCHANGE` (`old <-> new`), including descendant paths.
     pub fn apply_rename(&mut self, old: &std::path::Path, new: &std::path::Path, exchange: bool) {
         rewrite_path_for_rename(&mut self.cwd, old, new, exchange);
+        rewrite_path_for_rename(&mut self.root, old, new, exchange);
     }
 }
 
@@ -658,6 +663,11 @@ impl ProcessEnvironment {
     /// Convenience helper returning a cloned copy of the guest CWD.
     pub fn cwd(&self) -> PathBuf {
         self.fs.lock().cwd.clone()
+    }
+
+    /// Convenience helper returning a cloned copy of the effective virtual `chroot` root.
+    pub fn root(&self) -> PathBuf {
+        self.fs.lock().root.clone()
     }
 
     /// Builds the child's `ProcessEnvironment` according to Linux `clone(2)` /

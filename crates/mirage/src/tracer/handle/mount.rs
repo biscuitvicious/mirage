@@ -345,7 +345,7 @@ fn expand_self_proc_link_path(
             Ok(expanded)
         }
         Some(super::proc_fd::SelfProcLink::Cwd) => Ok(cwd.to_path_buf()),
-        Some(super::proc_fd::SelfProcLink::Root) => Ok(PathBuf::from("/")),
+        Some(super::proc_fd::SelfProcLink::Root) => Ok(thread.env.root()),
         Some(super::proc_fd::SelfProcLink::Exe) => Ok(thread
             .env
             .mm
@@ -353,7 +353,17 @@ fn expand_self_proc_link_path(
             .exe_guest_path
             .clone()
             .unwrap_or_else(|| raw.to_path_buf())),
-        None => Ok(raw.to_path_buf()),
+        None => {
+            if raw.is_absolute() {
+                Ok(super::path::join_guest_path_with_root(
+                    raw,
+                    cwd,
+                    &thread.env.root(),
+                ))
+            } else {
+                Ok(raw.to_path_buf())
+            }
+        }
     }
 }
 
@@ -587,6 +597,17 @@ pub fn mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         if let Err(e) = move_virtual_mount_subtree(&mut vfs, &source_guest, &target_guest) {
             return super::suppress(thread, syscall, Err(e));
         }
+        drop(vfs);
+        thread
+            .env
+            .fs
+            .lock()
+            .apply_rename(&source_guest, &target_guest, false);
+        thread
+            .env
+            .files
+            .lock()
+            .apply_rename(&source_guest, &target_guest, false);
         debug!(source = ?source_guest, target = ?target_guest, "Moved virtual mount subtree");
         return super::suppress(thread, syscall, Ok(0));
     }
@@ -1705,6 +1726,17 @@ pub fn move_mount_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall)
     if let Err(e) = move_virtual_mount_subtree(&mut vfs, &from_guest, &to_guest) {
         return super::suppress(thread, syscall, Err(e));
     }
+    drop(vfs);
+    thread
+        .env
+        .fs
+        .lock()
+        .apply_rename(&from_guest, &to_guest, false);
+    thread
+        .env
+        .files
+        .lock()
+        .apply_rename(&from_guest, &to_guest, false);
     debug!(source = ?from_guest, target = ?to_guest, "Moved virtual mount subtree via move_mount");
     super::suppress(thread, syscall, Ok(0))
 }
